@@ -69,6 +69,8 @@ READ_CHUNK_BYTES = 65536
 MAX_INPUT_FRAME_BYTES = 65536
 PTY_READ_POLL_SECONDS = 1.0
 PTY_WRITE_TIMEOUT_SECONDS = 2.0
+PTY_WRITE_RETRY_MIN_SECONDS = 0.001
+PTY_WRITE_RETRY_MAX_SECONDS = 0.01
 # JSON can represent each byte as a six-character escape.
 MAX_CONTROL_FRAME_CHARS = 6 * MAX_INPUT_FRAME_BYTES + 128
 
@@ -82,6 +84,7 @@ class _PtyInput:
             return 0
         remaining = memoryview(data)
         deadline = time.monotonic() + PTY_WRITE_TIMEOUT_SECONDS
+        retry_delay = PTY_WRITE_RETRY_MIN_SECONDS
         while remaining:
             check_cancelled()
             left = deadline - time.monotonic()
@@ -92,14 +95,17 @@ class _PtyInput:
             except InterruptedError:
                 continue
             except BlockingIOError:
-                # A PTY can report writable before accepting more input.
-                time.sleep(min(left, 0.01))
+                # Some PTYs free only a few hundred bytes per drain.
+                # Back off while stalled, then poll quickly after progress.
+                time.sleep(min(left, retry_delay))
+                retry_delay = min(2 * retry_delay, PTY_WRITE_RETRY_MAX_SECONDS)
                 continue
             except OSError:
                 break
             if not count:
                 break
             remaining = remaining[count:]
+            retry_delay = PTY_WRITE_RETRY_MIN_SECONDS
         return len(data) - len(remaining)
 
 
