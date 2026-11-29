@@ -238,6 +238,10 @@ def test_codex_rate_limit_menu_after_current_done_marker_keeps_completion(tmp_pa
     pane = FakePane(
         agent="codex", busy_ticks=2,
         script=lambda _n, _text: f"● All acceptance checks pass.\n● TMCP-DONE:{ids['id']}\n{advisory}")
+    # The real model-choice overlay owns the bottom pane rows, including its
+    # footer; it replaces the normal composer instead of rendering a second
+    # empty composer below the menu as FakePane.tail normally does.
+    pane.tail = lambda _target, lines: {"output": "\n".join(pane.output[-lines:])}
     advance_fixture = pane.status
 
     def status(target):
@@ -285,6 +289,7 @@ def test_codex_rate_limit_menu_after_current_done_marker_keeps_completion(tmp_pa
     ("stale_marker", "WAITING_INPUT"),
     ("missing_echo", "WAITING_INPUT"),
     ("stale_menu", "WAITING_INPUT"),
+    ("menu_before_marker", "WAITING_INPUT"),
     ("permission_prompt", "WAITING_INPUT"),
     ("login_prompt", "WAITING_INPUT"),
     ("transport_unknown", "UNKNOWN"),
@@ -325,6 +330,8 @@ def test_rate_limit_menu_does_not_settle_unbound_or_active_completion(tmp_path, 
         pane.output = [marker, advisory]
     elif case == "stale_menu":
         pane.output = [echo, marker, advisory, *[f"old output {n}" for n in range(14)]]
+    elif case == "menu_before_marker":
+        pane.output = [echo, advisory, marker]
     elif case == "permission_prompt":
         pane.output = [echo, marker, advisory,
                        "› 1. Allow once", "2. Always allow", "3. Cancel", "Esc to cancel"]
@@ -344,6 +351,51 @@ def test_rate_limit_menu_does_not_settle_unbound_or_active_completion(tmp_path, 
     assert current["state"] != "DONE", case
     assert current["business_complete"] is False
     assert current["dispatches"] == 1
+    assert len(pane.sent) == 1
+
+
+def test_actual_rate_limit_menu_does_not_settle_while_timed_background_work_runs(tmp_path):
+    clock = Clock()
+    ids = {}
+    advisory = "\n".join((
+        "Approaching rate limits",
+        "Switch to gpt-6-luna for lower credit usage?",
+        "› 1. Switch to gpt-6-luna Fast and affordable model for easier tasks.",
+        "2. Keep current model",
+        "3. Keep current model (never show again) Hide future rate limit reminders",
+        "about switching models",
+        "enter select · esc back",
+    ))
+    pane = FakePane(
+        agent="codex", busy_ticks=2,
+        script=lambda _n, _text: (
+            f"● TMCP-DONE:{ids['id']}\n{advisory}\n"
+            "• Working (15m 10s • esc to interrupt) · 1 background terminal running · /ps to view"))
+    advance_fixture = pane.status
+
+    def status(target):
+        advance_fixture(target)
+        state, required, reason = classify_status(
+            SessionInfo(target, False, 80, 24, 0, 123, "codex", False),
+            "\n".join(pane.output), now=int(clock.now))
+        return {"state": state, "input_required": required, "reason": reason,
+                "agent_type": "codex", "exists": True}
+
+    pane.status = status
+    sup = DirectTaskSupervisor(DirectTaskStore(tmp_path / "direct.db"), send=pane.send,
+                               status=pane.status, tail=pane.tail, clock=clock,
+                               settle_seconds=5)
+    ids["id"] = sup.start("codex-session", text="finish the requested implementation")["task"]["task_id"]
+
+    _run(sup, clock, 4)
+    task = sup.get(ids["id"], refresh=False)["task"]
+    observed = status("codex-session")
+
+    assert observed["state"] == "RUNNING"
+    assert observed["input_required"] is False
+    assert task["state"] == "RUNNING"
+    assert task["business_complete"] is False
+    assert task["dispatches"] == 1
     assert len(pane.sent) == 1
 
 

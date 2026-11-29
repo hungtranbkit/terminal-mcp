@@ -254,25 +254,22 @@ def codex_rate_limit_model_switch_menu(output: str) -> bool:
     lines = [line.strip() for line in str(output or "").splitlines() if line.strip()][-12:]
     if not lines:
         return False
-    text = "\n".join(lines)
-    patterns = (
-        re.compile(r"^Approaching rate limits\s*$", re.IGNORECASE),
-        re.compile(r"^Switch to gpt-6-luna for lower credit usage\?\s*$", re.IGNORECASE),
-        re.compile(r"^(?:[›❯>]\s*)?1[.)]\s*Switch to gpt-6-luna\b.*$", re.IGNORECASE),
-        re.compile(r"^(?:[›❯>]\s*)?2[.)]\s*Keep current model\s*$", re.IGNORECASE),
-        re.compile(r"^(?:[›❯>]\s*)?3[.)]\s*Keep current model \(never show again\).*$", re.IGNORECASE),
-        re.compile(r"enter\s+select\s*[·•]\s*esc\s+back", re.IGNORECASE),
-    )
-    positions = []
-    for pattern in patterns:
-        index = next((i for i, line in enumerate(lines) if pattern.search(line)), None)
-        if index is None:
-            return False
-        positions.append(index)
-    if positions != sorted(positions):
+    title_index = next((i for i, line in enumerate(lines)
+                        if re.fullmatch(r"Approaching rate limits", line, re.IGNORECASE)), None)
+    question_index = next((i for i, line in enumerate(lines)
+                           if re.fullmatch(
+                               r"Switch to gpt-6-luna for lower credit usage\?", line,
+                               re.IGNORECASE)), None)
+    option_index = next((i for i, line in enumerate(lines)
+                         if re.match(r"^(?:[›❯>]\s*)?1\.\s+Switch to gpt-6-luna\b",
+                                     line, re.IGNORECASE)), None)
+    if (title_index is None or question_index is None or option_index is None
+            or not title_index < question_index < option_index
+            or not adapters.codex_model_choice_prompt(lines)):
         return False
     # A genuine permission/authentication prompt always remains a human gate,
     # even if stale model-switch text is still visible in the same viewport.
+    text = "\n".join(lines)
     if re.search(r"\b(permission|approval|approve|allow|trust|login|password|credential|authenticate)\b"
                  r"|do you want to|run this command", text, re.IGNORECASE):
         return False
@@ -335,7 +332,7 @@ def classify_status(session: SessionInfo, output: str, now: int | None = None) -
     waiting, reason = detect_waiting_input(output)
     if waiting:
         if codex_advisory:
-            ui_state, ui_reason = detect_agent_ui_state(output)
+            ui_state, ui_reason = detect_agent_ui_state(output, command=command)
             if ui_state == "RUNNING":
                 return "RUNNING", False, f"{ui_reason}; current command is codex"
             return ("WAITING_INPUT", True,
@@ -345,7 +342,7 @@ def classify_status(session: SessionInfo, output: str, now: int | None = None) -
         # supervised task on a Codex pane was misfiled as mode=shell).
         return "WAITING_INPUT", True, f"{reason}; current command is {command or 'unknown'!r}"
     if codex_advisory:
-        ui_state, ui_reason = detect_agent_ui_state(output)
+        ui_state, ui_reason = detect_agent_ui_state(output, command=command)
         if ui_state == "RUNNING":
             return "RUNNING", False, f"{ui_reason}; current command is codex"
         return "WAITING_INPUT", True, "Codex rate-limit model-switch advisory; owner selection required"

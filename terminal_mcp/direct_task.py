@@ -299,6 +299,17 @@ def _done_marker_follows_dispatch_echo(output: str, task_id: str, needle: str) -
     return False
 
 
+def _rate_limit_menu_follows_done_marker(output: str, task_id: str) -> bool:
+    """Require this pane's advisory to appear after its explicit DONE marker."""
+    lines = [line for line in str(output or "").splitlines() if line.strip()]
+    marker_positions = [i for i, line in enumerate(lines)
+                        if (marker := find_marker(line, task_id)) is not None
+                        and marker[0] == "DONE"]
+    menu_positions = [i for i, line in enumerate(lines)
+                      if re.fullmatch(r"\s*Approaching rate limits\s*", line, re.IGNORECASE)]
+    return bool(marker_positions and menu_positions and max(menu_positions) > max(marker_positions))
+
+
 def agent_of(observed: dict[str, Any]) -> str | None:
     """Which agent CLI runs in the pane, from structured fields first."""
     resource = observed.get("resource")
@@ -954,6 +965,7 @@ class DirectTaskSupervisor:
                     and task.get("agent") == "codex" and agent_of(observed) == "codex"
                     and turn_state == "WAITING_INPUT"
                     and codex_rate_limit_model_switch_menu(output or "")
+                    and _rate_limit_menu_follows_done_marker(output or "", task["task_id"])
                     and _done_marker_follows_dispatch_echo(
                         output or "", task["task_id"], task.get("dispatch_needle") or "")):
                 return self.store.update(
