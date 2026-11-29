@@ -873,7 +873,7 @@ def register_webauth_dashboard(server: MCPServer, terminal: TerminalService, web
         )
         try:
             await websocket.send_json({"type": "ready", "session": session, "readonly": not input_enabled,
-                                       "attached": access.get("attached", False)})
+                                       "attached": access.get("attached", False), "input_ack": True})
             await pump_websocket(websocket, proc)
         finally:
             await anyio.to_thread.run_sync(proc.close)

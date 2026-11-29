@@ -45,7 +45,8 @@ import os
 import select
 import struct
 import subprocess
-from typing import Any
+import time
+from typing import Any, Callable
 
 import anyio
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
@@ -67,9 +68,42 @@ READ_CHUNK_BYTES = 65536
 # hostile client trying to push an unbounded write per message.
 MAX_INPUT_FRAME_BYTES = 65536
 PTY_READ_POLL_SECONDS = 1.0
+PTY_WRITE_TIMEOUT_SECONDS = 2.0
+# JSON can represent each byte as a six-character escape.
+MAX_CONTROL_FRAME_CHARS = 6 * MAX_INPUT_FRAME_BYTES + 128
 
 
-class WebTerminalProcess:
+class _PtyInput:
+    input_ack = True
+
+    def write(self, data: bytes, *, check_cancelled: Callable[[], None] = lambda: None) -> int:
+        """Return the exact number of bytes accepted by the local PTY."""
+        if self.readonly or self._closed or len(data) > MAX_INPUT_FRAME_BYTES:
+            return 0
+        remaining = memoryview(data)
+        deadline = time.monotonic() + PTY_WRITE_TIMEOUT_SECONDS
+        while remaining:
+            check_cancelled()
+            left = deadline - time.monotonic()
+            if self._closed or left <= 0:
+                break
+            try:
+                count = os.write(self.master_fd, remaining)
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                # A PTY can report writable before accepting more input.
+                time.sleep(min(left, 0.01))
+                continue
+            except OSError:
+                break
+            if not count:
+                break
+            remaining = remaining[count:]
+        return len(data) - len(remaining)
+
+
+class WebTerminalProcess(_PtyInput):
     """One PTY-backed `tmux attach-session -t <name>` client process."""
 
     def __init__(self, tmux_binary: str, session: str, *, readonly: bool, takeover: bool) -> None:
@@ -99,12 +133,16 @@ class WebTerminalProcess:
         if readonly:
             args.append("-r")
         try:
+            os.set_blocking(master_fd, False)
             self._proc = subprocess.Popen(
                 args, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
                 start_new_session=True, close_fds=True,
                 # The peer is xterm.js, even when the HTTP service is headless.
                 env={**os.environ, "TERM": "xterm-256color"},
             )
+        except BaseException:
+            os.close(master_fd)
+            raise
         finally:
             # The child has its own dup of the slave fd now (or the Popen
             # call itself failed, in which case there is nothing left to
@@ -125,15 +163,6 @@ class WebTerminalProcess:
         with contextlib.suppress(OSError):
             fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
-    def write(self, data: bytes) -> None:
-        # readonly is the second, independent enforcement layer described
-        # in this module's docstring -- tmux's own `-r` flag is the first;
-        # this never forwards a byte regardless of what tmux would do.
-        if self.readonly or self._closed:
-            return
-        with contextlib.suppress(OSError):
-            os.write(self.master_fd, data[:MAX_INPUT_FRAME_BYTES])
-
     def read(self, timeout: float = PTY_READ_POLL_SECONDS) -> bytes | None:
         """Blocking (bounded by `timeout`) read of whatever the pty has
         buffered right now. Returns b"" on EOF (the attach client process
@@ -150,6 +179,8 @@ class WebTerminalProcess:
             return None
         try:
             return os.read(self.master_fd, READ_CHUNK_BYTES)
+        except (BlockingIOError, InterruptedError):
+            return None
         except OSError:
             return b""
 
@@ -202,12 +233,21 @@ async def pump_websocket(websocket: WebSocket, proc: Any) -> None:
       client -> server: BINARY frames are raw keystroke bytes, written to
         the pty verbatim (a no-op if the process is read-only -- see
         WebTerminalProcess.write); TEXT frames are JSON control messages,
-        currently only `{"type": "resize", "cols": N, "rows": N}`. Any
+        including `{"type": "resize", "cols": N, "rows": N}`. POSIX input requests carry an id and UTF-8 text;
+        input_ack reports bytes accepted by the PTY. Any
         other/malformed text frame is silently ignored rather than
         tearing down the connection -- a forward-compatible client
         sending a message type this server doesn't understand yet should
         never be treated as an error.
     """
+    send_lock = anyio.Lock()
+
+    async def _close(reason: str) -> None:
+        async with send_lock:
+            if websocket.client_state == WebSocketState.CONNECTED:
+                await websocket.send_json({"type": "closed", "reason": reason})
+                await websocket.close(code=1011 if reason == "input_incomplete" else 1000)
+
     async def _from_pty() -> None:
         while True:
             chunk = await anyio.to_thread.run_sync(proc.read, PTY_READ_POLL_SECONDS)
@@ -220,33 +260,77 @@ async def pump_websocket(websocket: WebSocket, proc: Any) -> None:
             if websocket.client_state != WebSocketState.CONNECTED:
                 break
             try:
-                await websocket.send_bytes(chunk)
+                async with send_lock:
+                    await websocket.send_bytes(chunk)
             except Exception:
                 break
         with contextlib.suppress(Exception):
-            if websocket.client_state == WebSocketState.CONNECTED:
-                await websocket.send_json({"type": "closed", "reason": "session_client_exited"})
-                await websocket.close()
+            await _close("session_client_exited")
         # EOF must stop the receive task too: a connected browser may never
         # send another frame after its tmux attach client has exited.
         tg.cancel_scope.cancel()
 
+    async def _write_input(data: bytes) -> int | None:
+        if getattr(proc, "readonly", False) or len(data) > MAX_INPUT_FRAME_BYTES:
+            return 0
+        if getattr(proc, "input_ack", False):
+            return await anyio.to_thread.run_sync(
+                lambda: proc.write(data, check_cancelled=anyio.from_thread.check_cancelled)
+            )
+        await anyio.to_thread.run_sync(proc.write, data)
+        return None
+
+    incoming, frames = anyio.create_memory_object_stream[dict](0)
+
+    async def _receive_frames() -> None:
+        async with incoming:
+            try:
+                while True:
+                    message = await websocket.receive()
+                    if message["type"] == "websocket.disconnect":
+                        break
+                    # One read ahead lets a disconnect cancel an in-flight
+                    # write without adding an unbounded input queue.
+                    await incoming.send(message)
+            except WebSocketDisconnect:
+                pass
+            finally:
+                tg.cancel_scope.cancel()
+
     async def _from_ws() -> None:
-        while True:
-            message = await websocket.receive()
-            if message["type"] == "websocket.disconnect":
-                return
+        async for message in frames:
             data = message.get("bytes")
             if data is not None:
-                proc.write(data)
+                written = await _write_input(data)
+                if written is not None and written != len(data) and not getattr(proc, "readonly", False):
+                    await _close("input_incomplete")
+                    return
                 continue
-            text = message.get("text")
-            if text is None:
+            payload = _control_message(message.get("text"))
+            if payload is None:
                 continue
-            _handle_control_message(proc, text)
+            if payload.get("type") == "resize":
+                proc.resize(payload.get("cols"), payload.get("rows"))
+            elif payload.get("type") == "input" and getattr(proc, "input_ack", False):
+                request_id, value = payload.get("id"), payload.get("data")
+                if type(request_id) is not int or not 0 < request_id <= 2**53 - 1 or not isinstance(value, str):
+                    continue
+                try:
+                    data = value.encode("utf-8")
+                except UnicodeEncodeError:
+                    data = b""
+                written = await _write_input(data) if data else 0
+                complete = bool(data) and written == len(data)
+                async with send_lock:
+                    await websocket.send_json({"type": "input_ack", "id": request_id,
+                                               "complete": complete, "forwarded": written})
+                    if not complete and written:
+                        await websocket.close(code=1011)
+                        return
 
-    async with anyio.create_task_group() as tg:
+    async with frames, anyio.create_task_group() as tg:
         tg.start_soon(_from_pty)
+        tg.start_soon(_receive_frames)
         try:
             await _from_ws()
         except WebSocketDisconnect:
@@ -255,20 +339,17 @@ async def pump_websocket(websocket: WebSocket, proc: Any) -> None:
             tg.cancel_scope.cancel()
 
 
-def _handle_control_message(proc: WebTerminalProcess, text: str) -> None:
+def _control_message(text: str | None) -> dict | None:
+    if text is None or len(text) > MAX_CONTROL_FRAME_CHARS:
+        return None
     try:
-        payload: Any = json.loads(text)
-    except ValueError:
-        return
-    if not isinstance(payload, dict):
-        return
-    if payload.get("type") == "resize":
-        proc.resize(payload.get("cols"), payload.get("rows"))
-    # Every other/unknown message type is silently ignored -- see
-    # pump_websocket's own docstring for why.
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
-class SshWebTerminalProcess:
+class SshWebTerminalProcess(_PtyInput):
     """PTY for a strict SSH attach to a fixed managed tmux session.
 
     The browser only owns the SSH attach process. Closing it disconnects
@@ -281,9 +362,13 @@ class SshWebTerminalProcess:
         self.readonly = readonly
         master_fd, slave_fd = pty.openpty()
         try:
+            os.set_blocking(master_fd, False)
             self._proc = subprocess.Popen(argv, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
                                           start_new_session=True, close_fds=True,
                                           env={**os.environ, "TERM": "xterm-256color"})
+        except BaseException:
+            os.close(master_fd)
+            raise
         finally:
             os.close(slave_fd)
         self.master_fd = master_fd
@@ -298,12 +383,6 @@ class SshWebTerminalProcess:
         with contextlib.suppress(OSError):
             fcntl.ioctl(self.master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
-    def write(self, data: bytes) -> None:
-        if self.readonly or self._closed:
-            return
-        with contextlib.suppress(OSError):
-            os.write(self.master_fd, data[:MAX_INPUT_FRAME_BYTES])
-
     def read(self, timeout: float = PTY_READ_POLL_SECONDS) -> bytes | None:
         if self._closed:
             return b""
@@ -312,6 +391,8 @@ class SshWebTerminalProcess:
             if not ready:
                 return None
             return os.read(self.master_fd, READ_CHUNK_BYTES)
+        except (BlockingIOError, InterruptedError):
+            return None
         except OSError:
             return b""
 
