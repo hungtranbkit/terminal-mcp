@@ -219,6 +219,89 @@ def test_blocked_marker_ends_task(tmp_path):
     assert len(pane.sent) == 1
 
 
+def test_codex_rate_limit_menu_after_current_done_marker_keeps_completion(tmp_path):
+    """A post-turn model-switch menu is UI attention, not lost task completion."""
+    clock = Clock()
+    ids = {}
+    advisory = ("Approaching rate limits\n"
+                "Switch to gpt-6-luna\n"
+                "Enter to select · Esc to cancel")
+    pane = FakePane(
+        agent="codex", busy_ticks=2,
+        script=lambda _n, _text: f"● All acceptance checks pass.\n● TMCP-DONE:{ids['id']}\n{advisory}")
+    original_status = pane.status
+
+    def status(target):
+        result = original_status(target)
+        if advisory in "\n".join(pane.output) and result.get("state") == "IDLE":
+            return {"state": "WAITING_INPUT", "reason": "Codex rate-limit model-switch advisory"}
+        return result
+
+    pane.status = status
+    sup = DirectTaskSupervisor(DirectTaskStore(tmp_path / "direct.db"), send=pane.send,
+                               status=pane.status, tail=pane.tail, clock=clock,
+                               settle_seconds=5)
+    ids["id"] = sup.start("codex-session", text="finish the requested implementation")["task"]["task_id"]
+
+    _run(sup, clock, 4)
+    task = sup.get(ids["id"], refresh=False)["task"]
+
+    assert task["state"] == "DONE"
+    assert task["business_complete"] is True
+    assert task["turn_state"] == "WAITING_INPUT"  # UI attention stays visible
+    assert task["wait_reason"] == "POST_COMPLETION_ADVISORY"
+    assert task["dispatches"] == 1
+    assert len(pane.sent) == 1
+    assert "owner attention" in task["next_action"]
+    sup.tick()
+    assert len(pane.sent) == 1, "completed tasks must never receive a duplicate continuation"
+
+
+@pytest.mark.parametrize(("case", "turn_state"), [
+    ("wrong_task_id", "WAITING_INPUT"),
+    ("stale_marker", "WAITING_INPUT"),
+    ("permission_prompt", "WAITING_INPUT"),
+    ("transport_unknown", "UNKNOWN"),
+    ("still_running", "RUNNING"),
+])
+def test_rate_limit_menu_does_not_settle_unbound_or_active_completion(tmp_path, case, turn_state):
+    clock = Clock()
+    class ControlledPane(FakePane):
+        forced_state = None
+
+        def status(self, target):
+            if self.forced_state is not None:
+                return {"state": self.forced_state, "reason": "synthetic status",
+                        "agent_type": "codex"}
+            return super().status(target)
+
+    pane = ControlledPane(agent="codex")
+    sup = _supervisor(tmp_path, pane, clock)
+    task_id = sup.start("codex-session", mode="agent", text="finish the implementation")["task"]["task_id"]
+    task = sup.store.get(task_id)
+    marker_id = "dt_ffffffffffffffff" if case == "wrong_task_id" else task_id
+    marker = f"● TMCP-DONE:{marker_id}"
+    echo = f"> {task['dispatch_needle']}"
+    advisory = "Approaching rate limits\nSwitch to gpt-6-luna\nEnter to select · Esc to cancel"
+    if case == "stale_marker":
+        pane.output = [marker, echo, advisory]
+    elif case == "permission_prompt":
+        pane.output = [echo, marker, advisory, "Do you want to run this command?"]
+    else:
+        pane.output = [echo, marker, advisory]
+    sup.store.update(task_id, state="RUNNING", receipt="EXECUTION_ACCEPTED", dispatches=1,
+                     accepted_at=clock.now, last_dispatch_at=clock.now, agent="codex")
+    pane.forced_state = turn_state
+
+    sup.tick()
+    current = sup.get(task_id, refresh=False)["task"]
+
+    assert current["state"] != "DONE", case
+    assert current["business_complete"] is False
+    assert current["dispatches"] == 1
+    assert len(pane.sent) == 1
+
+
 def test_shell_steps_run_sequentially_and_end_only_on_explicit_completion(tmp_path):
     clock = Clock()
     ids = {}

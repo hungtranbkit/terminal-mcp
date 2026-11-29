@@ -212,6 +212,34 @@ def detect_waiting_input(output: str) -> tuple[bool, str]:
     return False, "no high-confidence input prompt in the last four non-empty lines"
 
 
+def codex_rate_limit_model_switch_menu(output: str) -> bool:
+    """Recognize only Codex's visible rate-limit model-switch advisory.
+
+    This is still an interactive UI state: callers must preserve the human
+    attention signal and must never select a model automatically. Requiring
+    the exact advisory, exact option, and selection/cancel chrome keeps this
+    distinct from permission, login, credential, and arbitrary unknown text.
+    """
+    lines = [line.strip() for line in str(output or "").splitlines() if line.strip()][-12:]
+    if not lines:
+        return False
+    text = "\n".join(lines)
+    if not re.search(r"^Approaching rate limits\s*$", text, re.IGNORECASE | re.MULTILINE):
+        return False
+    if not re.search(r"^Switch to gpt-6-luna\s*$", text, re.IGNORECASE | re.MULTILINE):
+        return False
+    if not re.search(r"enter to select", text, re.IGNORECASE):
+        return False
+    if not re.search(r"esc to cancel", text, re.IGNORECASE):
+        return False
+    # A genuine permission/authentication prompt always remains a human gate,
+    # even if stale model-switch text is still visible in the same viewport.
+    if re.search(r"\b(permission|approval|approve|allow|trust|login|password|credential|authenticate)\b"
+                 r"|do you want to|run this command", text, re.IGNORECASE):
+        return False
+    return True
+
+
 def classify_permission_request(output: str, *, cwd: str | None,
                                 allowed_roots: tuple[str, ...] | list[str]) -> dict | None:
     """Classify a visible tool permission prompt without approving it.
@@ -266,6 +294,9 @@ def classify_status(session: SessionInfo, output: str, now: int | None = None) -
     command = normalize_command(session.pane_current_command)
     waiting, reason = detect_waiting_input(output)
     if waiting:
+        if command == "codex" and codex_rate_limit_model_switch_menu(output):
+            return ("WAITING_INPUT", True,
+                    "Codex rate-limit model-switch advisory; owner selection required")
         # The command is restated so a caller can tell an agent's dialog
         # (e.g. Codex's boot hooks menu) from a shell prompt (issue #52: a
         # supervised task on a Codex pane was misfiled as mode=shell).

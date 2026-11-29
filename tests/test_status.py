@@ -20,6 +20,27 @@ def test_waiting_prompt_near_bottom():
     assert "matched" in reason
 
 
+def test_codex_rate_limit_model_switch_remains_owner_attention():
+    output = ("Approaching rate limits\n"
+              "Switch to gpt-6-luna\n"
+              "Enter to select · Esc to cancel")
+    state, required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "WAITING_INPUT"
+    assert required is True
+    assert "owner selection required" in reason
+
+
+def test_codex_rate_limit_advisory_does_not_mask_permission_prompt():
+    output = ("Approaching rate limits\n"
+              "Switch to gpt-6-luna\n"
+              "Do you want to run this command?\n"
+              "Enter to select · Esc to cancel")
+    state, required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "WAITING_INPUT"
+    assert required is True
+    assert "owner selection required" not in reason
+
+
 def test_old_prompt_not_false_positive():
     output = "Do you want to continue? [y/N]\n" + "\n".join(f"line {i}" for i in range(20))
     assert not detect_waiting_input(output)[0]
