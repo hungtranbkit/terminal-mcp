@@ -7,6 +7,7 @@ on:
       - 'terminal_mcp/webterm.py'
       - 'terminal_mcp/node_ssh.py'
       - 'terminal_mcp/vendor/xterm/**'
+      - 'tests/test_webterm_pty_input.py'
       - 'tests/test_webterm_mobile_input_browser.py'
       - 'tests/test_nodes_ssh_web_browser.py'
       - '.github/workflows/webterm-mobile.yml'
@@ -25,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -44,8 +46,25 @@ jobs:
           import xml.etree.ElementTree as ET
           root = ET.parse('webterm-browser-results.xml').getroot()
           cases = root.findall('.//testcase')
-          assert len(cases) >= 4, f'Expected at least four browser cases, got {len(cases)}'
+          assert len(cases) >= 5, f'Expected at least five browser cases, got {len(cases)}'
           assert not any(c.find('skipped') is not None for c in cases), 'Skipped browser case'
           assert not any(c.find('failure') is not None or c.find('error') is not None for c in cases), 'Browser failure'
           print(f'{len(cases)} browser cases executed without skips')
           PY
+
+  raw-pty:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest -q tests/test_webterm_pty_input.py
