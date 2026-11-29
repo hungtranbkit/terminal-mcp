@@ -951,7 +951,8 @@ class DirectTaskSupervisor:
             if (marker is not None and marker[0] == "DONE"
                     and task.get("receipt") == RECEIPT_EXECUTION_ACCEPTED
                     and task.get("dispatches", 0) > 0 and task.get("accepted_at")
-                    and task.get("agent") == "codex" and turn_state == "WAITING_INPUT"
+                    and task.get("agent") == "codex" and agent_of(observed) == "codex"
+                    and turn_state == "WAITING_INPUT"
                     and codex_rate_limit_model_switch_menu(output or "")
                     and _done_marker_follows_dispatch_echo(
                         output or "", task["task_id"], task.get("dispatch_needle") or "")):

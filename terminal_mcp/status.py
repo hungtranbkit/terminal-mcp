@@ -224,13 +224,21 @@ def codex_rate_limit_model_switch_menu(output: str) -> bool:
     if not lines:
         return False
     text = "\n".join(lines)
-    if not re.search(r"^Approaching rate limits\s*$", text, re.IGNORECASE | re.MULTILINE):
-        return False
-    if not re.search(r"^Switch to gpt-6-luna\s*$", text, re.IGNORECASE | re.MULTILINE):
-        return False
-    if not re.search(r"enter to select", text, re.IGNORECASE):
-        return False
-    if not re.search(r"esc to cancel", text, re.IGNORECASE):
+    patterns = (
+        re.compile(r"^Approaching rate limits\s*$", re.IGNORECASE),
+        re.compile(r"^Switch to gpt-6-luna for lower credit usage\?\s*$", re.IGNORECASE),
+        re.compile(r"^(?:[›❯>]\s*)?1[.)]\s*Switch to gpt-6-luna\b.*$", re.IGNORECASE),
+        re.compile(r"^(?:[›❯>]\s*)?2[.)]\s*Keep current model\s*$", re.IGNORECASE),
+        re.compile(r"^(?:[›❯>]\s*)?3[.)]\s*Keep current model \(never show again\).*$", re.IGNORECASE),
+        re.compile(r"enter\s+select\s*[·•]\s*esc\s+back", re.IGNORECASE),
+    )
+    positions = []
+    for pattern in patterns:
+        index = next((i for i, line in enumerate(lines) if pattern.search(line)), None)
+        if index is None:
+            return False
+        positions.append(index)
+    if positions != sorted(positions):
         return False
     # A genuine permission/authentication prompt always remains a human gate,
     # even if stale model-switch text is still visible in the same viewport.
@@ -292,15 +300,24 @@ def classify_permission_request(output: str, *, cwd: str | None,
 
 def classify_status(session: SessionInfo, output: str, now: int | None = None) -> tuple[str, bool, str]:
     command = normalize_command(session.pane_current_command)
+    codex_advisory = command == "codex" and codex_rate_limit_model_switch_menu(output)
     waiting, reason = detect_waiting_input(output)
     if waiting:
-        if command == "codex" and codex_rate_limit_model_switch_menu(output):
+        if codex_advisory:
+            ui_state, ui_reason = detect_agent_ui_state(output)
+            if ui_state == "RUNNING":
+                return "RUNNING", False, f"{ui_reason}; current command is codex"
             return ("WAITING_INPUT", True,
                     "Codex rate-limit model-switch advisory; owner selection required")
         # The command is restated so a caller can tell an agent's dialog
         # (e.g. Codex's boot hooks menu) from a shell prompt (issue #52: a
         # supervised task on a Codex pane was misfiled as mode=shell).
         return "WAITING_INPUT", True, f"{reason}; current command is {command or 'unknown'!r}"
+    if codex_advisory:
+        ui_state, ui_reason = detect_agent_ui_state(output)
+        if ui_state == "RUNNING":
+            return "RUNNING", False, f"{ui_reason}; current command is codex"
+        return "WAITING_INPUT", True, "Codex rate-limit model-switch advisory; owner selection required"
     if session.pane_dead:
         return "IDLE", False, "tmux reports the active pane is dead"
     # Claude is visibly unusable until its owner completes /login.  This
