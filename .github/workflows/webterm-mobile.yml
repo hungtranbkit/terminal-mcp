@@ -1,0 +1,51 @@
+name: Web terminal mobile browser checks
+
+on:
+  pull_request:
+    paths:
+      - 'terminal_mcp/dashboard.py'
+      - 'terminal_mcp/webterm.py'
+      - 'terminal_mcp/node_ssh.py'
+      - 'terminal_mcp/vendor/xterm/**'
+      - 'tests/test_webterm_mobile_input_browser.py'
+      - 'tests/test_nodes_ssh_web_browser.py'
+      - '.github/workflows/webterm-mobile.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webterm-mobile-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  browser-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install -e '.[test,browser]'
+      - run: python -m playwright install --with-deps chromium
+      - name: Run explicit browser fixtures
+        run: >-
+          python -m pytest -q -m browser_smoke
+          tests/test_webterm_mobile_input_browser.py
+          tests/test_nodes_ssh_web_browser.py
+          --junitxml=webterm-browser-results.xml
+      - name: Reject skipped or missing browser cases
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('webterm-browser-results.xml').getroot()
+          cases = root.findall('.//testcase')
+          assert len(cases) >= 4, f'Expected at least four browser cases, got {len(cases)}'
+          assert not any(c.find('skipped') is not None for c in cases), 'Skipped browser case'
+          assert not any(c.find('failure') is not None or c.find('error') is not None for c in cases), 'Browser failure'
+          print(f'{len(cases)} browser cases executed without skips')
+          PY
