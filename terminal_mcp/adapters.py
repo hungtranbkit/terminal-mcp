@@ -513,6 +513,34 @@ def _shows_genuine_progress(before: list[str], after: list[str]) -> bool:
     return before[:-1] != after[:-1]
 
 
+def codex_model_choice_prompt(lines: list[str]) -> bool:
+    """Recognize the rate-limit model selection menu from current CLI chrome.
+
+    Live Codex variants render either "enter select · esc back" or
+    "Press enter to confirm or esc to go back". Require all three numbered
+    choices AND the bottom key hint. An isolated phrase or historical menu
+    in scrollback is not a dispatch hold. This never selects a model.
+    """
+    recent = [line.strip() for line in lines if line.strip()][-12:]
+    if not recent or not re.fullmatch(
+        r"(?:enter select\s*[·•]\s*esc back|press enter to confirm or esc to go back)",
+        recent[-1], re.IGNORECASE
+    ):
+        return False
+    options = [
+        r"(?:[›❯>]\s*)?1\.\s+Switch to [a-z0-9][a-z0-9.-]*(?:\s+.*)?",
+        r"(?:[›❯>]\s*)?2\.\s+Keep current model",
+        r"(?:[›❯>]\s*)?3\.\s+Keep current model \(never show again\)(?:\s+.*)?",
+    ]
+    found = -1
+    for pattern in options:
+        found = next((i for i in range(found + 1, len(recent) - 1)
+                      if re.fullmatch(pattern, recent[i], re.IGNORECASE)), -1)
+        if found < 0:
+            return False
+    return any(re.match(r"^[›❯>]\s*[123]\.\s", line) for line in recent[:-1])
+
+
 def codex_pending_question(lines: list[str]) -> bool:
     """Recognize the actionable Codex question chip above its live composer.
 
@@ -550,7 +578,8 @@ class CodexAdapter(AgentAdapter):
     def identify_target_state(self, lines: list[str]) -> str:
         if tool_permission_prompt(lines):
             return TARGET_WAITING
-        if codex_folder_trust_prompt(lines) or codex_pending_question(lines):
+        if (codex_folder_trust_prompt(lines) or codex_pending_question(lines)
+                or codex_model_choice_prompt(lines)):
             return TARGET_WAITING
         tail = _tail(lines, 6)
         if any(self._IDLE_COMPOSER.search(line) for line in tail.splitlines()):
@@ -563,6 +592,7 @@ class CodexAdapter(AgentAdapter):
 
     def can_submit_now(self, lines: list[str]) -> bool:
         return (not codex_pending_question(lines)
+                and not codex_model_choice_prompt(lines)
                 and not _match_any(_WORKING_PATTERNS, _tail(lines, 6)))
 
     def submit_ack_evidence(self, before: list[str], after: list[str], sent_text: str) -> bool:
@@ -605,6 +635,7 @@ class CodexAdapter(AgentAdapter):
 
     def safe_recovery_allowed(self, lines: list[str]) -> bool:
         return (not codex_pending_question(lines)
+                and not codex_model_choice_prompt(lines)
                 and not _match_any(_WORKING_PATTERNS, _tail(lines, 6)))
 
 

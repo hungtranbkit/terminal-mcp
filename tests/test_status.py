@@ -870,3 +870,54 @@ def test_a_permission_prompt_still_wins_over_the_composer_check():
     state, waiting, _why = classify_status(info("claude", 100), pane, now=100)
     assert state == "WAITING_INPUT"
     assert waiting is True
+
+
+def test_codex_rate_limit_model_selection_menu_waits_and_blocks_dispatch():
+    from terminal_mcp.adapters import CodexAdapter, TARGET_WAITING
+    pane = (
+        "› 1. Switch to gpt-6-luna                   Fast and affordable model for easier\n"
+        "                                            tasks.\n"
+        "  2. Keep current model\n"
+        "  3. Keep current model (never show again)  Hide future rate limit reminders\n"
+        "                                            about switching models\n"
+        "  enter select · esc back\n"
+    )
+    for command in ("codex", "node"):
+        state, needed, reason = classify_status(info(command, activity=1), pane, now=200000)
+        assert (state, needed) == ("WAITING_INPUT", True)
+        assert "model selection" in reason
+    adapter = CodexAdapter()
+    assert adapter.identify_target_state(pane.splitlines()) == TARGET_WAITING
+    assert not adapter.can_submit_now(pane.splitlines())
+    assert not adapter.safe_recovery_allowed(pane.splitlines())
+
+
+def test_codex_rate_limit_menu_other_footer_and_selection():
+    pane = (
+        "  1. Switch to gpt-5.6-luna                 Legacy fast model for simpler\n"
+        "                                            tasks.\n"
+        "› 2. Keep current model\n"
+        "  3. Keep current model (never show again)  Hide future rate limit reminders\n"
+        "                                            about switching models.\n"
+        "  Press enter to confirm or esc to go back"
+    )
+    assert classify_status(info("codex"), pane, now=200000)[:2] == ("WAITING_INPUT", True)
+
+
+def test_codex_model_selection_rejects_historical_or_incomplete_chrome():
+    from terminal_mcp.adapters import codex_model_choice_prompt
+    menu = (
+        "› 1. Switch to gpt-6-luna\n"
+        "  2. Keep current model\n"
+        "  3. Keep current model (never show again)\n"
+        "enter select · esc back"
+    )
+    assert codex_model_choice_prompt(menu.splitlines())
+    for pane in (
+        "enter select · esc back",
+        menu.replace("2. Keep current model\n", ""),
+        menu.replace("› ", ""),
+        menu + "\n› Ask Codex to do anything\nGPT-6-Luna default · workspace",
+        menu + "\n" + "\n".join("new output" for _ in range(14)),
+    ):
+        assert not codex_model_choice_prompt(pane.splitlines())

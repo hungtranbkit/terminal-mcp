@@ -218,6 +218,8 @@ def detect_waiting_input(output: str) -> tuple[bool, str]:
         return True, "tool approval requires an explicit owner decision; no automatic permission grant"
     if adapters.codex_folder_trust_prompt(lines):
         return True, "Codex folder trust prompt requires an explicit owner decision"
+    if adapters.codex_model_choice_prompt(lines):
+        return True, "Codex model selection menu requires input; no model selected automatically"
     recent = lines[-12:]
     # Common full-screen pagers are interactive even when their prompt has no
     # question mark. Restrict these exact affordances to the bottom line so
