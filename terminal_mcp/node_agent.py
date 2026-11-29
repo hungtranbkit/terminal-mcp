@@ -1204,7 +1204,8 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
                 lambda: WindowsTerminalViewer(terminal.tmux, session, readonly=readonly)
             )
         try:
-            await websocket.send_json({"type": "ready", "session": session, "readonly": readonly})
+            await websocket.send_json({"type": "ready", "session": session, "readonly": readonly,
+                                       "input_ack": tmux_binary is not None})
             await pump_websocket(websocket, proc)
         finally:
             await anyio.to_thread.run_sync(proc.close)

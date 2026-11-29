@@ -12765,9 +12765,14 @@ WEBTERM_HTML = """<!doctype html>
     let reconnectTimer = null;
     let readonlyMode = true;
     let inputReady = false;
+    let inputAck = false;
+    let nextInputId = 0;
+    let pendingInput = null;
+    let uncertainInput = false;
     const textEncoder = new TextEncoder();
     const mobileDraft = document.getElementById('mobileDraft');
     const mobileStatus = document.getElementById('mobileStatus');
+    const mobileSend = document.getElementById('mobileSend');
     const mobileCopyFallback = document.getElementById('mobileCopyFallback');
     const inputControls = document.querySelectorAll('[data-pty-input]');
     const INPUT_FRAME_LIMIT = 65536; // Same as webterm.MAX_INPUT_FRAME_BYTES.
@@ -12776,14 +12781,33 @@ WEBTERM_HTML = """<!doctype html>
       return inputReady && !readonlyMode && ws && ws.readyState === WebSocket.OPEN;
     }
 
-    function setInputReady(ready) {
-      inputReady = ready;
+    const uncertainMessage = 'Một phần lệnh có thể đã đến terminal. Bản nháp được giữ lại. Kiểm tra terminal trước khi gửi lại.';
+
+    function updateInputControls() {
       const enabled = !!canSendInput();
       term.options.disableStdin = !enabled;
-      inputControls.forEach(control => { control.disabled = !enabled; });
-      mobileStatus.textContent = enabled
-        ? 'Dán vào ô rồi bấm Gửi để thực thi. Enter trong ô chỉ xuống dòng.'
-        : 'Chưa kết nối hoặc chỉ có quyền xem. Không thể gửi lệnh.';
+      inputControls.forEach(control => { control.disabled = !enabled || !!pendingInput; });
+      mobileSend.disabled = !enabled || !inputAck || !!pendingInput;
+    }
+
+    function finishInput(message, uncertain) {
+      clearTimeout(pendingInput.timer);
+      pendingInput = null;
+      uncertainInput = uncertain;
+      updateInputControls();
+      mobileStatus.textContent = message;
+    }
+
+    function setInputReady(ready) {
+      inputReady = ready;
+      if (!ready && pendingInput) finishInput(uncertainMessage, true);
+      updateInputControls();
+      if (uncertainInput || pendingInput) return;
+      mobileStatus.textContent = !canSendInput()
+        ? 'Chưa kết nối hoặc chỉ có quyền xem. Không thể gửi lệnh.'
+        : inputAck
+          ? 'Dán vào ô rồi bấm Gửi. Enter trong ô chỉ xuống dòng.'
+          : 'Kết nối này chưa hỗ trợ xác nhận gửi bản nháp.';
     }
 
     function sendInput(data) {
@@ -12800,27 +12824,47 @@ WEBTERM_HTML = """<!doctype html>
       }
     }
 
-    document.getElementById('mobileSend').onclick = () => {
-      // Native paste and typing only edit this draft; only this explicit
-      // button sends the text and terminal Enter on the existing socket.
-      const command = mobileDraft.value.replace(/\\r\\n|\\n|\\r/g, '\\r');
+    mobileSend.onclick = () => {
+      if (!canSendInput() || !inputAck || pendingInput) return;
+      const socket = ws;
+      const draft = mobileDraft.value;
+      const command = draft.replace(/\\r\\n|\\n|\\r/g, '\\r');
       const data = command.endsWith('\\r') ? command : command + '\\r';
-      if (sendInput(data)) mobileDraft.value = '';
+      const size = textEncoder.encode(data).length;
+      if (size > INPUT_FRAME_LIMIT) {
+        mobileStatus.textContent = 'Lệnh quá dài (tối đa 64 KiB). Hãy chia nhỏ.';
+        return;
+      }
+      if (uncertainInput && !confirm(uncertainMessage + ' Bạn vẫn muốn gửi?')) return;
+      const id = ++nextInputId;
+      try { socket.send(JSON.stringify({ type: 'input', id, data })); }
+      catch (error) {
+        mobileStatus.textContent = uncertainInput ? uncertainMessage : 'Không gửi được lệnh. Bản nháp được giữ lại.';
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (ws !== socket || pendingInput?.id !== id) return;
+        setInputReady(false);
+        socket.close();
+      }, 5000);
+      pendingInput = { id, size, draft, timer };
+      updateInputControls();
+      mobileStatus.textContent = 'Đang chờ terminal xác nhận đã nhận dữ liệu…';
     };
 
     document.getElementById('mobilePaste').onclick = async () => {
-      if (!canSendInput()) return;
+      if (!canSendInput() || pendingInput) return;
       const socket = ws;
       const original = mobileDraft.value;
       const start = mobileDraft.selectionStart, end = mobileDraft.selectionEnd;
       try {
         const value = await navigator.clipboard.readText();
-        if (ws !== socket || !canSendInput() || mobileDraft.value !== original ||
+        if (ws !== socket || !canSendInput() || pendingInput || mobileDraft.value !== original ||
             mobileDraft.selectionStart !== start || mobileDraft.selectionEnd !== end) return;
         mobileDraft.setRangeText(value, start, end, 'end');
         mobileStatus.textContent = 'Đã dán vào ô. Chưa gửi lệnh.';
       } catch (error) {
-        if (ws !== socket || !canSendInput()) return;
+        if (ws !== socket || !canSendInput() || pendingInput) return;
         mobileDraft.focus();
         mobileStatus.textContent = 'Nhấn giữ trong ô nhập để chọn Dán bằng bàn phím iPhone.';
       }
@@ -12890,6 +12934,7 @@ WEBTERM_HTML = """<!doctype html>
     async function connect() {
       clearTimeout(reconnectTimer);
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      inputAck = false;
       setInputReady(false);
       if (sshMode) {
         if (checkingSsh || closedByUser) return;
@@ -12940,7 +12985,8 @@ WEBTERM_HTML = """<!doctype html>
           if (!payload || typeof payload !== 'object') return;
           if (payload.type === 'ready') {
             readonlyMode = payload.readonly !== false;
-            setInputReady(true);
+            inputAck = payload.input_ack === true;
+            setInputReady(!closedByUser && socket.readyState === WebSocket.OPEN);
             connPillEl.textContent = '● LIVE'; connPillEl.className = 'pill on';
             modePillEl.style.display = '';
             if (readonlyMode) {
@@ -12953,6 +12999,17 @@ WEBTERM_HTML = """<!doctype html>
               attachPillEl.textContent = payload.attached ? '● attached (nơi khác)' : '○ detached';
               attachPillEl.className = payload.attached ? 'pill warn' : 'pill';
               takeoverBtnEl.style.display = (payload.attached && !readonlyMode && !takeover) ? '' : 'none';
+            }
+          } else if (payload.type === 'input_ack' && pendingInput?.id === payload.id && canSendInput()) {
+            if (payload.complete === true && payload.forwarded === pendingInput.size) {
+              if (mobileDraft.value === pendingInput.draft) mobileDraft.value = '';
+              finishInput('PTY đã nhận toàn bộ dữ liệu. Chưa xác nhận lệnh đã chạy.', false);
+            } else if (payload.complete === false && payload.forwarded === 0) {
+              finishInput('PTY chưa nhận dữ liệu. Bản nháp được giữ lại.', uncertainInput);
+            } else {
+              inputReady = false;
+              finishInput(uncertainMessage, true);
+              socket.close();
             }
           } else if (payload.type === 'closed') {
             setInputReady(false);
@@ -18184,7 +18241,8 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
             terminal.audit.record(action="node_ssh_terminal_open", session=None, node_id=node_id,
                                   result="OPENED", source_transport="dashboard")
             try:
-                await websocket.send_json({"type": "ready", "session": "managed-ssh-terminal", "readonly": False})
+                await websocket.send_json({"type": "ready", "session": "managed-ssh-terminal",
+                                           "readonly": False, "input_ack": True})
                 await pump_websocket(websocket, proc)
             finally:
                 await anyio.to_thread.run_sync(proc.close)
@@ -18255,7 +18313,7 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         )
         try:
             await websocket.send_json({"type": "ready", "session": session, "readonly": not input_enabled,
-                                       "attached": access.get("attached", False)})
+                                       "attached": access.get("attached", False), "input_ack": True})
             await pump_websocket(websocket, proc)
         finally:
             await anyio.to_thread.run_sync(proc.close)
