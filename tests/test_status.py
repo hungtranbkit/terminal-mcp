@@ -1,3 +1,5 @@
+import pytest
+
 from terminal_mcp.models import SessionInfo
 from terminal_mcp.status import (
     classify_status,
@@ -18,6 +20,36 @@ def test_waiting_prompt_near_bottom():
     waiting, reason = detect_waiting_input("work\nDo you want to continue? [y/N]")
     assert waiting
     assert "matched" in reason
+
+
+@pytest.mark.parametrize("historical_output", [
+    "Do you want to continue? [y/N]",
+    "⏵⏵ esc to interrupt · working",
+])
+def test_dead_pane_status_ignores_historical_prompt_and_busy_footer(historical_output):
+    state, input_required, reason = classify_status(
+        info("codex", activity=0, dead=True), historical_output, now=10_000)
+
+    assert state == "UNKNOWN"
+    assert input_required is False
+    assert "pane is dead" in reason
+    assert "outcome is unknown" in reason
+
+
+def test_live_pane_permission_prompt_still_requires_owner_input():
+    state, input_required, _reason = classify_status(
+        info("codex", activity=0, dead=False),
+        "Do you want to continue? [y/N]", now=10_000)
+
+    assert (state, input_required) == ("WAITING_INPUT", True)
+
+
+def test_missing_pane_output_does_not_infer_dead_or_completion():
+    state, input_required, _reason = classify_status(
+        info("codex", activity=0, dead=False), "", now=10_000)
+
+    assert state == "UNKNOWN"
+    assert input_required is False
 
 
 CODEX_RATE_LIMIT_MENU = "\n".join((

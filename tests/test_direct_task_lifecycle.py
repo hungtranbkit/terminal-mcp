@@ -143,6 +143,29 @@ def test_idle_after_turn_is_not_done_and_controller_resumes_until_explicit_done(
     assert len({key for _text, key in pane.sent}) == 3
 
 
+def test_dead_pane_unknown_does_not_complete_or_redispatch_supervised_task(tmp_path):
+    clock = Clock()
+    pane = FakePane()
+    sup = _supervisor(tmp_path, pane, clock)
+    task_id = sup.start("codex-session", mode="agent", text="continue the task")["task"]["task_id"]
+    sup.store.update(task_id, state="RUNNING", receipt="EXECUTION_ACCEPTED", dispatches=1,
+                     accepted_at=clock.now, last_dispatch_at=clock.now, agent="codex")
+    sends_before = pane.send_attempts
+    pane.output = ["Do you want to continue? [y/N]", "esc to interrupt · old turn"]
+    sup._status = lambda _target: {
+        "state": "UNKNOWN", "reason": "tmux reports the active pane is dead; task outcome is unknown",
+        "agent_type": "codex", "exists": True,
+    }
+
+    sup.tick()
+    task = sup.get(task_id, refresh=False)["task"]
+
+    assert task["state"] == "RUNNING"
+    assert task["business_complete"] is False
+    assert task["dispatches"] == 1
+    assert pane.send_attempts == sends_before
+
+
 TASK: dict[str, str] = {}
 
 
