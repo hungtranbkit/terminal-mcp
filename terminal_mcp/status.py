@@ -328,6 +328,12 @@ def classify_permission_request(output: str, *, cwd: str | None,
 
 def classify_status(session: SessionInfo, output: str, now: int | None = None) -> tuple[str, bool, str]:
     command = normalize_command(session.pane_current_command)
+    # tmux pane liveness is authoritative process evidence. A dead pane may
+    # still have old approval dialogs or agent footers in its captured
+    # transcript; those describe history and must not mask the exit. Keep the
+    # task outcome UNKNOWN: process exit alone is never task completion.
+    if session.pane_dead:
+        return "UNKNOWN", False, "tmux reports the active pane is dead; task outcome is unknown"
     codex_advisory = command == "codex" and codex_rate_limit_model_switch_menu(output)
     waiting, reason = detect_waiting_input(output)
     if waiting:
@@ -346,8 +352,6 @@ def classify_status(session: SessionInfo, output: str, now: int | None = None) -
         if ui_state == "RUNNING":
             return "RUNNING", False, f"{ui_reason}; current command is codex"
         return "WAITING_INPUT", True, "Codex rate-limit model-switch advisory; owner selection required"
-    if session.pane_dead:
-        return "IDLE", False, "tmux reports the active pane is dead"
     if command == "codex" and adapters.codex_pending_question(output.splitlines()):
         return ("WAITING_INPUT", True,
                 "Codex pending question requires an answer; preserve session, do not infer progress")
