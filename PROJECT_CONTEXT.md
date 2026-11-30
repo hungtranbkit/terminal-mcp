@@ -1,3 +1,11 @@
+## Dead-pane status precedence — 2026-11-30 (PR candidate; not deployed)
+
+- Reproduced on `main` `aa275b95c34452633987392a27a071c36c1c30ee`: `classify_status()` returned `WAITING_INPUT` for a tmux-dead Codex pane when its retained capture still contained a confirmation prompt. A dead pane with stale busy chrome was also not consistently represented as unavailable.
+- Candidate commit `8e25b987c061c31a8a1e543111f439e123714557` on `fix/codex/dead-pane-status-precedence-20261130` moves the authoritative `SessionInfo.pane_dead` check before transcript classification. Dead panes now return `UNKNOWN`, `input_required=False`, and an explicit unknown-task-outcome reason. It does not infer task completion or cancel/reopen/redispatch tasks. Live prompts remain `WAITING_INPUT`; empty captures with a live pane remain `UNKNOWN`.
+- Added status regressions for stale prompt, stale busy footer, active permission prompt, and empty output, plus a direct-task lifecycle regression confirming dead-pane `UNKNOWN` does not complete or redispatch an accepted task.
+- Verification: RED on baseline for dead-pane/stale confirmation prompt (`WAITING_INPUT` vs expected `UNKNOWN`); GREEN after fix: `python3 -m pytest -q tests/test_status.py tests/test_direct_task_lifecycle.py` — **115 passed**. `python3 -m compileall -q terminal_mcp/status.py tests/test_status.py tests/test_direct_task_lifecycle.py` and `git diff --check` passed.
+- Worktree `/home/dell/.cache/terminal-mcp/dead-pane-status-precedence-20261130` was clean after source commit. PR/review and production status verification remain pending; do not treat the reported NEC pane/task state as independently checked runtime evidence.
+
 # PROJECT_CONTEXT.md
 
 ## 2026-11-30 — PR #148 integrated with current main and focused regression verified
