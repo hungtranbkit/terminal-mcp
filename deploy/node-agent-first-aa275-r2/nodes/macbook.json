@@ -1,0 +1,20 @@
+{
+  "node_id": "macbook",
+  "hostname": "mac-MacBookPro14-3",
+  "unit": "terminal-node-agent.service",
+  "repo": "/home/mac/terminal-mcp",
+  "venv_python": "/home/mac/terminal-mcp/.venv/bin/python",
+  "exec_start": "/home/mac/terminal-mcp/.venv/bin/terminal-node-agent",
+  "config_env": "/home/mac/terminal-mcp/config.yaml",
+  "old_sha": "5d4ee0a29f2b98d6d35230bbe8d4881b402d328c",
+  "old_tree": "f2556e84c3b0ebd185aeec3e61474a18c36451db",
+  "old_dir": "/home/mac/.cache/terminal-mcp/release-5d4ee0a29f2b",
+  "new_dir": "/home/mac/.cache/terminal-mcp/release-aa275b95c344-agent-20261130",
+  "health_url": "http://100.124.8.38:8790/v1/health",
+  "_inventory_ref": "https://github.com/hungtranbkit/terminal-mcp/issues/128#issuecomment-7272973255",
+  "_observed_main_pid": 3362,
+  "_observed_tmux_server_pid": 6765,
+  "_observed_panes": 17,
+  "_observed_free_bytes": 379633119232,
+  "_observed_mem_available_kib": 6595396
+}
