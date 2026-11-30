@@ -903,7 +903,8 @@ class DirectTaskSupervisor:
     def _observe_failed(self, task: dict[str, Any], observed: dict[str, Any], now: float) -> dict[str, Any]:
         hop = _error_hop(observed)
         failures = task["observe_failures"] + 1
-        error = _clip(f"{observed.get('error') or 'not observable'}: {observed.get('reason') or ''}")
+        detail = observed.get("detail") or observed.get("reason") or ""
+        error = _clip(f"{observed.get('error') or 'not observable'}: {detail}")
         backoff = min(MAX_OBSERVE_BACKOFF_SECONDS, LOOP_INTERVAL_SECONDS * (2 ** min(failures, 5)))
         fields = {"observe_failures": failures, "last_error": error, "last_error_hop": hop,
                   "reason": _clip(f"target not observable ({hop}): {error}"),
