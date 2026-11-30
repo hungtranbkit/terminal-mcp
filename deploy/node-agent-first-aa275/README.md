@@ -1,0 +1,78 @@
+# Node-agent-first upgrade kit, candidate `aa275b95` (merged main: PR142 + PR148)
+
+**Why:** PR142 (`1d5ffe34`) makes the controller's remote create/reopen require agent
+`GET /v1/resolve-cwd` and `device`/`statvfs_free_bytes`/`statvfs_free_inodes` in `/v1/repo-evidence`.
+The live fleet agents (0.14.0) return 404 and omit those fields. So every agent must run this artifact
+**before** any HP controller upgrade, whether that is main/PR148/PR149 or PR147. The HP controller stays on `591b411` throughout.
+
+**Candidate:** `aa275b95c34452633987392a27a071c36c1c30ee`, tree `26c7484c5d3b8d7f079408a929185e54c74a05db`.
+It is identical to the PR148 head tree, and CI on that head was 4/4 SUCCESS. `pyproject.toml` blob `f638c2ef` is
+identical at every pinned old SHA, so there is no dependency change and the node's existing venv is reused untouched.
+Source travels as the offline bundle `source-aa275-agent.bundle` (98,043 B, prerequisite `5d4ee0a2`).
+`git bundle unbundle` writes no ref, no FETCH_HEAD and makes no network call. It is followed by `git worktree add --detach`.
+
+## Compatibility, checked in both directions
+- **Old controller → new agent:** the route set only grows. From `5d4ee0a`, three routes are added
+  (`/v1/resolve-cwd`, `/v1/session-lifecycle/{action}`, `/v1/sessions/{name}/send-guarded`) and none
+  are removed. The `node_agent.py` diff is insertions only, and `repo-evidence` only gains fields. Status
+  classification still returns only RUNNING/UNKNOWN/WAITING_INPUT. The heartbeat code is unchanged.
+- **New controller → new agent:** this is what the aa275 admission requires.
+- **Isolated live test** (`compat/run_compat.sh`): a real aa275 agent process on loopback, with its own HOME and tmux socket.
+  - **591b411 client:** health, create, list, status, repo-evidence, delete with confirm, and absence all PASS.
+  - **aa275 client:** the same steps PASS, plus `/v1/resolve-cwd` resolved and the exact controller `valid_probe` true.
+- **Agent-side suites at aa275:** 13 files, 372 passed (`node_agent*`, `node_client_permissions`, `node_registry`,
+  `issue93_capacity_admission`, `pr142_*`, `status`, `adapters`, `token_rotation`, `session_lifecycle*`).
+
+## Files
+- `node_upgrade.py` runs on the node. Commands:
+  - `--verify-packet`, `--inventory` (read-only, no secrets) and `--preflight` (read-only);
+  - `--stage`, which writes git objects and one worktree;
+  - `--activate` and `--rollback`.
+- `nodes/<id>.json` pins host, unit, ExecStart, config env, the old SHA/tree/dir, the new dir and the health URL.
+- `hp_side.py` with `hp.sh` runs on the controller host, in memory over ssh stdin, using the live controller code and tokens, which are never printed.
+  - `gate` is read-only and refuses on: unexpired work leases; a stale heartbeat; any non-terminal supervised task on that node with
+    `pending_advance`, a submit in flight, or a dispatch less than 60 s ago.
+  - `verify` checks: a heartbeat after the restart, `/v1/health`, `/v1/resolve-cwd`, repo-evidence statvfs evaluated with the
+    **verbatim aa275 controller predicate**, and every pre-upgrade session still listed by the old controller.
+  - `canary` runs create, kill (which saves reopen metadata), reopen, then delete with confirm through the live controller, and
+    verifies absence. The session name is unique, and delete always runs in `finally`.
+- `upgrade_node.sh <dell-linux|m910>` orchestrates one node:
+  1. gate;
+  2. copy the kit and run `sha256sum -c`;
+  3. stage and preflight;
+  4. pre-upgrade canary;
+  5. final gate;
+  6. activate;
+  7. verify and post-upgrade canary. A failure here triggers `--rollback`.
+
+## Activation and rollback contract
+- Preflight refuses on any of:
+  - a wrong host, or the unit not active;
+  - `KillMode` other than `process` (each node's tmux server lives **inside** the agent cgroup);
+  - a changed ExecStart or config env;
+  - effective cwd/PYTHONPATH not equal to the pinned old dir;
+  - an old source that is dirty or at a different SHA;
+  - a pyproject change;
+  - a drop-in that would not sort last;
+  - health not OK;
+  - an unreadable tmux server;
+  - less than 2 GiB free after the staging reserve, or MemAvailable below 512 MiB. A missing or unknown capacity reading also refuses.
+- Activate:
+  1. creates `zzzzzzzzzzzzzzzz-agent-aa275b95c344.conf` exclusively (WorkingDirectory + PYTHONPATH + KillMode=process);
+  2. runs daemon-reload and re-checks the effective source and KillMode;
+  3. restarts **only** the agent unit;
+  4. waits for a new MainPID with health OK and the running cwd equal to the new dir;
+  5. requires the same tmux server PID with every pane id and pid preserved.
+
+  Any failure after the restart rolls back automatically. A failure before the restart only removes its own drop-in.
+- Rollback removes only the byte-identical own drop-in, runs daemon-reload and requires the effective source to be the old dir again. It then restarts, waits for health,
+  and requires the panes and the tmux server to be preserved. It refuses if the drop-in was changed or the tmux server already changed.
+  It needs 0 extra bytes because the old dir is never touched. Receipts are written to `~/.cache/terminal-mcp/rollbacks/agent-aa275b95c344-<node>/`.
+
+## Owner-run nodes (macbook, nec1)
+There is no direct route from Dell. The node owner runs, read-only:
+`python3 -B node_upgrade.py --inventory terminal-node-agent.service` (or the unit's real name), then posts the
+JSON on terminal-mcp#128. A new kit revision then adds a pinned `nodes/<id>.json`. The owner then runs `--stage`,
+`--preflight` and `--activate` in an agreed window, and the release lane runs `./hp.sh gate|verify|canary <id>` around it.
+`dell-5530` and `mac17-macbook-pro` have been offline for weeks, and `win` runs a separate Windows agent. Each needs its own decision
+before any controller upgrade, because the new admission refuses those nodes rather than mis-placing work.
