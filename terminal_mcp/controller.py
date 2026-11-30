@@ -920,7 +920,8 @@ class ControllerService:
         """
         started = time.monotonic()
         if timeout_seconds <= MIN_BOUNDED_NODE_PROBE_SECONDS:
-            return {"error": "STATUS_PROBE_TIMEOUT", "session": session}
+            return {"error": "STATUS_PROBE_TIMEOUT", "session": session,
+                    "detail": "status probe budget below minimum"}
         resolution = self.resolve_session(session, timeout_seconds=timeout_seconds)
         if "error" in resolution:
             if resolution.get("error") == "RESOLUTION_TIMEOUT":
@@ -939,12 +940,14 @@ class ControllerService:
                     "detail": (node.last_error if node else None) or "node execution health is not OK"}
         remaining = float(timeout_seconds) - (time.monotonic() - started)
         if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
-            return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id}
+            return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id,
+                    "detail": "session resolution consumed status probe budget"}
         try:
             result = client.status(bare, timeout_seconds=min(MAX_BOUNDED_NODE_PROBE_SECONDS, remaining))
         except NodeClientError as exc:
             if (time.monotonic() - started) >= float(timeout_seconds) - MIN_BOUNDED_NODE_PROBE_SECONDS:
-                return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id}
+                return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id,
+                        "detail": "node status request exceeded remaining time budget"}
             return {"error": "NODE_UNREACHABLE", "node_id": node_id, "detail": str(exc)}
         if isinstance(result, dict):
             result.setdefault("node_id", node_id)
