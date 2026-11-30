@@ -50,6 +50,7 @@ from typing import Any
 
 from .adapters import codex_folder_trust_prompt
 from .redaction import redact_text
+from .status import codex_rate_limit_model_switch_menu
 
 _log = logging.getLogger(__name__)
 
@@ -274,6 +275,39 @@ def echoed_then_answered(output: str, needle: str) -> bool:
     end = found + len(wanted)
     last = max(index for index, start in enumerate(starts) if start <= end)
     return any(_AGENT_OUTPUT_LINE.match(line) for line in history[last + 1:])
+
+
+def _done_marker_follows_dispatch_echo(output: str, task_id: str, needle: str) -> bool:
+    """Bind an advisory-menu completion marker to this exact dispatch."""
+    lines = [line for line in str(output or "").splitlines() if line.strip()]
+    region = _composer_region(lines)
+    history = lines[:len(lines) - len(region)] if region else lines
+    parts = [_collapse(line.strip(" │┃║")) for line in history]
+    wanted = _collapse(needle)
+    if not wanted:
+        return False
+    joined = " ".join(parts)
+    echo_start = joined.rfind(wanted)
+    if echo_start < 0:
+        return False
+    offset = 0
+    for line, part in zip(history, parts):
+        marker = find_marker(line, task_id)
+        if marker is not None and marker[0] == "DONE" and offset > echo_start + len(wanted):
+            return True
+        offset += len(part) + 1
+    return False
+
+
+def _rate_limit_menu_follows_done_marker(output: str, task_id: str) -> bool:
+    """Require this pane's advisory to appear after its explicit DONE marker."""
+    lines = [line for line in str(output or "").splitlines() if line.strip()]
+    marker_positions = [i for i, line in enumerate(lines)
+                        if (marker := find_marker(line, task_id)) is not None
+                        and marker[0] == "DONE"]
+    menu_positions = [i for i, line in enumerate(lines)
+                      if re.fullmatch(r"\s*Approaching rate limits\s*", line, re.IGNORECASE)]
+    return bool(marker_positions and menu_positions and max(menu_positions) > max(marker_positions))
 
 
 def agent_of(observed: dict[str, Any]) -> str | None:
@@ -690,6 +724,9 @@ class DirectTaskSupervisor:
     def _view(self, task: dict[str, Any]) -> dict[str, Any]:
         state = task["state"]
         next_action = _NEXT_ACTIONS.get(state, "inspect")
+        if state == "DONE" and task.get("wait_reason") == "POST_COMPLETION_ADVISORY":
+            next_action = ("task is complete; the Codex rate-limit model-switch menu still needs "
+                           "owner attention. No model was selected automatically.")
         if state == "STUCK_COMPOSER" and (task.get("recovery_attempts") or 0) >= MAX_RECOVERY_ATTEMPTS:
             next_action = ("bounded Enter-only recovery is exhausted: press Enter in the session "
                            "or supervise_cancel. Never resend the text.")
@@ -698,6 +735,9 @@ class DirectTaskSupervisor:
             "agent": task.get("agent"),
             "state": state, "wait_reason": task.get("wait_reason"),
             "business_complete": state == "DONE",
+            "attention_state": ("POST_COMPLETION_ADVISORY"
+                                if task.get("wait_reason") == "POST_COMPLETION_ADVISORY"
+                                else "NEEDS_INPUT" if state == "WAITING_INPUT" else "NONE"),
             "running_confirmed": task.get("accepted_at") is not None,
             "receipt": task.get("receipt") or ("LEGACY_UNVERIFIED" if task["dispatches"] else None),
             "receipts": {
@@ -919,6 +959,20 @@ class DirectTaskSupervisor:
                 return self.store.update(
                     task["task_id"], **base, state=outcome, completed_at=now, wait_reason=None,
                     reason=_clip(detail or f"target printed TMCP-{outcome}"))
+            if (marker is not None and marker[0] == "DONE"
+                    and task.get("receipt") == RECEIPT_EXECUTION_ACCEPTED
+                    and task.get("dispatches", 0) > 0 and task.get("accepted_at")
+                    and task.get("agent") == "codex" and agent_of(observed) == "codex"
+                    and turn_state == "WAITING_INPUT"
+                    and codex_rate_limit_model_switch_menu(output or "")
+                    and _rate_limit_menu_follows_done_marker(output or "", task["task_id"])
+                    and _done_marker_follows_dispatch_echo(
+                        output or "", task["task_id"], task.get("dispatch_needle") or "")):
+                return self.store.update(
+                    task["task_id"], **base, state="DONE", completed_at=now,
+                    wait_reason="POST_COMPLETION_ADVISORY",
+                    reason="explicit completion marker verified after the current dispatch; "
+                           "Codex rate-limit model-switch menu remains for owner attention")
 
         receipt = task.get("receipt")
         if task["dispatches"] == 0 and receipt in (None, RECEIPT_PERSISTED, RECEIPT_NOT_SENT):

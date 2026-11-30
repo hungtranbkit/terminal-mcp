@@ -243,6 +243,39 @@ def detect_waiting_input(output: str) -> tuple[bool, str]:
     return False, "no high-confidence input prompt in the last four non-empty lines"
 
 
+def codex_rate_limit_model_switch_menu(output: str) -> bool:
+    """Recognize only Codex's visible rate-limit model-switch advisory.
+
+    This is still an interactive UI state: callers must preserve the human
+    attention signal and must never select a model automatically. Requiring
+    the exact advisory, exact option, and selection/cancel chrome keeps this
+    distinct from permission, login, credential, and arbitrary unknown text.
+    """
+    lines = [line.strip() for line in str(output or "").splitlines() if line.strip()][-12:]
+    if not lines:
+        return False
+    title_index = next((i for i, line in enumerate(lines)
+                        if re.fullmatch(r"Approaching rate limits", line, re.IGNORECASE)), None)
+    question_index = next((i for i, line in enumerate(lines)
+                           if re.fullmatch(
+                               r"Switch to gpt-6-luna for lower credit usage\?", line,
+                               re.IGNORECASE)), None)
+    option_index = next((i for i, line in enumerate(lines)
+                         if re.match(r"^(?:[›❯>]\s*)?1\.\s+Switch to gpt-6-luna\b",
+                                     line, re.IGNORECASE)), None)
+    if (title_index is None or question_index is None or option_index is None
+            or not title_index < question_index < option_index
+            or not adapters.codex_model_choice_prompt(lines)):
+        return False
+    # A genuine permission/authentication prompt always remains a human gate,
+    # even if stale model-switch text is still visible in the same viewport.
+    text = "\n".join(lines)
+    if re.search(r"\b(permission|approval|approve|allow|trust|login|password|credential|authenticate)\b"
+                 r"|do you want to|run this command", text, re.IGNORECASE):
+        return False
+    return True
+
+
 def classify_permission_request(output: str, *, cwd: str | None,
                                 allowed_roots: tuple[str, ...] | list[str]) -> dict | None:
     """Classify a visible tool permission prompt without approving it.
@@ -295,12 +328,24 @@ def classify_permission_request(output: str, *, cwd: str | None,
 
 def classify_status(session: SessionInfo, output: str, now: int | None = None) -> tuple[str, bool, str]:
     command = normalize_command(session.pane_current_command)
+    codex_advisory = command == "codex" and codex_rate_limit_model_switch_menu(output)
     waiting, reason = detect_waiting_input(output)
     if waiting:
+        if codex_advisory:
+            ui_state, ui_reason = detect_agent_ui_state(output, command=command)
+            if ui_state == "RUNNING":
+                return "RUNNING", False, f"{ui_reason}; current command is codex"
+            return ("WAITING_INPUT", True,
+                    "Codex rate-limit model-switch advisory; owner selection required")
         # The command is restated so a caller can tell an agent's dialog
         # (e.g. Codex's boot hooks menu) from a shell prompt (issue #52: a
         # supervised task on a Codex pane was misfiled as mode=shell).
         return "WAITING_INPUT", True, f"{reason}; current command is {command or 'unknown'!r}"
+    if codex_advisory:
+        ui_state, ui_reason = detect_agent_ui_state(output, command=command)
+        if ui_state == "RUNNING":
+            return "RUNNING", False, f"{ui_reason}; current command is codex"
+        return "WAITING_INPUT", True, "Codex rate-limit model-switch advisory; owner selection required"
     if session.pane_dead:
         return "IDLE", False, "tmux reports the active pane is dead"
     if command == "codex" and adapters.codex_pending_question(output.splitlines()):

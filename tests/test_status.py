@@ -20,6 +20,57 @@ def test_waiting_prompt_near_bottom():
     assert "matched" in reason
 
 
+CODEX_RATE_LIMIT_MENU = "\n".join((
+    "Approaching rate limits",
+    "Switch to gpt-6-luna for lower credit usage?",
+    "› 1. Switch to gpt-6-luna                   Fast and affordable model for easier",
+    "   tasks.",
+    "2. Keep current model",
+    "3. Keep current model (never show again)  Hide future rate limit reminders",
+    "   about switching models",
+    "enter select · esc back",
+))
+
+
+def test_codex_actual_rate_limit_model_switch_remains_owner_attention():
+    output = CODEX_RATE_LIMIT_MENU
+    state, required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "WAITING_INPUT"
+    assert required is True
+    assert "owner selection required" in reason
+
+
+def test_codex_rate_limit_advisory_does_not_mask_permission_prompt():
+    output = (CODEX_RATE_LIMIT_MENU + "\n"
+              "› 1. Allow once\n2. Always allow\n3. Cancel\nEsc to cancel")
+    state, required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "WAITING_INPUT"
+    assert required is True
+    assert "owner selection required" not in reason
+
+
+def test_codex_rate_limit_menu_outside_current_viewport_is_not_an_advisory():
+    output = CODEX_RATE_LIMIT_MENU + "\n" + "\n".join(f"output {i}" for i in range(14))
+    state, _required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "UNKNOWN"
+    assert "owner selection required" not in reason
+
+
+def test_active_codex_footer_wins_over_rate_limit_menu():
+    output = (CODEX_RATE_LIMIT_MENU + "\n"
+              "⏵⏵ esc to interrupt · running request")
+    state, required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "RUNNING"
+    assert required is False
+    assert "busy footer" in reason
+
+
+def test_codex_login_prompt_does_not_match_rate_limit_advisory():
+    output = CODEX_RATE_LIMIT_MENU + "\nNot logged in · Run /login"
+    state, _required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state != "WAITING_INPUT" or "owner selection required" not in reason
+
+
 def test_old_prompt_not_false_positive():
     output = "Do you want to continue? [y/N]\n" + "\n".join(f"line {i}" for i in range(20))
     assert not detect_waiting_input(output)[0]
