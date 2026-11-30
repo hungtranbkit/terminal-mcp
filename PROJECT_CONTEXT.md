@@ -8,6 +8,38 @@
 - Live read-only check: Dell controller `/version` reports 0.13.0, commit `484c90762ac125fa4f089f1caf8c211b037df3f4`, clean; `/health/ready` was ready. Fleet `list_nodes` reported Dell/M910/MacBook/NEC online and HP overloaded; this surface does not expose agent versions. The unauthenticated local `/dashboard/api/nodes` read was denied HTTP 403, so no node agent versions were read. `dt_69cfec5942764f2a` still reports RUNNING with an empty timeout detail. The historical subphase is therefore unknown; do not infer it from this code change.
 - PR148 is merged as `aa275b95c34452633987392a27a071c36c1c30ee`, but the existing release packet records live runtime `UNKNOWN_NOT_READ`, missing owner/window ACKs and HP capacity gates; no install/restart/rollout is authorized by that evidence. Source/test commit `a8d14d142d859565396865cd999f69b287c4761e` is pushed to branch `fix/status-probe-detail-20261130`; draft PR149 is open against main at `aa275b95c34452633987392a27a071c36c1c30ee`. PR149 awaits ordinary CI and independent review; no formal approval or deployment is claimed. Do not deploy or mark the live receipt settled.
 
+## 2026-11-30 — isolated main controller reopen-test fixture repair (not merged)
+
+- Own worktree `~/.cache/terminal-mcp/controller-reopen-regression-20261130`,
+  branch `fix/codex/controller-reopen-fixtures-20261130`, starts from exact
+  `origin/main` `aa275b95c34452633987392a27a071c36c1c30ee`. The canonical
+  checkout and PR149/NEC worktrees were not edited.
+- Source/test/workflow candidate commit `8ece21ac05be6bd710514c90f055f85e3212dff8`, tree
+  `be4e5cb9b016e7527a3ab8c9444914dd059503f6`; subsequent context-only check
+  commit `3f049b50732c726d8528005f60decc766d0073fb`, tree
+  `57a0dd65f8438df00fa10979061ae2b69cf466e2`.
+- Reproduced both `test_reopen_explicit_*` failures on main. They failed with
+  `TARGET_VOLUME_UNVERIFIED` because generic `FakeNodeClient` lacked fresh
+  `resolve_cwd`/`repo_evidence`; the controller's admission gate is correctly
+  fail-closed. The two success fixtures now use a dedicated evidence-qualified
+  fake. New negative cases keep old-agent `/v1/resolve-cwd` 404 and missing
+  statvfs free-byte/free-inode evidence refused before any create call.
+- Added `tests/test_controller.py` to the existing permission-readiness CI
+  trigger and pytest command. No production controller logic changed.
+- Baseline focused pair: 2 failed, exit 1 on main. After fixture/regression
+  patch: focused 5 passed, exit 0; full `tests/test_controller.py` 64 passed,
+  exit 0 on `3f049b5`, JUnit SHA-256
+  `e23a6d0ca935d0668a084f95bf5e9a695cc5b98035088bf3afc69afaa8880947`.
+  `compileall` and `git diff --check` passed. On PR #150 head `3f049b5`, both
+  `permission-contract (ubuntu-latest)` and `(macos-latest)` checks succeeded.
+  PR #150 remains draft with no formal review, merge, or deployment.
+- PR149 `26b4b934` is a separate NEC-owned branch/task, currently waiting at an
+  unrelated GitHub confirmation prompt. It was not touched or approved. PR149
+  technical evidence notes older node agents lack `/v1/resolve-cwd` and fresh
+  statvfs fields; this fixture patch preserves refusal for those agents. Normal
+  node-agent-first compatibility and independent formal PR review remain
+  separate release gates.
+
 ## 2026-11-30 — PR #148 integrated with current main and focused regression verified
 
 - Work remains isolated in `/home/dell/workspace/.terminal-mcp-worktrees/n01-post-turn-advisory-20261129`, branch `agent/codex/n01-post-turn-advisory-20261129`. The canonical checkout remains dirty on `fix/codex-session-readiness-20261016` (`PROJECT_CONTEXT.md`, `config.yaml`) and was not modified. Live task receipts/sessions were not read or changed.
