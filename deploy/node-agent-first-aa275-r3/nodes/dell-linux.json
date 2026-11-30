@@ -1,0 +1,14 @@
+{
+  "node_id": "dell-linux",
+  "hostname": "dell-Latitude-5511",
+  "unit": "terminal-node-agent.service",
+  "repo": "/home/dell/workspace/terminal-mcp",
+  "venv_python": "/home/dell/workspace/terminal-mcp/.venv/bin/python",
+  "exec_start": "/home/dell/workspace/terminal-mcp/.venv/bin/terminal-node-agent",
+  "config_env": "/home/dell/.config/terminal-mcp/runtime-config.yaml",
+  "old_sha": "56ccb14ded9be3dd337a7dcf6ac64f94f6873b12",
+  "old_tree": "926c674b9a97932bbc06b39546349b0144b2969f",
+  "old_dir": "/home/dell/.cache/terminal-mcp/release-56ccb14ded9b",
+  "new_dir": "/home/dell/.cache/terminal-mcp/release-aa275b95c344-agent-20261130",
+  "health_url": "http://100.81.85.120:8790/v1/health"
+}

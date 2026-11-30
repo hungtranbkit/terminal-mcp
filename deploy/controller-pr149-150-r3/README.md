@@ -1,0 +1,51 @@
+# #128 controller release packet **r3** (r2 `ce03dd16` kept; r3 only adds attested runtime-node verification)
+
+**r3:** an online runtime-connected node (nec1/win) passes the compat gate only with `attestations/<node>.json`, which is the node owner's kit-r3 `node_upgrade.py --attest` output. It must show the clean aa275 tree running, and its `agent_generation` must equal the live **public** `/v1/health` value. No token is read and no authenticated route is called. Without the file it refuses `NODE_AGENT_UNVERIFIED_RUNTIME_CONNECTED:<node>`. Like `acks.json`, the file is supplied at activation time.
+
+# r2 text: PR149 `26b4b934` reconciled with PR150 against final main. PREPARED ON DELL, NOT ACTIVATED
+
+**r2 change (supersedes r1 `f8711afc`, which is kept unmodified):** #149 and #150 conflict only in `PROJECT_CONTEXT.md`, so the final main tree
+cannot be pinned before merge. The deployed bytes stay `26b4b934` (same bundle); the review gate now proves *runtime identity* with final main:
+- PR148 merged as `aa275b95`; **#149 (≥4 checks) and #150 (≥2 checks)** each merged, with a formal APPROVED review from an account other than the
+  author on its **final** head (`DISTINCT_ACCOUNT_APPROVAL_MISSING:<n>`), no CHANGES_REQUESTED, all checks success, merge commit contained in main;
+- #149 final head `terminal_mcp/` == **`5ab5ffa6`**; final main `terminal_mcp/` == `5ab5ffa6` and `pyproject.toml` == `f638c2ef`;
+- every other top-level difference from `649c0b3d` must be in `tests/`, `.github/`, `docs/`, `PROJECT_CONTEXT.md`, else `MAIN_CHANGED_RESTAGE_REQUIRED:<paths>`.
+Dell verification: combined aa275 + #149 + #150 (conflict resolved), `tests/test_controller.py` + `tests/test_issue52_supervised_dispatch.py` **106 passed**.
+- **Compat-gate fix:** r1 checked only config `remote_nodes`, so runtime-connected nodes from the ConnectionStore (`nec1`, `win`) were
+  silently skipped, and an incompatible NEC agent would not have blocked the restart. r2 refuses `NODE_AGENT_UNVERIFIED_RUNTIME_CONNECTED:<node>`
+  for any such node that is online. The packet does not read their saved token files. Lifting this needs either nec1 declared in config with a
+  `token_env`, or explicit authority to verify it with the controller's saved credential in memory.
+`test_packet_r2.py` covers the new gates (r3: 33 tests).
+
+## r1 text (still accurate except the review gate above)
+
+**Candidate:** `26b4b934e3365f8dd73c343aef030b65b9b1af16`, tree `649c0b3d3804005a53204b13b319e832b0267904`. This is the PR149 head, and its base is main
+`aa275b95`, so it includes PR142, PR138 and PR148. **Rollback** goes to the live `591b411fd7be…` (tree `4d644cfa`), whose release dir is never touched.
+It excludes the PR147 lane and its Dell ssh_route change, which stay separate and on hold.
+`pyproject.toml` is identical, so the shared venv is untouched. Source travels as the offline bundle `source-26b4b934.bundle` (44,763 B; prerequisites `591b411` and `d6a84ff`, both already on HP).
+
+It is derived from the PR147 rev1 packet. It keeps every gate (ACKs naming this manifest, the ≤10 min UTC window, leases, 34 unit files plus the
+Environment hash, config `d7bd7366`, preservation, KillMode, capacity, owner shells, managed-SSH no-regression and automatic rollback), with these changes:
+- **Review gate**, which refuses unless all of the following hold:
+  - PR149 is merged at the exact head;
+  - PR148 is merged as `aa275b95`;
+  - main contains the candidate and main's tree equals `649c0b3d`;
+  - there are at least 4 check-runs on the head, all successful, and no CHANGES_REQUESTED;
+  - **a formal APPROVED review exists on the exact head from an account other than the PR author** (`DISTINCT_ACCOUNT_APPROVAL_MISSING`).
+  Comments do not count.
+- **Node-agent compatibility (new):** every registry-online remote node has to answer `/v1/resolve-cwd` and statvfs repo-evidence that satisfies
+  the candidate's own admission predicate, otherwise `NODE_AGENT_INCOMPATIBLE:<node>`. It is checked before the restart and again after it.
+- **Create-path canary (new):** after the restart, create → kill → reopen → delete runs on `dell-linux` through the new controller. Any failure triggers the
+  automatic rollback to `591b411`.
+- **Baselines** were recaptured read-only on 2026-11-30 at about 08:4xZ. Units, Environment and config are unchanged since 29 Nov, with 9 panes. Capacity at capture was
+  10,941,198,336 B available, about 136 MB over the floor after the 64 MiB reserve, and 1.66 GiB MemAvailable.
+
+## Gates still open at creation (none can be satisfied by this packet's author)
+1. **macbook** and **nec1** agents still run 0.14.0 and return 404, so the gate refuses. They need the node-agent kit r2 (`ops/node-agent-first-aa275-20261130`,
+   `deploy/node-agent-first-aa275-r2/`) applied with owner ACKs and windows.
+2. **#149 and #150** each need a formal approval from a distinct account on their final heads, then normal merges. Runtime on main must not move.
+3. B03, B04, M910 and release-lane `safe_restart` ACK comments on #128 that name this manifest, plus B04's ≤10-min UTC window and the queued-question disposition.
+
+## Procedure
+Copy the packet to HP, run `sha256sum -c IMMUTABLE_SHA256SUMS`, write `acks.json` from the real comments, then run `./preflight.sh`. Inside the window, run `./launch.sh`.
+On owner failure inside the same window, run `./rollback.sh`.
