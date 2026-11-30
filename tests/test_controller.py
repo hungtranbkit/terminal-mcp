@@ -454,6 +454,28 @@ def test_bounded_status_propagates_budget_through_resolution_and_probe(tmp_path)
     assert fake.status_timeouts and all(0 < value <= 3 for value in fake.status_timeouts if value is not None)
 
 
+def test_bounded_status_explains_when_resolution_consumes_probe_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from terminal_mcp import controller as controller_module
+
+    controller, _service = _controller(tmp_path)
+    now = [100.0]
+    monkeypatch.setattr("terminal_mcp.controller.time.monotonic", lambda: now[0])
+
+    def slow_resolution(session, *, timeout_seconds):
+        now[0] += 2.0
+        return {"node_id": "remote", "session": session}
+
+    controller.resolve_session = slow_resolution
+    controller.node_status = lambda node_id: SimpleNamespace(
+        status=controller_module.NODE_ONLINE, display_name="Remote")
+    controller._clients["remote"] = object()
+    result = controller.terminal_status_bounded("bounded", timeout_seconds=1.0)
+
+    assert result["error"] == "STATUS_PROBE_TIMEOUT"
+    assert result["detail"] == "session resolution consumed status probe budget"
+
+
 # -- grant-read/grant-input routing (multi-node permission bug fix) -------
 # Real bug found live: a Windows/remote-node session's "Xem + gửi" grant
 # button did nothing, because the dashboard route called the LOCAL
