@@ -239,6 +239,19 @@ class FakeNodeClient:
         return {"error": "EVENT_NOT_FOUND", "event_id": event_id}
 
 
+class VolumeQualifiedFakeNodeClient(FakeNodeClient):
+    """Remote fake with the fresh admission evidence required by create."""
+
+    def resolve_cwd(self, cwd: str | None = None) -> dict[str, Any]:
+        self.calls.append(("resolve_cwd", cwd or ""))
+        return {"resolved": True, "cwd": cwd or "/tmp"}
+
+    def repo_evidence(self, cwd: str) -> dict[str, Any]:
+        self.calls.append(("repo_evidence", cwd))
+        return {"cwd": cwd, "exists": True, "readable": True, "device": 1,
+                "statvfs_free_bytes": 2 * 1024**3, "statvfs_free_inodes": 100_000}
+
+
 # -- Phase A/B backward compatibility: local-only behaves like plain TerminalService --
 
 def test_local_only_create_tail_status_kill_reopen_roundtrip(tmp_path):
@@ -925,7 +938,7 @@ def test_reopen_explicit_node_moves_it_elsewhere_using_saved_metadata(tmp_path):
     _heartbeat_local(controller)
     origin = FakeNodeClient(killed=[{"name": "ctrl-move-reopen", "agent_type": "shell",
                                      "working_directory": "/tmp", "metadata_complete": True}])
-    target = FakeNodeClient()
+    target = VolumeQualifiedFakeNodeClient()
     _register_fake_remote(controller, "origin-node", origin)
     _register_fake_remote(controller, "target-node", target)
 
@@ -954,7 +967,7 @@ def test_reopen_explicit_override_agent_type_and_cwd_used_over_saved_metadata(tm
     _heartbeat_local(controller)
     origin = FakeNodeClient(killed=[{"name": "ctrl-override", "agent_type": "shell",
                                      "working_directory": "/tmp/old", "metadata_complete": True}])
-    target = FakeNodeClient()
+    target = VolumeQualifiedFakeNodeClient()
     _register_fake_remote(controller, "origin-node2", origin)
     _register_fake_remote(controller, "target-node2", target)
 
@@ -962,6 +975,50 @@ def test_reopen_explicit_override_agent_type_and_cwd_used_over_saved_metadata(tm
                                                  agent_type="claude", cwd="/tmp/new")
     assert result["agent_type"] == "claude"
     assert result["cwd"] == "/tmp/new"
+
+
+def test_remote_create_fails_closed_when_old_agent_resolve_cwd_returns_404(tmp_path):
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+
+    class OldAgent(FakeNodeClient):
+        def resolve_cwd(self, cwd=None):
+            self.calls.append(("resolve_cwd", cwd or ""))
+            raise NodeClientError("404 /v1/resolve-cwd", http_status=404)
+
+    target = OldAgent()
+    _register_fake_remote(controller, "old-agent", target)
+
+    result = controller.terminal_create_session("ctrl-old-agent", "shell", node="old-agent")
+
+    assert result["error"] == "TARGET_VOLUME_UNVERIFIED"
+    assert result["detail"] == "NodeClientError"
+    assert ("resolve_cwd", "") in target.calls
+    assert not any(call[0] == "create_session" for call in target.calls)
+
+
+@pytest.mark.parametrize("missing_field", ["statvfs_free_bytes", "statvfs_free_inodes"])
+def test_remote_create_fails_closed_when_statvfs_evidence_is_missing(tmp_path, missing_field):
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+
+    class IncompleteEvidenceAgent(FakeNodeClient):
+        def repo_evidence(self, cwd):
+            evidence = {"cwd": cwd, "exists": True, "readable": True, "device": 1,
+                        "statvfs_free_bytes": 2 * 1024**3, "statvfs_free_inodes": 100_000}
+            evidence.pop(missing_field)
+            self.calls.append(("repo_evidence", cwd))
+            return evidence
+
+    target = IncompleteEvidenceAgent()
+    _register_fake_remote(controller, "incomplete-agent", target)
+
+    result = controller.terminal_create_session("ctrl-no-statvfs", "shell", "/tmp", node="incomplete-agent")
+
+    assert result["error"] == "TARGET_VOLUME_UNVERIFIED"
+    assert result["detail"] == "missing or invalid statvfs evidence"
+    assert ("repo_evidence", "/tmp") in target.calls
+    assert not any(call[0] == "create_session" for call in target.calls)
 
 
 # -- Session Knowledge Store fleet search (task item 10) --------------------

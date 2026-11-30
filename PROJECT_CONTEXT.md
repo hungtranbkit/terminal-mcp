@@ -1,5 +1,33 @@
 # PROJECT_CONTEXT.md
 
+## 2026-11-30 — isolated main controller reopen-test fixture repair (not merged)
+
+- Own worktree `~/.cache/terminal-mcp/controller-reopen-regression-20261130`,
+  branch `fix/codex/controller-reopen-fixtures-20261130`, starts from exact
+  `origin/main` `aa275b95c34452633987392a27a071c36c1c30ee`. The canonical
+  checkout and PR149/NEC worktrees were not edited.
+- Candidate source commit `58f047987723da2214e8403726d8b6bd3c13e4a9`, tree
+  `62b0ccee4c59fc33dafdb1e4258ca1ad446faee0`.
+- Reproduced both `test_reopen_explicit_*` failures on main. They failed with
+  `TARGET_VOLUME_UNVERIFIED` because generic `FakeNodeClient` lacked fresh
+  `resolve_cwd`/`repo_evidence`; the controller's admission gate is correctly
+  fail-closed. The two success fixtures now use a dedicated evidence-qualified
+  fake. New negative cases keep old-agent `/v1/resolve-cwd` 404 and missing
+  statvfs free-byte/free-inode evidence refused before any create call.
+- Added `tests/test_controller.py` to the existing permission-readiness CI
+  trigger and pytest command. No production controller logic changed.
+- Baseline focused pair: 2 failed, exit 1 on main. After fixture/regression
+  patch: focused 5 passed, exit 0; full `tests/test_controller.py` 64 passed,
+  exit 0, JUnit SHA-256
+  `b98ad13d6982485999dab8f5980c4bd8e33d2a8f942eeb94a03b5d7ceb9046cc`.
+  `git diff --check` passed. CI workflow has not run yet; no merge/deploy.
+- PR149 `26b4b934` is a separate NEC-owned branch/task, currently waiting at an
+  unrelated GitHub confirmation prompt. It was not touched or approved. PR149
+  technical evidence notes older node agents lack `/v1/resolve-cwd` and fresh
+  statvfs fields; this fixture patch preserves refusal for those agents. Normal
+  node-agent-first compatibility and independent formal PR review remain
+  separate release gates.
+
 ## 2026-11-30 — PR #148 integrated with current main and focused regression verified
 
 - Work remains isolated in `/home/dell/workspace/.terminal-mcp-worktrees/n01-post-turn-advisory-20261129`, branch `agent/codex/n01-post-turn-advisory-20261129`. The canonical checkout remains dirty on `fix/codex-session-readiness-20261016` (`PROJECT_CONTEXT.md`, `config.yaml`) and was not modified. Live task receipts/sessions were not read or changed.
