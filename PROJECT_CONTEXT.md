@@ -1,3 +1,28 @@
+## 2026-12-01 — root cause of supervised-observation STATUS_PROBE_TIMEOUT (dt_cd02570022ff4dd0), branch `fix/resolve-session-deadline-20261201`
+
+- **Symptom (live HP 591b411).** The first observation of bare target `pf-architecture-microtasks-91` (on dell-linux) failed `STATUS_PROBE_TIMEOUT` (hop controller->node) after ~8 s. A second failure at 01:06:23Z also took ~8 s.
+  - Dell's agent access log shows **no** `/status` call for that session in either window, so the whole budget went before routing finished.
+- **Mechanism, confirmed in source plus a fixture.**
+  1. `ControllerService.resolve_session(timeout_seconds=8)` computes a deadline but called `self.list_nodes()` with **no budget**. The fleet health fan-out then waits up to `DEFAULT_FLEET_FANOUT_BUDGET_SECONDS` (6 s) for any node due a probe.
+  2. It then listed every ONLINE node **serially**, each up to 3 s.
+  3. Fixture on 591b411 and on 3226671a: 8.0 s, 0 owner `/status` calls, `list_nodes` 6.0 s, `detail: session resolution exceeded wait slice`. With the patch: OK in 1.7 s.
+- **Why a probe is "due" every time (confirmed live).** Node `win` heartbeats in, but HP cannot reach `win:8790` (continuous `SYN-SENT`).
+  - `NodeHealthService._delay` computes `5.0 * 2**(failures-1)`, which overflows float at 1025 failures. `_failure` therefore raises before recording.
+  - The registry shows `win` frozen at `consecutive_probe_failures=1024`, `last_probe_at` 2026-11-30T16:20:11Z, empty `next_retry_at`.
+  - As a result every `list_nodes()` that wins the `node-health:win` lock re-probes it: a 10 s `/v1/health` timeout, waited on for 6 s.
+- **Fix (code + tests, PR not merged, not deployed).**
+  - `resolve_session` under a deadline: the health pass gets `min(1.0 s, 25 %)`. A probe still running falls back to last-known state, which is the existing `list_nodes` semantics. Listings fan out via `_fanout` under the remaining deadline.
+  - Unbounded callers are unchanged.
+  - `_delay` caps the exponent at 60.
+  - CI permission workflow now also runs `tests/test_node_health.py`.
+- **Tests.**
+  - New tests fail on 591b411 and 3226671a with the production error string and pass patched.
+  - 25 suites + node_agent/node_health/node_registry: 963 passed, 4 skipped, exit 0.
+- **Not addressed here.**
+  - `terminal_status_bounded` -> `node_status(owner)` can still run an unbounded owner health probe (10 s HTTP default) when the owner itself is due.
+  - The `win` reachability problem itself is an owner/network issue.
+  - The release packet r4 is unchanged; this fix needs its own merge and a packet revision.
+
 ## Dead-pane status precedence — 2026-11-30 (PR candidate; not deployed)
 
 - Reproduced on `main` `aa275b95c34452633987392a27a071c36c1c30ee`: `classify_status()` returned `WAITING_INPUT` for a tmux-dead Codex pane when its retained capture still contained a confirmation prompt. A dead pane with stale busy chrome was also not consistently represented as unavailable.
