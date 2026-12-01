@@ -239,6 +239,19 @@ class FakeNodeClient:
         return {"error": "EVENT_NOT_FOUND", "event_id": event_id}
 
 
+class VolumeQualifiedFakeNodeClient(FakeNodeClient):
+    """Remote fake with the fresh admission evidence required by create."""
+
+    def resolve_cwd(self, cwd: str | None = None) -> dict[str, Any]:
+        self.calls.append(("resolve_cwd", cwd or ""))
+        return {"resolved": True, "cwd": cwd or "/tmp"}
+
+    def repo_evidence(self, cwd: str) -> dict[str, Any]:
+        self.calls.append(("repo_evidence", cwd))
+        return {"cwd": cwd, "exists": True, "readable": True, "device": 1,
+                "statvfs_free_bytes": 2 * 1024**3, "statvfs_free_inodes": 100_000}
+
+
 # -- Phase A/B backward compatibility: local-only behaves like plain TerminalService --
 
 def test_local_only_create_tail_status_kill_reopen_roundtrip(tmp_path):
@@ -439,6 +452,121 @@ def test_bounded_status_propagates_budget_through_resolution_and_probe(tmp_path)
     assert result["node_id"] == "fake-remote"
     assert fake.list_timeouts and all(0 < value <= 3 for value in fake.list_timeouts if value is not None)
     assert fake.status_timeouts and all(0 < value <= 3 for value in fake.status_timeouts if value is not None)
+
+
+def test_bounded_status_explains_when_resolution_consumes_probe_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from terminal_mcp import controller as controller_module
+
+    controller, _service = _controller(tmp_path)
+    now = [100.0]
+    monkeypatch.setattr("terminal_mcp.controller.time.monotonic", lambda: now[0])
+
+    def slow_resolution(session, *, timeout_seconds):
+        now[0] += 2.0
+        return {"node_id": "remote", "session": session}
+
+    controller.resolve_session = slow_resolution
+    controller.node_status = lambda node_id: SimpleNamespace(
+        status=controller_module.NODE_ONLINE, display_name="Remote")
+    controller._clients["remote"] = object()
+    result = controller.terminal_status_bounded("bounded", timeout_seconds=1.0)
+
+    assert result["error"] == "STATUS_PROBE_TIMEOUT"
+    assert result["detail"] == "session resolution consumed status probe budget"
+
+
+class _SlowHealthNode(FakeNodeClient):
+    """A node whose transport health probe is slow (e.g. a congested tailnet
+    hop or a Windows agent). It does NOT hold the target session."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__({})
+        self.delay = delay
+        self.health_calls = 0
+
+    def health(self) -> dict[str, Any]:
+        import time as _time
+        self.health_calls += 1
+        _time.sleep(self.delay)
+        return {"status": "ok"}
+
+    def execution_probe(self, timeout_seconds: float = 3.0) -> dict[str, Any]:
+        return {"execution_ok": True}
+
+
+class _SlowListNode(FakeNodeClient):
+    def __init__(self, sessions, delay: float) -> None:
+        super().__init__(sessions)
+        self.delay = delay
+
+    def list_sessions(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
+        import time as _time
+        _time.sleep(min(self.delay, timeout_seconds) if timeout_seconds else self.delay)
+        if timeout_seconds is not None and self.delay > timeout_seconds:
+            raise NodeClientError("timed out")
+        return super().list_sessions(timeout_seconds=timeout_seconds)
+
+
+def test_bounded_bare_status_is_not_consumed_by_an_unrelated_due_health_probe(tmp_path):
+    """Live dt_cd02570022ff4dd0 (HP 591b411, 2026-12-01 01:01:06Z and 01:06:23Z):
+    a supervised observation of a bare session name spent its whole 8 s budget
+    before ever calling the owning node's /status. resolve_session computed a
+    deadline but then called list_nodes() with NO budget, which waited on the
+    fleet health fan-out (default 6 s) for any node due a probe. The routing
+    decision must use the last-known node state within the caller's budget."""
+    import time as _time
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+    owner = FakeNodeClient({"pf-target": {}})
+    slow = _SlowHealthNode(delay=2.5)
+    _register_fake_remote(controller, "owner-node", owner)
+    _register_fake_remote(controller, "slow-health-node", slow)
+
+    started = _time.monotonic()
+    result = controller.terminal_status_bounded("pf-target", timeout_seconds=2.0)
+    elapsed = _time.monotonic() - started
+
+    assert result.get("error") is None, result
+    assert result["node_id"] == "owner-node"
+    assert ("status", "pf-target") in owner.calls
+    assert elapsed < 2.0
+
+
+def test_bounded_bare_resolution_lists_nodes_concurrently_not_summed(tmp_path):
+    """The bare-name scan listed every ONLINE node one after another, each up
+    to 3 s, so N moderately slow nodes summed past the 8 s status budget."""
+    import time as _time
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+    owner = _SlowListNode({"pf-target": {}}, delay=0.6)
+    _register_fake_remote(controller, "owner-node", owner)
+    for i in range(4):
+        _register_fake_remote(controller, f"other-{i}", _SlowListNode({}, delay=0.6))
+    # Production nodes carry probe history (last-known EXECUTION_OK inside the
+    # probe interval); warm it once so this test isolates the listing cost.
+    assert all(node.status == "online" for node in controller.list_nodes())
+
+    started = _time.monotonic()
+    result = controller.terminal_status_bounded("pf-target", timeout_seconds=2.0)
+    elapsed = _time.monotonic() - started
+
+    assert result.get("error") is None, result
+    assert result["node_id"] == "owner-node"
+    assert elapsed < 2.0
+
+
+def test_bounded_bare_resolution_still_refuses_ambiguous_and_reports_unprobed(tmp_path):
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+    _register_fake_remote(controller, "a-node", FakeNodeClient({"dup": {}}))
+    _register_fake_remote(controller, "b-node", FakeNodeClient({"dup": {}}))
+    _register_fake_remote(controller, "slow-node", _SlowListNode({}, delay=5.0))
+
+    assert controller.resolve_session("dup", timeout_seconds=1.0)["error"] == "AMBIGUOUS_SESSION"
+    missing = controller.resolve_session("absent", timeout_seconds=1.0)
+    assert missing["error"] in {"SESSION_LOCATION_UNKNOWN", "RESOLUTION_TIMEOUT"}
+    assert missing["error"] != "SESSION_NOT_FOUND"
 
 
 # -- grant-read/grant-input routing (multi-node permission bug fix) -------
@@ -925,7 +1053,7 @@ def test_reopen_explicit_node_moves_it_elsewhere_using_saved_metadata(tmp_path):
     _heartbeat_local(controller)
     origin = FakeNodeClient(killed=[{"name": "ctrl-move-reopen", "agent_type": "shell",
                                      "working_directory": "/tmp", "metadata_complete": True}])
-    target = FakeNodeClient()
+    target = VolumeQualifiedFakeNodeClient()
     _register_fake_remote(controller, "origin-node", origin)
     _register_fake_remote(controller, "target-node", target)
 
@@ -954,7 +1082,7 @@ def test_reopen_explicit_override_agent_type_and_cwd_used_over_saved_metadata(tm
     _heartbeat_local(controller)
     origin = FakeNodeClient(killed=[{"name": "ctrl-override", "agent_type": "shell",
                                      "working_directory": "/tmp/old", "metadata_complete": True}])
-    target = FakeNodeClient()
+    target = VolumeQualifiedFakeNodeClient()
     _register_fake_remote(controller, "origin-node2", origin)
     _register_fake_remote(controller, "target-node2", target)
 
@@ -962,6 +1090,50 @@ def test_reopen_explicit_override_agent_type_and_cwd_used_over_saved_metadata(tm
                                                  agent_type="claude", cwd="/tmp/new")
     assert result["agent_type"] == "claude"
     assert result["cwd"] == "/tmp/new"
+
+
+def test_remote_create_fails_closed_when_old_agent_resolve_cwd_returns_404(tmp_path):
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+
+    class OldAgent(FakeNodeClient):
+        def resolve_cwd(self, cwd=None):
+            self.calls.append(("resolve_cwd", cwd or ""))
+            raise NodeClientError("404 /v1/resolve-cwd", http_status=404)
+
+    target = OldAgent()
+    _register_fake_remote(controller, "old-agent", target)
+
+    result = controller.terminal_create_session("ctrl-old-agent", "shell", node="old-agent")
+
+    assert result["error"] == "TARGET_VOLUME_UNVERIFIED"
+    assert result["detail"] == "NodeClientError"
+    assert ("resolve_cwd", "") in target.calls
+    assert not any(call[0] == "create_session" for call in target.calls)
+
+
+@pytest.mark.parametrize("missing_field", ["statvfs_free_bytes", "statvfs_free_inodes"])
+def test_remote_create_fails_closed_when_statvfs_evidence_is_missing(tmp_path, missing_field):
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+
+    class IncompleteEvidenceAgent(FakeNodeClient):
+        def repo_evidence(self, cwd):
+            evidence = {"cwd": cwd, "exists": True, "readable": True, "device": 1,
+                        "statvfs_free_bytes": 2 * 1024**3, "statvfs_free_inodes": 100_000}
+            evidence.pop(missing_field)
+            self.calls.append(("repo_evidence", cwd))
+            return evidence
+
+    target = IncompleteEvidenceAgent()
+    _register_fake_remote(controller, "incomplete-agent", target)
+
+    result = controller.terminal_create_session("ctrl-no-statvfs", "shell", "/tmp", node="incomplete-agent")
+
+    assert result["error"] == "TARGET_VOLUME_UNVERIFIED"
+    assert result["detail"] == "missing or invalid statvfs evidence"
+    assert ("repo_evidence", "/tmp") in target.calls
+    assert not any(call[0] == "create_session" for call in target.calls)
 
 
 # -- Session Knowledge Store fleet search (task item 10) --------------------

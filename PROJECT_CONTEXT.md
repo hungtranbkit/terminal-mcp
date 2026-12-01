@@ -1,4 +1,85 @@
+## 2026-12-01 — root cause of supervised-observation STATUS_PROBE_TIMEOUT (dt_cd02570022ff4dd0), branch `fix/resolve-session-deadline-20261201`
+
+- **Symptom (live HP 591b411).** The first observation of bare target `pf-architecture-microtasks-91` (on dell-linux) failed `STATUS_PROBE_TIMEOUT` (hop controller->node) after ~8 s. A second failure at 01:06:23Z also took ~8 s.
+  - Dell's agent access log shows **no** `/status` call for that session in either window, so the whole budget went before routing finished.
+- **Mechanism, confirmed in source plus a fixture.**
+  1. `ControllerService.resolve_session(timeout_seconds=8)` computes a deadline but called `self.list_nodes()` with **no budget**. The fleet health fan-out then waits up to `DEFAULT_FLEET_FANOUT_BUDGET_SECONDS` (6 s) for any node due a probe.
+  2. It then listed every ONLINE node **serially**, each up to 3 s.
+  3. Fixture on 591b411 and on 3226671a: 8.0 s, 0 owner `/status` calls, `list_nodes` 6.0 s, `detail: session resolution exceeded wait slice`. With the patch: OK in 1.7 s.
+- **Why a probe is "due" every time (confirmed live).** Node `win` heartbeats in, but HP cannot reach `win:8790` (continuous `SYN-SENT`).
+  - `NodeHealthService._delay` computes `5.0 * 2**(failures-1)`, which overflows float at 1025 failures. `_failure` therefore raises before recording.
+  - The registry shows `win` frozen at `consecutive_probe_failures=1024`, `last_probe_at` 2026-11-30T16:20:11Z, empty `next_retry_at`.
+  - As a result every `list_nodes()` that wins the `node-health:win` lock re-probes it: a 10 s `/v1/health` timeout, waited on for 6 s.
+- **Fix (code + tests, PR not merged, not deployed).**
+  - `resolve_session` under a deadline: the health pass gets `min(1.0 s, 25 %)`. A probe still running falls back to last-known state, which is the existing `list_nodes` semantics. Listings fan out via `_fanout` under the remaining deadline.
+  - Unbounded callers are unchanged.
+  - `_delay` caps the exponent at 60.
+  - CI permission workflow now also runs `tests/test_node_health.py`.
+- **Tests.**
+  - New tests fail on 591b411 and 3226671a with the production error string and pass patched.
+  - 25 suites + node_agent/node_health/node_registry: 963 passed, 4 skipped, exit 0.
+- **Not addressed here.**
+  - `terminal_status_bounded` -> `node_status(owner)` can still run an unbounded owner health probe (10 s HTTP default) when the owner itself is due.
+  - The `win` reachability problem itself is an owner/network issue.
+  - The release packet r4 is unchanged; this fix needs its own merge and a packet revision.
+
+## Dead-pane status precedence — 2026-11-30 (PR candidate; not deployed)
+
+- Reproduced on `main` `aa275b95c34452633987392a27a071c36c1c30ee`: `classify_status()` returned `WAITING_INPUT` for a tmux-dead Codex pane when its retained capture still contained a confirmation prompt. A dead pane with stale busy chrome was also not consistently represented as unavailable.
+- Candidate commit `8e25b987c061c31a8a1e543111f439e123714557` on `fix/codex/dead-pane-status-precedence-20261130` moves the authoritative `SessionInfo.pane_dead` check before transcript classification. Dead panes now return `UNKNOWN`, `input_required=False`, and an explicit unknown-task-outcome reason. It does not infer task completion or cancel/reopen/redispatch tasks. Live prompts remain `WAITING_INPUT`; empty captures with a live pane remain `UNKNOWN`.
+- Added status regressions for stale prompt, stale busy footer, active permission prompt, and empty output, plus a direct-task lifecycle regression confirming dead-pane `UNKNOWN` does not complete or redispatch an accepted task.
+- Verification: RED on baseline for dead-pane/stale confirmation prompt (`WAITING_INPUT` vs expected `UNKNOWN`); GREEN after fix: `python3 -m pytest -q tests/test_status.py tests/test_direct_task_lifecycle.py` — **115 passed**. `python3 -m compileall -q terminal_mcp/status.py tests/test_status.py tests/test_direct_task_lifecycle.py` and `git diff --check` passed.
+- Worktree `/home/dell/.cache/terminal-mcp/dead-pane-status-precedence-20261130` was clean after source commit. PR/review and production status verification remain pending; do not treat the reported NEC pane/task state as independently checked runtime evidence.
+
 # PROJECT_CONTEXT.md
+
+## 2026-11-30 — #97 N01 bounded status timeout diagnostics (local candidate, not released)
+
+- Isolated candidate worktree `/home/dell/.cache/terminal-mcp/status-probe-detail-20261130`, branch `fix/status-probe-detail-20261130`, based on PR148 merge `aa275b95c34452633987392a27a071c36c1c30ee` (tree `26c7484c5d3b8d7f079408a929185e54c74a05db`). The original checkout is dirty and the existing PR148 worktree was not modified.
+- `terminal_mcp/controller.py` now adds bounded classification to status timeout branches; `terminal_mcp/direct_task.py` preserves the returned `detail` (or existing `reason`) in the task's `last_error` and `reason`. Observation backoff, dispatch count, and completion state are unchanged. Tests added in `tests/test_controller.py` and `tests/test_issue52_supervised_dispatch.py`.
+- TDD receipt: the new controller + supervisor regressions failed before the fix (exit 1, `/tmp/n01-status-probe-red2.xml`, SHA256 `7fb64a53eccfe1f0b075bd352e245a38f3e321105c0dcacb8ef3ee8d6e527318`); the controller regression's final RED was exit 1, `/tmp/n01-status-probe-controller-red.xml`, SHA256 `9b0d3ee82373e277225e6b1355baaa87303409fd3c234cce699c1c4f30d6389d`. After the fix, the two new regressions plus existing node-outage backoff test passed: **3 passed**, exit 0; JUnit `/tmp/n01-status-probe-green.xml`, SHA256 `4a2412e78c3f65697804c45f8ada667a27ca3acfdf8da615e00ba77527537adc`.
+- Live read-only check: Dell controller `/version` reports 0.13.0, commit `484c90762ac125fa4f089f1caf8c211b037df3f4`, clean; `/health/ready` was ready. Fleet `list_nodes` reported Dell/M910/MacBook/NEC online and HP overloaded; this surface does not expose agent versions. The unauthenticated local `/dashboard/api/nodes` read was denied HTTP 403, so no node agent versions were read. `dt_69cfec5942764f2a` still reports RUNNING with an empty timeout detail. The historical subphase is therefore unknown; do not infer it from this code change.
+- PR148 is merged as `aa275b95c34452633987392a27a071c36c1c30ee`, but the existing release packet records live runtime `UNKNOWN_NOT_READ`, missing owner/window ACKs and HP capacity gates; no install/restart/rollout is authorized by that evidence. Source/test commit `a8d14d142d859565396865cd999f69b287c4761e` is pushed to branch `fix/status-probe-detail-20261130`; draft PR149 is open against main at `aa275b95c34452633987392a27a071c36c1c30ee`. PR149 awaits ordinary CI and independent review; no formal approval or deployment is claimed. Do not deploy or mark the live receipt settled.
+
+## 2026-11-30 — isolated main controller reopen-test fixture repair (not merged)
+
+- Own worktree `~/.cache/terminal-mcp/controller-reopen-regression-20261130`,
+  branch `fix/codex/controller-reopen-fixtures-20261130`, starts from exact
+  `origin/main` `aa275b95c34452633987392a27a071c36c1c30ee`. The canonical
+  checkout and PR149/NEC worktrees were not edited.
+- Source/test/workflow candidate commit `8ece21ac05be6bd710514c90f055f85e3212dff8`, tree
+  `be4e5cb9b016e7527a3ab8c9444914dd059503f6`; subsequent context-only check
+  commit `3f049b50732c726d8528005f60decc766d0073fb`, tree
+  `57a0dd65f8438df00fa10979061ae2b69cf466e2`.
+- Reproduced both `test_reopen_explicit_*` failures on main. They failed with
+  `TARGET_VOLUME_UNVERIFIED` because generic `FakeNodeClient` lacked fresh
+  `resolve_cwd`/`repo_evidence`; the controller's admission gate is correctly
+  fail-closed. The two success fixtures now use a dedicated evidence-qualified
+  fake. New negative cases keep old-agent `/v1/resolve-cwd` 404 and missing
+  statvfs free-byte/free-inode evidence refused before any create call.
+- Added `tests/test_controller.py` to the existing permission-readiness CI
+  trigger and pytest command. No production controller logic changed.
+- Baseline focused pair: 2 failed, exit 1 on main. After fixture/regression
+  patch: focused 5 passed, exit 0; full `tests/test_controller.py` 64 passed,
+  exit 0 on `3f049b5`, JUnit SHA-256
+  `e23a6d0ca935d0668a084f95bf5e9a695cc5b98035088bf3afc69afaa8880947`.
+  `compileall` and `git diff --check` passed. On PR #150 head `3f049b5`, both
+  `permission-contract (ubuntu-latest)` and `(macos-latest)` checks succeeded.
+  PR #150 remains draft with no formal review, merge, or deployment.
+- PR149 `26b4b934` is a separate NEC-owned branch/task, currently waiting at an
+  unrelated GitHub confirmation prompt. It was not touched or approved. PR149
+  technical evidence notes older node agents lack `/v1/resolve-cwd` and fresh
+  statvfs fields; this fixture patch preserves refusal for those agents. Normal
+  node-agent-first compatibility and independent formal PR review remain
+  separate release gates.
+
+## 2026-11-30 — PR #148 integrated with current main and focused regression verified
+
+- Work remains isolated in `/home/dell/workspace/.terminal-mcp-worktrees/n01-post-turn-advisory-20261129`, branch `agent/codex/n01-post-turn-advisory-20261129`. The canonical checkout remains dirty on `fix/codex-session-readiness-20261016` (`PROJECT_CONTEXT.md`, `config.yaml`) and was not modified. Live task receipts/sessions were not read or changed.
+- PR #138 stale Codex RUNNING-footer fix was merged on main at `74b2f68a8be7d3c58707aedf0728f80370a157e9`. The feature worktree was integrated with a normal non-FF merge, commit `2e7b1f1a4e5eef96497698f1c5da23b8e0225cc6` (tree `8bf384f4128a9b3308d48b7192fb6b5e7852d0cf`). It is an ancestor of the merged candidate and existing PR #148 branch only; PR #145 and main were not modified.
+- After integration, one positive supervisor test initially failed because `FakePane.tail` appended an empty `❯` composer beneath the advisory footer, unlike the actual observed overlay. The test fixture now models the menu overlay owning the pane bottom. Production's shared PR138 bottom-footer matcher and N01 exact menu, marker, echo, receipt, identity and active-state guards remain unchanged by this fixture correction.
+- Exact focused run: `PYTHONPATH=. /home/dell/workspace/terminal-mcp/.venv/bin/python -m pytest -q tests/test_direct_task_lifecycle.py::test_codex_rate_limit_menu_after_current_done_marker_keeps_completion tests/test_status.py tests/test_codex_direct_dispatch.py tests/test_direct_task_lifecycle.py tests/test_issue52_supervised_dispatch.py tests/test_codex_startup_navigation.py` — **200 passed**, exit 0 (16.06s). `python -m compileall -q terminal_mcp tests` and `git diff --check` both passed, exit 0.
+- Commit `2cd253d27041dc41d4124c282fd02c8eb00a6335` (including source/tests/context) was pushed normally to the existing PR branch. A single PR comment `7264503367` requests normal independent review of this updated source head. PR #148 is open, non-draft and mergeable with base `74b2f68a8be7d3c58707aedf0728f80370a157e9`; GitHub readback for `2cd253d` has no workflow runs, no combined status contexts, and no formal review submissions. The old-head success/re-review is not current-head evidence. No formal approval, live settlement, runtime change, merge, or deployment is asserted. Required next action: obtain genuine applicable CI and independent review on the updated head; keep live rollout separately gated.
 
 ## 2026-11-12 — P0 fleet session lifecycle (PR #117, not deployed)
 
