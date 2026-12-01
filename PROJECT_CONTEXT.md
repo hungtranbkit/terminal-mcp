@@ -1,4 +1,13 @@
-## 2026-12-01 — root cause of supervised-observation STATUS_PROBE_TIMEOUT (dt_cd02570022ff4dd0), branch `fix/resolve-session-deadline-20261201`
+## 2026-12-01 — PR147 source integration (dt_e38de23fa574435f), source-only
+
+- Isolated clone/worktree: `/tmp/tmcp-pr147-integration-dt_e38de23fa574435f/work`, branch `integration/issue128-pr147-main8bb8bbdb`. Rechecked PR147 source `a775c52247596bd1ec15d46339ef0010993626cb` and main `8bb8bbdb72b11016cd01afdb68f2ed149bed90c3` before work. The existing branch was not observed to move.
+- Merged current main into PR147 source with a normal two-parent merge: `3bb770c1a540f7b772fe559e66840a69f880b9bb`, parents `[a775c522, 8bb8bbdb]`, tree `49aa59f095d2c34151b51b093588df9a4a98debd`. No conflicts occurred. SSH Web/mobile, ACL and explicit Dell-route source remains; the main controller/node volume-evidence gate remains fail-closed for old agents. No API/schema/dependency/runtime/deployment changes were made by the integration.
+- Focused changed-interface plus controller/status/health run on the merged tree: **465 passed, 1 deselected**. The deselected dashboard static assertion also fails on unchanged PR147 `a775c522` and is therefore pre-existing. `tests/test_node_ssh_route.py` passes **27/27** with its required `TERMINAL_MCP_TRUSTED_VPN_CIDRS=100.64.0.0/10`. Raw PTY contract `tests/test_webterm_pty_input.py`: **14/14 passed**. `git diff --check` passed.
+- Local Playwright browser contract was attempted, but Chromium and installed Chrome both aborted during GPU-process startup before opening a test page (`GPU process isn't usable`); this is an environment blocker, not a browser assertion result. Exact-head GitHub browser-contract and raw-pty passed on the published integration source SHA `ee096a4`; the complete check matrix is recorded below. Browser Harness opened the local test URL but its renderer became unresponsive, so no Browser Harness acceptance is claimed.
+- No conflicts were hand-resolved. No PR was merged, no deployment or host setting was changed, and the Dell controller-r5 checkout/packet were left alone. The source was published by normal fast-forward after confirming the remote remained `a775c522`.
+- Exact-head CI on published source `ee096a486508d74e158ab8f6f1c20f7a35c5cfec` (tree `21b6ac8fea7862a6e95dc57d469d3b909c5d5a1e`): **10/10 checks passed**, including browser-contract, raw-pty on Ubuntu/macOS, permission-contract on Ubuntu/macOS, memory on Ubuntu/macOS, and 3 targeted workflows. GitHub Actions run IDs: `46606115021` (browser/raw PTY), `46606115039` (permissions), `46606115085` (memory), `46606115009`, `46606115019`, `46606115284` (targeted). A following context-only note records this verification; no product source changed after the checked tree.
+
+## 2026-12-01 — root cause of supervised-observation STATUS_PROBE_TIMEOUT (dt_cd02570022ff4dd0), PR #152 merged to main `8bb8bbdb`; not deployed
 
 - **Symptom (live HP 591b411).** The first observation of bare target `pf-architecture-microtasks-91` (on dell-linux) failed `STATUS_PROBE_TIMEOUT` (hop controller->node) after ~8 s. A second failure at 01:06:23Z also took ~8 s.
   - Dell's agent access log shows **no** `/status` call for that session in either window, so the whole budget went before routing finished.
@@ -10,7 +19,7 @@
   - `NodeHealthService._delay` computes `5.0 * 2**(failures-1)`, which overflows float at 1025 failures. `_failure` therefore raises before recording.
   - The registry shows `win` frozen at `consecutive_probe_failures=1024`, `last_probe_at` 2026-11-30T16:20:11Z, empty `next_retry_at`.
   - As a result every `list_nodes()` that wins the `node-health:win` lock re-probes it: a 10 s `/v1/health` timeout, waited on for 6 s.
-- **Fix (code + tests, PR not merged, not deployed).**
+- **Fix (PR #152 merged at `8bb8bbdb`, not deployed).**
   - `resolve_session` under a deadline: the health pass gets `min(1.0 s, 25 %)`. A probe still running falls back to last-known state, which is the existing `list_nodes` semantics. Listings fan out via `_fanout` under the remaining deadline.
   - Unbounded callers are unchanged.
   - `_delay` caps the exponent at 60.
