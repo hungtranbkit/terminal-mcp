@@ -149,7 +149,7 @@ async def test_queue_disabled_compatibility_and_history_do_not_write_queue_db(tm
     before = snapshot()
     for action, long_task in (("start", False), ("send", True), ("send_wait", True)):
         result = await _call(server, "terminal_turn", action=action, target="lane-a",
-                             text="new work", long_task=long_task, request_key="retry", timeout=0.01)
+                             text="new work", long_task=long_task, request_key="retry", timeout=2.0)
         if delivery == "BLOCKED":
             assert result["status"] == "BLOCKED"
         elif action != "send_wait":

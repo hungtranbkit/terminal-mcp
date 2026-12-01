@@ -468,6 +468,8 @@ class CompactTerminalTools:
         self.sleep = sleep
         self._read_lock = threading.Lock()
         self._reads: dict[tuple, Future] = {}
+        self._dispatch_lock = threading.Lock()
+        self._dispatches: dict[str, Future] = {}
 
     def _bounded_read(self, key: tuple, read: Callable, seconds: float) -> dict[str, Any]:
         """Bound read-only I/O without cancelling or duplicating an in-flight probe.
@@ -500,6 +502,34 @@ class CompactTerminalTools:
             return future.result(timeout=seconds)
         except FutureTimeout:
             return {"error": "STATUS_PROBE_TIMEOUT"}
+
+    def _bounded_dispatch(self, key: str, dispatch: Callable[[], dict[str, Any]],
+                          seconds: float) -> dict[str, Any]:
+        """Bound the caller wait for a mutation without ever replaying it."""
+        if seconds <= 0:
+            return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_START_DEADLINE_EXCEEDED"}
+        with self._dispatch_lock:
+            self._dispatches = {k: f for k, f in self._dispatches.items() if not f.done()}
+            if key in self._dispatches:
+                return {"_dispatch_state": "IN_PROGRESS", "error": "DIRECT_SUBMIT_IN_PROGRESS"}
+            if len(self._dispatches) >= 32:
+                return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_SUBMIT_CAPACITY"}
+            future: Future = Future()
+            self._dispatches[key] = future
+
+        def run() -> None:
+            try:
+                future.set_result(dispatch())
+            except BaseException as exc:  # noqa: BLE001
+                future.set_exception(exc)
+
+        threading.Thread(target=run, daemon=True, name="terminal-bounded-dispatch").start()
+        try:
+            return future.result(timeout=seconds)
+        except FutureTimeout:
+            return {"_dispatch_state": "AMBIGUOUS", "error": "DIRECT_SUBMIT_TIMEOUT"}
+        except Exception:  # noqa: BLE001
+            return {"_dispatch_state": "AMBIGUOUS", "error": "DIRECT_SUBMIT_UNCERTAIN"}
 
     def _resolve(self, target: str) -> tuple[str, str] | tuple[None, dict[str, Any]]:
         if (not isinstance(target, str) or not target.strip()
@@ -1306,61 +1336,134 @@ class CompactTerminalTools:
         return {**result, "action": action}
 
 
+    def _direct_owner_hint(self, target: str) -> str:
+        """Use one ACTIVE owner as a hint; live status and the guarded send still decide."""
+        if "/" in target or target.startswith(("binding:", "session:")):
+            return target
+        ownership = getattr(self.controller, "ownership", None)
+        if ownership is None or not hasattr(ownership, "owners"):
+            return target
+        try:
+            active = [row for row in ownership.owners(target)
+                      if getattr(row, "state", None) == "ACTIVE"]
+        except Exception:
+            return target
+        if len(active) != 1:
+            return target
+        node_id = getattr(active[0], "node_id", None)
+        if not isinstance(node_id, str) or not node_id or "/" in node_id:
+            return target
+        return f"{node_id}/{target}"
+
     def _codex_direct_start(self, target: str, text: str, *, timeout: float,
                             request_key: str | None) -> dict[str, Any] | None:
-        """Immediate Codex startup; None preserves non-Codex legacy behavior.
-
-        The audit reservation is written before input. Its pending result is
-        durable too: a crash or concurrent retry can inspect/recover the same
-        submission, but can never replay the text through this entry point.
-        """
+        """Start Codex within one deadline and retain truthful durable receipts."""
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or not 0 < timeout <= MAX_SEND_WAIT_SECONDS):
             return {"status": "FAILED", "error": "INVALID_TIMEOUT"}
         if request_key is not None and (not isinstance(request_key, str) or
                 not request_key or len(request_key) > 200 or "\x00" in request_key):
             return {"status": "FAILED", "error": "INVALID_IDEMPOTENCY_KEY"}
+
         key = request_key or str(uuid.uuid4())
-        cache_key = "codex-direct-start:" + hashlib.sha256(key.encode()).hexdigest()
+        request_hash = hashlib.sha256(key.encode()).hexdigest()
+        cache_key = "codex-direct-start:" + request_hash
+        probe_key = "codex-direct-probe:" + request_hash
         digest = hashlib.sha256(json.dumps([target, text], ensure_ascii=False).encode()).hexdigest()
+        deadline = self.monotonic() + float(timeout)
         audit = getattr(self.terminal, "audit", None)
+
+        # Migrate/replay prior authoritative direct receipts before any probe.
         if audit is not None:
             saved = audit.get_idempotent_result(cache_key)
             if saved is not None:
                 if saved.get("request_digest") != digest:
                     return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
-                return saved["result"]
+                result = saved.get("result")
+                return result if isinstance(result, dict) else {
+                    "status": "FAILED", "error": "DIRECT_RECEIPT_INVALID"}
         if not hasattr(self.controller, "terminal_status"):
             return None
-        deadline = self.monotonic() + float(timeout)
-        def observe() -> dict[str, Any]:
+
+        status_target = self._direct_owner_hint(target)
+        if audit is None:
             remaining = max(0.0, deadline - self.monotonic())
-            return self._bounded_read(("direct-start", target),
-                lambda: self._status(target, timeout_seconds=remaining), min(remaining, 2.0))
-        try:
-            before = observe()
-        except Exception:
-            return {"status": "FAILED", "error": "DIRECT_STATUS_UNAVAILABLE", "dispatched": False}
-        if before.get("error"):
-            return {"status": "FAILED", "error": before["error"], "dispatched": False}
-        if before.get("agent_type") != "codex":
-            return None
+            budget = min(remaining, 4.0)
+            before = self._bounded_read(("direct-start", status_target),
+                lambda: self._status(status_target, timeout_seconds=budget), budget)
+            if before.get("error"):
+                return {"action": "start", "mode": "direct", "session": target,
+                        "status": "FAILED", "error": before["error"], "dispatched": False}
+            if before.get("agent_type") != "codex":
+                return None
+            return {"action": "start", "mode": "direct", "session": target,
+                    "status": "FAILED", "error": "DIRECT_AUDIT_UNAVAILABLE", "dispatched": False}
+
         base = {"action": "start", "mode": "direct", "session": target,
                 "request_key": key, "idempotency_key": cache_key,
-                "dispatched": False, "client_polling": False}
-        if audit is None:
-            return {**base, "status": "FAILED", "error": "DIRECT_AUDIT_UNAVAILABLE"}
+                "dispatched": False, "client_polling": False,
+                "delivery_state": "NOT_SUBMITTED", "task_state": "NOT_STARTED"}
+        saved = audit.get_idempotent_result(probe_key)
+        if saved is not None:
+            if saved.get("request_digest") != digest:
+                return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+            result = saved.get("result")
+            if not isinstance(result, dict):
+                return {"status": "FAILED", "error": "DIRECT_RECEIPT_INVALID"}
+            return None if result.get("handoff_to_legacy") is True else result
+
         pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS",
+                   "task_state": "PREFLIGHT_PENDING",
                    "next_action": "Inspect this request; do not resend with a new key."}
+        if not audit.claim_idempotency_key(probe_key):
+            saved = audit.get_idempotent_result(probe_key)
+            if saved is not None and saved.get("request_digest") != digest:
+                return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+            return saved["result"] if saved else pending
+
+        direct_claimed = False
+
+        def finish(result: dict[str, Any]) -> dict[str, Any]:
+            record = {"request_digest": digest, "result": result}
+            audit.store_idempotent_result(probe_key, record)
+            if direct_claimed:
+                audit.store_idempotent_result(cache_key, record)
+            return result
+
+        finish(pending)
+
+        def observe() -> dict[str, Any]:
+            remaining = max(0.0, deadline - self.monotonic())
+            budget = min(remaining, 4.0)
+            return self._bounded_read(("direct-start", status_target),
+                lambda: self._status(status_target, timeout_seconds=budget), budget)
+
+        try:
+            before = observe()
+        except Exception:  # noqa: BLE001
+            return finish({**base, "status": "FAILED", "error": "DIRECT_STATUS_UNAVAILABLE",
+                           "task_state": "PREFLIGHT_FAILED"})
+        if before.get("error"):
+            return finish({**base, "status": "FAILED", "error": before["error"],
+                           "task_state": "PREFLIGHT_FAILED"})
+        if before.get("agent_type") != "codex":
+            finish({**base, "status": "HANDOFF", "handoff_to_legacy": True,
+                    "task_state": "LEGACY_PATH_OWNS_DISPATCH"})
+            return None
+
+        saved = audit.get_idempotent_result(cache_key)
+        if saved is not None:
+            if saved.get("request_digest") != digest:
+                return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+            return finish(saved["result"])
         if not audit.claim_idempotency_key(cache_key):
             saved = audit.get_idempotent_result(cache_key)
             if saved is not None and saved.get("request_digest") != digest:
                 return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
-            return saved["result"] if saved else pending
-        def finish(result: dict[str, Any]) -> dict[str, Any]:
-            audit.store_idempotent_result(cache_key, {"request_digest": digest, "result": result})
-            return result
+            return finish(saved["result"] if saved else pending)
+        direct_claimed = True
         finish(pending)
+
         try:
             legacy_lookup = self.handlers.get("legacy_task_by_request_key")
             legacy = legacy_lookup(key) if legacy_lookup is not None else None
@@ -1371,26 +1474,60 @@ class CompactTerminalTools:
             if (before.get("state") != "IDLE" or before.get("input_required")
                     or before.get("exists") is False or before.get("allowed") is False):
                 return finish({**base, "status": "FAILED", "error": "DIRECT_TARGET_NOT_IDLE",
-                               "task_state": before.get("state", "UNKNOWN")})
-            sent = self.send_task(target, text, timeout=float(timeout), idempotency_key=cache_key + ":send",
-                                  require_idle=True)
-            base = {**base, "send": sent, "submission_id": sent.get("submission_id")}
+                               "task_state": before.get("state", "UNKNOWN"), "preflight": before})
+
+            remaining = max(0.0, deadline - self.monotonic())
+            if remaining <= 0:
+                return finish({**base, "status": "FAILED", "error": "DIRECT_START_DEADLINE_EXCEEDED",
+                               "task_state": "PREFLIGHT_EXPIRED", "preflight": before})
+            sent = self._bounded_dispatch(cache_key,
+                lambda: self.send_task(status_target, text, timeout=remaining,
+                    idempotency_key=cache_key + ":send", require_idle=True), remaining)
+            dispatch_state = sent.get("_dispatch_state")
+            if dispatch_state == "AMBIGUOUS":
+                return finish({**base, "status": "TASK_SUBMIT_UNCERTAIN",
+                               "error": sent.get("error", "DIRECT_SUBMIT_UNCERTAIN"),
+                               "dispatch_state": "AMBIGUOUS", "dispatched": None,
+                               "delivery_state": "SUBMIT_UNKNOWN", "task_state": "SUBMIT_UNVERIFIED",
+                               "next_action": "Inspect the durable guarded-send receipt; do not retry or retype."})
+            if dispatch_state == "NOT_STARTED":
+                return finish({**base, "status": "FAILED", "error": sent.get("error"),
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED"})
+            if dispatch_state == "IN_PROGRESS":
+                return finish({**base, "status": "TASK_SUBMIT_UNCERTAIN",
+                               "error": sent.get("error"), "dispatch_state": "AMBIGUOUS",
+                               "dispatched": None, "delivery_state": "SUBMIT_UNKNOWN",
+                               "task_state": "SUBMIT_UNVERIFIED"})
+
+            delivery = (sent.get("evidence") or {}).get("delivery_state", sent.get("status"))
+            base = {**base, "send": sent, "submission_id": sent.get("submission_id"),
+                    "delivery_state": delivery}
             if sent.get("status") != "SUBMIT_CONFIRMED":
                 return finish({**base, "status": "FAILED", "error": "DIRECT_SUBMIT_NOT_ACCEPTED",
                                "next_action": "Inspect submission evidence; do not retype the prompt."})
+
+            base = {**base, "dispatched": True, "delivery_state": "SUBMIT_CONFIRMED",
+                    "dispatch_state": "CONFIRMED", "task_state": "START_UNVERIFIED",
+                    "execution_state": "UNVERIFIED"}
             state = "UNKNOWN"
             while self.monotonic() < deadline:
                 after = observe()
                 state = after.get("state", "UNKNOWN")
                 if after.get("error") or after.get("input_required") or state == "WAITING_INPUT":
                     break
-                if state == "RUNNING" and after.get("exists") is not False and after.get("allowed") is not False:
+                if (state == "RUNNING" and after.get("exists") is not False
+                        and after.get("allowed") is not False):
                     return finish({**base, "status": "TASK_STARTED", "task_state": "RUNNING",
-                                   "dispatched": True, "next_action": "none"})
+                                   "execution_state": "RUNNING_VERIFIED", "next_action": "none"})
                 self.sleep(min(.25, max(0.0, deadline - self.monotonic())))
-            return finish({**base, "status": "FAILED", "error": "DIRECT_START_NOT_RUNNING",
-                           "task_state": state, "next_action": "Inspect the submission; acceptance is not proof of a running task. Do not resend."})
-        except Exception:
+            return finish({**base, "status": "TASK_DISPATCHED", "error": "EXECUTION_UNVERIFIED",
+                           "task_state": "START_UNVERIFIED", "verification_state": state,
+                           "next_action": "Inspect the confirmed submission; execution is unverified. Do not resend."})
+        except Exception:  # noqa: BLE001
+            if base.get("dispatched") is True:
+                return finish({**base, "status": "TASK_DISPATCHED", "error": "EXECUTION_UNVERIFIED",
+                               "task_state": "START_UNVERIFIED", "execution_state": "UNVERIFIED",
+                               "next_action": "Inspect the confirmed submission; execution is unverified. Do not resend."})
             return finish({**base, "status": "FAILED", "error": "DIRECT_DISPATCH_UNCERTAIN",
                            "next_action": "Inspect the durable submission; do not resend."})
 
