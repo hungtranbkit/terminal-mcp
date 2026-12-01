@@ -159,6 +159,35 @@ def test_backoff_delay_is_exponential_and_capped(tmp_path):
     assert [service._delay(count) for count in range(1, 7)] == [3, 6, 10, 10, 10, 10]
 
 
+def test_backoff_delay_never_overflows_for_a_long_dead_node(tmp_path):
+    # Live HP 591b411: node `win` reached 1024 consecutive failures, then
+    # 2 ** 1024 overflowed float in _delay, so every later failure raised
+    # before it was recorded (counter frozen at 1024, no next_retry_at).
+    config = NodeHealthConfig(backoff_base_seconds=5.0, backoff_max_seconds=300.0,
+                              backoff_jitter_ratio=0)
+    _clock, _registry, service, _client = setup_health(tmp_path, config=config)
+    assert [service._delay(count) for count in (1024, 1025, 2048, 10**6)] == [300, 300, 300, 300]
+
+
+def test_failure_after_1024_is_recorded_with_backoff(tmp_path):
+    clock, registry, service, client = setup_health(tmp_path, outcomes=[TimeoutError("GET /v1/health timed out")])
+    registry.record_health_probe(
+        "n1", state=HEALTH_EXECUTION_DOWN, success=False, probed_at=clock(),
+        consecutive_failures=1024, next_retry_at=None, last_error="timed out",
+        reconnect_status="BACKOFF", agent_generation=None)
+
+    result = service.evaluate(registry.get("n1"), client, force_probe=True)
+    stored = registry.get("n1")
+
+    assert result.health_state == HEALTH_EXECUTION_DOWN
+    assert stored.consecutive_failures == 1025
+    assert stored.next_retry_at is not None
+    # The persisted backoff now suppresses the next probe instead of re-probing on every listing.
+    probes = client.probes
+    assert service.evaluate(registry.get("n1"), client).reconnect_status == "BACKOFF"
+    assert client.probes == probes
+
+
 def test_unauthorized_is_report_only_and_sanitized(tmp_path):
     error = NodeClientError("Bearer super-secret-token rejected", http_status=401)
     _clock, registry, service, client = setup_health(tmp_path, outcomes=[error])

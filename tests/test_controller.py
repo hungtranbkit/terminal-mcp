@@ -476,6 +476,99 @@ def test_bounded_status_explains_when_resolution_consumes_probe_budget(tmp_path,
     assert result["detail"] == "session resolution consumed status probe budget"
 
 
+class _SlowHealthNode(FakeNodeClient):
+    """A node whose transport health probe is slow (e.g. a congested tailnet
+    hop or a Windows agent). It does NOT hold the target session."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__({})
+        self.delay = delay
+        self.health_calls = 0
+
+    def health(self) -> dict[str, Any]:
+        import time as _time
+        self.health_calls += 1
+        _time.sleep(self.delay)
+        return {"status": "ok"}
+
+    def execution_probe(self, timeout_seconds: float = 3.0) -> dict[str, Any]:
+        return {"execution_ok": True}
+
+
+class _SlowListNode(FakeNodeClient):
+    def __init__(self, sessions, delay: float) -> None:
+        super().__init__(sessions)
+        self.delay = delay
+
+    def list_sessions(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
+        import time as _time
+        _time.sleep(min(self.delay, timeout_seconds) if timeout_seconds else self.delay)
+        if timeout_seconds is not None and self.delay > timeout_seconds:
+            raise NodeClientError("timed out")
+        return super().list_sessions(timeout_seconds=timeout_seconds)
+
+
+def test_bounded_bare_status_is_not_consumed_by_an_unrelated_due_health_probe(tmp_path):
+    """Live dt_cd02570022ff4dd0 (HP 591b411, 2026-12-01 01:01:06Z and 01:06:23Z):
+    a supervised observation of a bare session name spent its whole 8 s budget
+    before ever calling the owning node's /status. resolve_session computed a
+    deadline but then called list_nodes() with NO budget, which waited on the
+    fleet health fan-out (default 6 s) for any node due a probe. The routing
+    decision must use the last-known node state within the caller's budget."""
+    import time as _time
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+    owner = FakeNodeClient({"pf-target": {}})
+    slow = _SlowHealthNode(delay=2.5)
+    _register_fake_remote(controller, "owner-node", owner)
+    _register_fake_remote(controller, "slow-health-node", slow)
+
+    started = _time.monotonic()
+    result = controller.terminal_status_bounded("pf-target", timeout_seconds=2.0)
+    elapsed = _time.monotonic() - started
+
+    assert result.get("error") is None, result
+    assert result["node_id"] == "owner-node"
+    assert ("status", "pf-target") in owner.calls
+    assert elapsed < 2.0
+
+
+def test_bounded_bare_resolution_lists_nodes_concurrently_not_summed(tmp_path):
+    """The bare-name scan listed every ONLINE node one after another, each up
+    to 3 s, so N moderately slow nodes summed past the 8 s status budget."""
+    import time as _time
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+    owner = _SlowListNode({"pf-target": {}}, delay=0.6)
+    _register_fake_remote(controller, "owner-node", owner)
+    for i in range(4):
+        _register_fake_remote(controller, f"other-{i}", _SlowListNode({}, delay=0.6))
+    # Production nodes carry probe history (last-known EXECUTION_OK inside the
+    # probe interval); warm it once so this test isolates the listing cost.
+    assert all(node.status == "online" for node in controller.list_nodes())
+
+    started = _time.monotonic()
+    result = controller.terminal_status_bounded("pf-target", timeout_seconds=2.0)
+    elapsed = _time.monotonic() - started
+
+    assert result.get("error") is None, result
+    assert result["node_id"] == "owner-node"
+    assert elapsed < 2.0
+
+
+def test_bounded_bare_resolution_still_refuses_ambiguous_and_reports_unprobed(tmp_path):
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+    _register_fake_remote(controller, "a-node", FakeNodeClient({"dup": {}}))
+    _register_fake_remote(controller, "b-node", FakeNodeClient({"dup": {}}))
+    _register_fake_remote(controller, "slow-node", _SlowListNode({}, delay=5.0))
+
+    assert controller.resolve_session("dup", timeout_seconds=1.0)["error"] == "AMBIGUOUS_SESSION"
+    missing = controller.resolve_session("absent", timeout_seconds=1.0)
+    assert missing["error"] in {"SESSION_LOCATION_UNKNOWN", "RESOLUTION_TIMEOUT"}
+    assert missing["error"] != "SESSION_NOT_FOUND"
+
+
 # -- grant-read/grant-input routing (multi-node permission bug fix) -------
 # Real bug found live: a Windows/remote-node session's "Xem + gửi" grant
 # button did nothing, because the dashboard route called the LOCAL

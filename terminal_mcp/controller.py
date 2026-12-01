@@ -54,6 +54,10 @@ if TYPE_CHECKING:
 LOCAL_NODE_ID = "local"
 MAX_BOUNDED_NODE_PROBE_SECONDS = 3.0
 MIN_BOUNDED_NODE_PROBE_SECONDS = 0.05
+# resolve_session under a caller deadline: the fleet health pass may use at most
+# this slice; a probe still running falls back to the last-known node state.
+RESOLVE_HEALTH_BUDGET_SECONDS = 1.0
+RESOLVE_HEALTH_BUDGET_FRACTION = 0.25
 # A node-local task label mirror is best-effort and rides on a send/create
 # response, so a slow node must not hold that response for the full HTTP
 # timeout.
@@ -639,7 +643,37 @@ class ControllerService:
         # from a complete one -- see the SESSION_NOT_FOUND block below for the
         # real failure that produced.
         unprobed: list[dict[str, str]] = []
-        for node in self.list_nodes():
+        if deadline is None:
+            listings = None
+            nodes = self.list_nodes()
+        else:
+            # Caller-owned budget (terminal_status_bounded / supervised
+            # observation). Live dt_cd02570022ff4dd0 on HP 591b411: the whole
+            # 8 s slice was spent here before the owning node's /status was
+            # ever called, because list_nodes() ran with NO budget (fleet
+            # health fan-out waits up to DEFAULT_FLEET_FANOUT_BUDGET_SECONDS
+            # for any node due a probe) and the listings below then ran one
+            # node after another. Routing only needs the last-known node
+            # state, which list_nodes already returns for a probe that does
+            # not finish in time, so health gets a small slice and the
+            # listings fan out under the remaining deadline.
+            remaining = deadline - time.monotonic()
+            if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
+                return {"error": "RESOLUTION_TIMEOUT", "session": session}
+            nodes = self.list_nodes(budget_seconds=max(
+                MIN_BOUNDED_NODE_PROBE_SECONDS,
+                min(RESOLVE_HEALTH_BUDGET_SECONDS, remaining * RESOLVE_HEALTH_BUDGET_FRACTION)))
+            remaining = deadline - time.monotonic()
+            if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
+                return {"error": "RESOLUTION_TIMEOUT", "session": session}
+            work = []
+            for node in nodes:
+                client = self._clients.get(node.id)
+                if node.status == NODE_ONLINE and client is not None:
+                    work.append((node.id, (lambda c=client, r=min(MAX_BOUNDED_NODE_PROBE_SECONDS, remaining):
+                                           c.list_sessions(timeout_seconds=r))))
+            listings = _fanout(work, budget_seconds=remaining, label="resolve")
+        for node in nodes:
             if node.status != NODE_ONLINE:
                 unprobed.append({"node_id": node.id, "reason": f"node status={node.status}"})
                 continue
@@ -647,18 +681,17 @@ class ControllerService:
             if client is None:
                 unprobed.append({"node_id": node.id, "reason": "no client configured for this node"})
                 continue
-            try:
-                if deadline is None:
+            if listings is None:
+                try:
                     listing = client.list_sessions()
-                else:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
-                        return {"error": "RESOLUTION_TIMEOUT", "session": session}
-                    listing = client.list_sessions(timeout_seconds=min(
-                        MAX_BOUNDED_NODE_PROBE_SECONDS, remaining))
-            except NodeClientError as exc:
-                unprobed.append({"node_id": node.id, "reason": f"session listing failed: {exc}"})
-                continue
+                except NodeClientError as exc:
+                    unprobed.append({"node_id": node.id, "reason": f"session listing failed: {exc}"})
+                    continue
+            else:
+                ok, listing = listings.get(node.id, (False, TimeoutError("no answer")))
+                if not ok:
+                    unprobed.append({"node_id": node.id, "reason": f"session listing failed: {listing}"})
+                    continue
             if not isinstance(listing, dict) or "error" in listing or "sessions" not in listing:
                 # An error-shaped answer is not a listing: it proves nothing
                 # about absence (e.g. TMUX_ERROR), so the node stays unprobed.
