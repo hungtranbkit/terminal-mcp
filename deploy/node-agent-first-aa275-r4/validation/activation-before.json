@@ -1,0 +1,10 @@
+{
+  "manifest": "a5bab3fe28d76816470454bb15f81584af269b51f98e19865882e1cd2a8adc40",
+  "capacity": {
+    "free_bytes": 101481213952,
+    "mem_available_kib": 19357308
+  },
+  "panes": 8,
+  "tmux_server_pid": "503716",
+  "main_pid": "676580"
+}

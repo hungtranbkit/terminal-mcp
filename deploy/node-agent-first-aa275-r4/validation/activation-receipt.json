@@ -1,0 +1,16 @@
+{
+  "at": "2026-11-30T08:38:54.840418+00:00",
+  "node_id": "rbtest",
+  "sha": "aa275b95c34452633987392a27a071c36c1c30ee",
+  "tree": "26c7484c5d3b8d7f079408a929185e54c74a05db",
+  "old_sha": "56ccb14ded9be3dd337a7dcf6ac64f94f6873b12",
+  "main_pid_before": "668795",
+  "main_pid_after": "675332",
+  "tmux_server_pid": "503716",
+  "panes_before": 8,
+  "panes_after": 8,
+  "panes_preserved": true,
+  "drop_in": "/home/dell/.config/systemd/user/tmcp-kit-rbtest.service.d/zzzzzzzzzzzzzzzz-agent-aa275b95c344.conf",
+  "rollback": "node_upgrade.py --rollback nodes/rbtest.json",
+  "packet_manifest_sha256": "a5bab3fe28d76816470454bb15f81584af269b51f98e19865882e1cd2a8adc40"
+}
