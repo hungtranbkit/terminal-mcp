@@ -23,6 +23,11 @@ MAX_TAIL_LINES = 20
 MAX_TAIL_CHARS_PER_TARGET = 1_000
 MAX_TOTAL_TAIL_CHARS = 16_000
 MAX_REASON_CHARS = 500
+# start's pre/post observation budget. A cold bare-name status read (location-cache
+# miss -> fleet scan) measured 2.9-4.1 s on live HP 591b411 on 2026-12-02; the old fixed
+# 2.0 s wait turned every first start into STATUS_PROBE_TIMEOUT dispatched=false. The same
+# value is handed to the status read itself so its own deadline matches the wait.
+DIRECT_START_PREFLIGHT_SECONDS = 6.0
 SYNC_WAIT_BUDGET_SECONDS = min(15, max(1, int(os.environ.get("MCP_LONG_CALL_MAX_SEC", "10"))))
 DEFAULT_WAIT_SECONDS = 20
 MAX_SEND_WAIT_SECONDS = 20
@@ -1334,9 +1339,9 @@ class CompactTerminalTools:
             return None
         deadline = self.monotonic() + float(timeout)
         def observe() -> dict[str, Any]:
-            remaining = max(0.0, deadline - self.monotonic())
+            budget = min(max(0.0, deadline - self.monotonic()), DIRECT_START_PREFLIGHT_SECONDS)
             return self._bounded_read(("direct-start", target),
-                lambda: self._status(target, timeout_seconds=remaining), min(remaining, 2.0))
+                lambda: self._status(target, timeout_seconds=budget), budget)
         try:
             before = observe()
         except Exception:
