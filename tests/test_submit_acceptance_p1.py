@@ -162,7 +162,7 @@ def test_nothing_to_submit_reports_zero_activation_attempts():
     import inspect
     from terminal_mcp import core
     src = inspect.getsource(core.TerminalService._send_text_and_verify_locked)
-    gate = src.split("VERIFY_TEXT, and it belongs HERE")[1].split("self.tmux.send_keys")[0]
+    gate = src.split("VERIFY_TEXT, and it belongs HERE")[1].split('send_keys(["Enter"])')[0]
     assert '"activation_attempts"] = 0' in gate
     assert '"acceptance_evidence"] = []' in gate
     assert '"stage"] = "VERIFY_TEXT"' in gate
@@ -174,7 +174,7 @@ def test_the_gate_runs_before_the_enter_is_sent():
     from terminal_mcp import core
     src = inspect.getsource(core.TerminalService._send_text_and_verify_locked)
     gate_at = src.index("VERIFY_TEXT, and it belongs HERE")
-    enter_at = src.index('self.tmux.send_keys(session, ["Enter"])')
+    enter_at = src.index('send_keys(["Enter"])')
     assert gate_at < enter_at, "the empty-composer gate must precede the Enter"
 
 
