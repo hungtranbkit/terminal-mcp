@@ -328,6 +328,12 @@ def test_mobile_send_and_send_enter_over_real_pty(disposable_terminal_server, wi
         playwright.expect(draft).to_have_value("")
         _assert_pty_silent(fd)
 
+        # Gửi on a newline-only draft is a no-op.
+        draft.fill("\n\n")
+        send_text.click()
+        _assert_pty_silent(fd)
+        playwright.expect(draft).to_have_value("\n\n")
+
         # Gửi with multiline while the program has NOT enabled bracketed paste: refused,
         # nothing sent, draft kept (a newline would otherwise execute line 1).
         draft.fill("rm -i a\nls")

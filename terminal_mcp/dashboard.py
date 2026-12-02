@@ -12845,8 +12845,8 @@ WEBTERM_HTML = """<!doctype html>
       if (!canSendInput() || !inputAck || pendingInput) return;
       const socket = ws;
       const draft = mobileDraft.value;
-      if (!withEnter && !draft) return;
       const data = draftPayload(draft, withEnter);
+      if (data === '') return;  // Gửi on an empty or newline-only draft sends nothing.
       if (data === null) {
         mobileStatus.textContent = 'Nội dung nhiều dòng: chương trình này không hỗ trợ dán an toàn. Dùng Gửi + Enter, hoặc gửi từng dòng.';
         return;
