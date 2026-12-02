@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import time
 import uuid
 from datetime import datetime, timezone
 
-from .models import SessionInfo
+from .models import SessionIdentity, SessionInfo
 
 
 class TmuxError(RuntimeError):
+    pass
+
+
+class TmuxInstanceChanged(TmuxError):
     pass
 
 
@@ -61,7 +66,7 @@ class TmuxClient:
     #: real pending draft on this backend. See composer.py's docstring.
     ansi_capture_supported = True
 
-    SESSION_FORMAT = "|".join(
+    SESSION_FORMAT = "tmcp-v2:#{pid}:#{start_time}|" + "|".join(
         (
             "#{session_name}",
             "#{session_attached}",
@@ -184,6 +189,57 @@ class TmuxClient:
         result = self._run(args)
         captured = result.stdout.rstrip("\n").splitlines()
         return captured[-lines:]
+
+    def _instance_write(self, identity: SessionIdentity, command: str) -> None:
+        """Evaluate the fence and enqueue a synchronous write on the tmux server."""
+        if (not re.fullmatch(r"\$[0-9]+", identity.session_id)
+                or not re.fullmatch(r"%[0-9]+", identity.pane_id)
+                or min(identity.created_epoch, identity.pane_pid,
+                       identity.tmux_server_pid, identity.tmux_server_start) <= 0):
+            raise TmuxInstanceChanged("No usable tmux process identity")
+        checks = [
+            "#{==:#{pid}," + str(identity.tmux_server_pid) + "}",
+            "#{==:#{start_time}," + str(identity.tmux_server_start) + "}",
+            "#{==:#{session_id}," + identity.session_id + "}",
+            "#{==:#{pane_id}," + identity.pane_id + "}",
+            "#{==:#{session_created}," + str(identity.created_epoch) + "}",
+            "#{==:#{pane_pid}," + str(identity.pane_pid) + "}",
+            "#{==:#{pane_dead},0}",
+            "#{==:#{pane_in_mode},0}",
+        ]
+        condition = checks[0]
+        for check in checks[1:]:
+            condition = "#{&&:" + condition + "," + check + "}"
+        result = self._run([
+            "if-shell", "-F", "-t", identity.pane_id, condition,
+            f"{command} ; display-message -p TMCP_INSTANCE_WRITE",
+            "display-message -p TMCP_INSTANCE_CHANGED",
+        ])
+        if result.stdout.strip() != "TMCP_INSTANCE_WRITE":
+            raise TmuxInstanceChanged("tmux process instance changed before input")
+
+    def send_text_pinned(self, identity: SessionIdentity, text: str) -> None:
+        if not text:
+            return
+        # Text is data on stdin, never interpolated into a tmux command list.
+        buffer_name = "terminal-mcp-pinned-" + uuid.uuid4().hex
+        try:
+            result = subprocess.run(
+                self._argv(["load-buffer", "-b", buffer_name, "-"]),
+                input=text, check=False, capture_output=True, text=True, timeout=10,
+            )
+            if result.returncode != 0:
+                raise TmuxError(result.stderr.strip() or "tmux load-buffer failed")
+            bracket = "-p " if len(text.encode("utf-8")) >= PASTE_BUFFER_THRESHOLD else ""
+            self._instance_write(identity, f"paste-buffer {bracket}-r -b {buffer_name} -t {identity.pane_id}")
+        finally:
+            self._run(["delete-buffer", "-b", buffer_name], check=False)
+
+    def send_keys_pinned(self, identity: SessionIdentity, keys: list[str]) -> None:
+        for key in keys:
+            if key not in {"Enter", "Escape", "Tab"}:
+                raise TmuxError("Unsupported pinned input key")
+            self._instance_write(identity, f"send-keys -t {identity.pane_id} {key}")
 
     def send_text(self, session: str, text: str, press_enter: bool) -> None:
         if len(text.encode("utf-8")) >= PASTE_BUFFER_THRESHOLD:
@@ -341,6 +397,12 @@ class TmuxClient:
 
 
 def parse_session_line(line: str) -> SessionInfo:
+    server_pid = server_start = 0
+    if line.startswith("tmcp-v2:"):
+        prefix, _, line = line.partition("|")
+        _, pid, started = prefix.split(":", 2)
+        if pid.isdecimal() and started.isdecimal():
+            server_pid, server_start = int(pid), int(started)
     parts = line.split("|", 11)
     if len(parts) != 12:
         raise TmuxError("unexpected tmux session format")
@@ -360,6 +422,7 @@ def parse_session_line(line: str) -> SessionInfo:
             pane_id=pane_id,
             pane_in_mode=bool(int(pane_in_mode)),
             pane_current_path=pane_current_path,
+            tmux_server_pid=server_pid, tmux_server_start=server_start,
         )
     except ValueError as exc:
         raise TmuxError("invalid numeric field from tmux") from exc

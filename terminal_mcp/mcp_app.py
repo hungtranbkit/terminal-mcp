@@ -9,6 +9,7 @@ from typing import Annotated, Any
 
 from pydantic import Field, StrictBool
 from mcp.server.mcpserver import MCPServer
+from mcp.server.auth.middleware.auth_context import get_access_token
 
 from . import tool_metrics
 
@@ -20,6 +21,7 @@ from .config import load_config
 from .controller import ControllerService, build_default_controller
 from .compact_tools import CompactTerminalTools
 from .core import TerminalService
+from .dispatch_principal import DispatchPrincipal
 from .coordinator import CoordinatorGate, node_aware_repo_evidence
 from .project_workflows import ProjectProfileRegistry, ProjectWorkflowTools
 from .integration_engine import IntegrationEngine
@@ -362,6 +364,7 @@ def build_mcp(service: TerminalService | None = None,
         direct_tasks = DirectTaskSupervisor(
             DirectTaskStore(),
             send=lambda target, text, key: compact_tools.send_task(target, text, idempotency_key=key),
+            require_instance=True,
             pinned_send=lambda target, text, key, instance: compact_tools.send_task(
                 target, text, idempotency_key=key, expected_instance=instance),
             status=lambda target: compact_tools._bounded_read(
@@ -937,6 +940,7 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
             request_key=request_key, task_id=task_id, task_ids=task_ids,
             long_task=long_task,
             url=url, args=args, node_id=node_id,
+            principal=DispatchPrincipal.from_authenticated_mcp(get_access_token()),
         )
 
     @server.tool()

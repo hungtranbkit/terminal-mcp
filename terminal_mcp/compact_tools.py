@@ -14,6 +14,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .redaction import redact_text
+from .dispatch_principal import DispatchPrincipal
 from .task_labels import title_from
 from .queue_policy import QUEUE_SUBMISSION_ACTIONS, queue_disabled_response, queue_submission_enabled
 
@@ -921,7 +922,8 @@ class CompactTerminalTools:
              task_ids: list[str] | None = None,
              long_task: bool = False,
              url: str | None = None, args: dict | None = None,
-             confirm: bool | None = None, node_id: str | None = None) -> dict[str, Any]:
+             confirm: bool | None = None, node_id: str | None = None,
+             principal: DispatchPrincipal | None = None) -> dict[str, Any]:
         """One MCP-call surface for one logical terminal turn.
 
         Pane actions, implemented here:
@@ -1073,10 +1075,21 @@ class CompactTerminalTools:
                                                 "used": tail_lines, "max": MAX_TAIL_LINES}
             for row in result.get("targets", []) if isinstance(result, dict) else []:
                 if row.get("error") or row.get("exists") is False:
+                    row["current_task_link"] = "source_unavailable"
                     continue
-                note = self._supervised_note(row.get("target"), session_instance=row.get("session_instance"))
+                instance = row.get("session_instance")
+                note = self._supervised_note(row.get("target"), session_instance=instance)
                 if note is not None:
                     row["supervised_task"] = note
+                if note and note.get("current_task_verified"):
+                    row["current_task_id"] = note["task_id"]
+                    row["current_task_link"] = "instance_matched"
+                elif note:
+                    row["current_task_link"] = "receipt_unverified"
+                elif not instance or self.direct_tasks is None:
+                    row["current_task_link"] = "source_unavailable"
+                else:
+                    row["current_task_link"] = "unlinked"
                 lifecycle = self._lifecycle_note(row.get("target"))
                 if lifecycle is not None:
                     row["lifecycle"] = lifecycle
@@ -1087,7 +1100,7 @@ class CompactTerminalTools:
             return self._supervise_turn(normalized, target=target, text=text,
                                         task_id=task_id, args=args,
                                         idempotency_key=idempotency_key,
-                                        title=title)
+                                        title=title, principal=principal)
 
         if normalized == "resume":
             if not resume_token:
@@ -1263,7 +1276,8 @@ class CompactTerminalTools:
     def _supervise_turn(self, action: str, *, target: str | None, text: str | None,
                         task_id: str | None, args: dict | None,
                         idempotency_key: str | None,
-                        title: str | None = None) -> dict[str, Any]:
+                        title: str | None = None,
+                        principal: DispatchPrincipal | None = None) -> dict[str, Any]:
         """Supervised direct task: keep a long task going across turn ends.
 
         - supervise: `target` + `text` (and/or args.steps list). Optional
@@ -1287,7 +1301,7 @@ class CompactTerminalTools:
                 max_continuations=args.get("max_continuations"),
                 continue_text=args.get("continue_text"),
                 mode=str(args.get("mode") or "auto"),
-                idempotency_key=idempotency_key, title=title or None)
+                idempotency_key=idempotency_key, title=title or None, principal=principal)
             if (self.task_labels is not None and isinstance(result, dict)
                     and not result.get("deduplicated") and not result.get("error")
                     and result.get("status") != "FAILED"):

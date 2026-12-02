@@ -622,3 +622,36 @@ def test_pinned_send_requires_auth_and_rejects_wrong_instance(agent_client):
     assert reply["sent"] is True and reply["enter_sent"] is True
     captured = agent_client.get("/v1/sessions/agent-pinned/tail", headers=_auth()).json()
     assert "P0_PIN_OK" in captured.get("output", "")
+
+
+def test_pinned_send_fences_respawn_after_python_preflight(agent_client, monkeypatch):
+    client = agent_client
+    name = "agent-respawn-fence"
+    assert client.post("/v1/sessions", headers=_auth(),
+                       json={"name": name, "agent_type": "shell"}).status_code == 200
+    client.created.append(name)
+    tmux = client.terminal.tmux
+    before = tmux.get_session(name)
+    status = client.get(f"/v1/sessions/{name}/status", headers=_auth()).json()
+    capture = tmux.capture_lines
+    replaced = False
+
+    def respawn_after_capture(*args, **kwargs):
+        nonlocal replaced
+        lines = capture(*args, **kwargs)
+        if not replaced:
+            replaced = True
+            tmux._run(["respawn-pane", "-k", "-t", before.pane_id])
+            after = tmux.get_session(name)
+            assert after.pane_id == before.pane_id and after.pane_pid != before.pane_pid
+        return lines
+
+    monkeypatch.setattr(tmux, "capture_lines", respawn_after_capture)
+    reply = client.post(f"/v1/sessions/{name}/send-pinned", headers=_auth(), json={
+        "expected_instance": status["session_instance"], "text": "printf RESPAWN_FENCE_VIOLATION",
+        "press_enter": True,
+    }).json()
+    assert replaced
+    assert reply["error"] == "SESSION_INSTANCE_CHANGED"
+    assert reply["sent"] is False and reply["enter_sent"] is False
+    assert "RESPAWN_FENCE_VIOLATION" not in "\n".join(capture(name, 20))
