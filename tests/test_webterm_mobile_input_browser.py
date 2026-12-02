@@ -14,7 +14,7 @@ from terminal_mcp.dashboard import WEBTERM_HTML, _nav_page
 
 
 @pytest.mark.browser_smoke
-@pytest.mark.parametrize("width", [320, 390, 1280])
+@pytest.mark.parametrize("width", [320, 390, 430, 1280])
 def test_native_input_requires_ready_and_explicit_send(width):
     playwright = pytest.importorskip("playwright.sync_api")
     assets = Path(__file__).resolve().parents[1] / "terminal_mcp" / "vendor" / "xterm"
@@ -65,6 +65,7 @@ def test_native_input_requires_ready_and_explicit_send(width):
         send = page.locator("#mobileSend")
         playwright.expect(draft).to_be_disabled()
         playwright.expect(send).to_be_disabled()
+        playwright.expect(page.locator("#mobileSendText")).to_be_disabled()
         sockets[0].send('{"type":"ready","readonly":false,"input_ack":true}')
         playwright.expect(page.locator("#connPill")).to_contain_text("LIVE")
         playwright.expect(draft).to_be_enabled()
@@ -251,4 +252,102 @@ def test_mobile_draft_delivery_and_uncertain_reconnect(disposable_terminal_serve
         playwright.expect(draft).to_have_value(draft_text)
         with pytest.raises(BlockingIOError):
             os.read(terminals[1], 65536)
+        browser.close()
+
+
+def _read_pty(fd, expected, timeout=3.0):
+    received = bytearray()
+    deadline = time.monotonic() + timeout
+    while len(received) < len(expected) and time.monotonic() < deadline:
+        try:
+            received.extend(os.read(fd, 65536))
+        except BlockingIOError:
+            time.sleep(0.005)
+    return bytes(received)
+
+
+def _assert_pty_silent(fd):
+    time.sleep(0.15)
+    with pytest.raises(BlockingIOError):
+        os.read(fd, 65536)
+
+
+@pytest.mark.browser_smoke
+@pytest.mark.parametrize("width", [320, 390, 430])
+def test_mobile_send_and_send_enter_over_real_pty(disposable_terminal_server, width):
+    """iPhone widths: visible native box with Dán / Gửi / Gửi + Enter, real PTY bytes."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    base, terminals = disposable_terminal_server
+    engine = os.environ.get("TMCP_BROWSER_ENGINE", "chromium")  # CI also runs webkit (iPhone engine)
+    with playwright.sync_playwright() as pw:
+        browser = getattr(pw, engine).launch(
+            executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") if engine == "chromium" else None,
+            headless=True)
+        context = browser.new_context(viewport={"width": width, "height": 664}, has_touch=True, is_mobile=True)
+        context.add_init_script("""Object.defineProperty(navigator, 'clipboard', {
+            configurable: true, value: {readText: async () => 'hostname; pwd'}
+        });""")
+        page = context.new_page()
+        page.goto(base + "/dashboard/terminal?transport=ssh&node_id=worker")
+        draft, status = page.locator("#mobileDraft"), page.locator("#mobileStatus")
+        send_enter, send_text = page.locator("#mobileSend"), page.locator("#mobileSendText")
+        playwright.expect(send_enter).to_be_enabled()
+        playwright.expect(send_text).to_be_enabled()
+        playwright.expect(send_text).to_have_text("Gửi")
+        playwright.expect(send_enter).to_have_text("Gửi + Enter")
+        fd = terminals[0]
+
+        # Layout: box and every control visible, inside the viewport, no sideways scroll.
+        assert page.evaluate("document.documentElement.scrollWidth") <= width
+        for sel in ("#mobileDraft", "#mobilePaste", "#mobileSendText", "#mobileSend",
+                    '[data-mobile-key="interrupt"]'):
+            loc = page.locator(sel)
+            playwright.expect(loc).to_be_visible()
+            box = loc.bounding_box()
+            assert box["x"] >= 0 and box["x"] + box["width"] <= width + 0.5, sel
+            assert box["y"] + box["height"] <= 664 + 0.5, sel
+            if sel != "#mobileDraft":
+                assert box["height"] >= 44, sel
+        assert page.evaluate("getComputedStyle(document.getElementById('mobileDraft')).fontSize") == "16px"
+
+        # Manual paste fills the box only; nothing reaches the PTY until a send button.
+        page.locator("#mobilePaste").click()
+        playwright.expect(draft).to_have_value("hostname; pwd")
+        _assert_pty_silent(fd)
+
+        # Gửi + Enter: exactly the command plus one CR.
+        send_enter.click()
+        assert _read_pty(fd, b"hostname; pwd\r") == b"hostname; pwd\r"
+        playwright.expect(draft).to_have_value("")
+
+        # Gửi (no Enter): single line, UTF-8, no CR.
+        draft.fill("echo một")
+        send_text.click()
+        expected = "echo một".encode()
+        assert _read_pty(fd, expected) == expected
+        playwright.expect(draft).to_have_value("")
+        _assert_pty_silent(fd)
+
+        # Gửi with multiline while the program has NOT enabled bracketed paste: refused,
+        # nothing sent, draft kept (a newline would otherwise execute line 1).
+        draft.fill("rm -i a\nls")
+        send_text.click()
+        playwright.expect(status).to_contain_text("nhiều dòng")
+        playwright.expect(draft).to_have_value("rm -i a\nls")
+        _assert_pty_silent(fd)
+
+        # Program enables bracketed paste: multiline goes as one paste, an embedded end
+        # marker is stripped so it cannot break out of the paste.
+        os.write(fd, b"\x1b[?2004h")
+        page.wait_for_function("term.modes.bracketedPasteMode === true")
+        page.evaluate("document.getElementById('mobileDraft').value = 'a\\nb\\x1b[201~c\\n'")
+        send_text.click()
+        wrapped = b"\x1b[200~a\rbc\x1b[201~"
+        assert _read_pty(fd, wrapped) == wrapped
+        playwright.expect(draft).to_have_value("")
+
+        # Multiline Gửi + Enter keeps its explicit line-by-line contract.
+        draft.fill("hostname\npwd")
+        send_enter.click()
+        assert _read_pty(fd, b"hostname\rpwd\r") == b"hostname\rpwd\r"
         browser.close()

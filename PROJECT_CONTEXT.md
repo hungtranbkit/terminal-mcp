@@ -1,3 +1,10 @@
+## 2026-12-02 — iPhone native paste/input box for Web Terminal (branch `fix/webterm-mobile-input-main-20261202`)
+- Why it was missing in production: the Nov 29 implementation (PR #146, head `0e0721b`) and its integrated candidate #147 were never merged. HP still serves release `591b411`, which has no `#mobileInput`. #135 is the older pinned SSH-Web release candidate.
+- This branch: #146's 4 commits rebased onto main `8bb8bbd` without conflicts, plus a separate **Gửi** (send without Enter) next to **Gửi + Enter**. Both share `submitDraft()`, the `{type:"input",id,data}` acked frame and the 64 KiB limit.
+- Multiline Gửi without Enter is sent only as a bracketed paste, and only when the running program enabled `?2004h` (`term.modes.bracketedPasteMode`). Any `\x1b[201~` inside the draft is stripped. Otherwise it is refused and the draft is kept. Gửi + Enter keeps #146's contract: newline→CR plus a final CR.
+- Tests: `tests/test_webterm_mobile_input_browser.py` adds a 430 px width and `test_mobile_send_and_send_enter_over_real_pty[320|390|430]`, which covers the real PTY bytes, layout bounds, ≥44 px targets and a 16 px draft. CI also runs it under WebKit. Locally, the Dell headless Chromium cannot launch, so the browser tests run only in CI. The non-browser webterm suites pass, apart from the 7 `test_dashboard_nodes_connect` failures that are identical on main.
+- SSH routing and `node_ssh.py` are untouched (the stale-route fix is the separate PR #156).
+
 ## 2026-12-01 — root cause of supervised-observation STATUS_PROBE_TIMEOUT (dt_cd02570022ff4dd0), branch `fix/resolve-session-deadline-20261201`
 
 - **Symptom (live HP 591b411).** The first observation of bare target `pf-architecture-microtasks-91` (on dell-linux) failed `STATUS_PROBE_TIMEOUT` (hop controller->node) after ~8 s. A second failure at 01:06:23Z also took ~8 s.
