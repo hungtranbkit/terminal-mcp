@@ -1,3 +1,11 @@
+## 2026-12-02 — P0 dell-linux Web Terminal "SSH chưa sẵn sàng / route_collision" (branch `fix/node-ssh-stale-route-status-20261202`)
+- Root cause: Dell had Tailscale `RunSSH: true` from 2026-11-26, so `100.81.85.120:22` answered `SSH-2.0-Tailscale`. `NodeSSHService.verify()` correctly stored `route_collision`. The owner then ran `tailscale set --ssh=false`, and HP saw `SSH-2.0-OpenSSH_10.2p1`. But `status()` replayed the stored route error forever: the profile had `verified=false`, so `connect_available` was false, and the terminal page refuses before the websocket opens.
+- Identity: Dell's local `/etc/ssh/ssh_host_ed25519_key.pub`, HP's pinned `node-ssh/dell-linux/known_hosts` and a live keyscan all give `SHA256:76tpi5uXpTaum4kR3d/vXVVf0x0AqgfqB60DAxm4HCY`. No re-enrollment was needed.
+- Live remediation (2026-12-02 11:50Z): ran the authorized controller `terminal_turn` `node_ssh` `verify` (strict pinned host key, nonce/user/hostname) through the HP sidecar backend. The result is `verified`, and `exec` returned `dell-Latitude-5511` / `/home/dell` / `dell`.
+- Code fix (`terminal_mcp/node_ssh.py`): when the stored status is in `ROUTE_ERROR_STATUSES`, the route is now clean, and the agent-reported host key matches the pin, `status()` runs `verify()` once (still `StrictHostKeyChecking=yes`) and reports that outcome. A differing key → `host_key_mismatch` with no SSH. A failed verify stays closed. A route that is still wrong → `route_collision` with no SSH. Other stored errors are never re-verified.
+- Tests: `tests/test_node_ssh.py` +7 cases, RED on main for 4 of them. `test_node_ssh.py`, `test_compact_turn_actions.py` and `test_nodes_ssh_web_browser.py` pass 132/133 locally. The one failure is a Chromium GPU launch failure on the Dell host and also fails without this change.
+- Not deployed to the HP controller; that follows the normal release gates. Live is already healed by the verify above.
+
 ## 2026-12-01 — root cause of supervised-observation STATUS_PROBE_TIMEOUT (dt_cd02570022ff4dd0), branch `fix/resolve-session-deadline-20261201`
 
 - **Symptom (live HP 591b411).** The first observation of bare target `pf-architecture-microtasks-91` (on dell-linux) failed `STATUS_PROBE_TIMEOUT` (hop controller->node) after ~8 s. A second failure at 01:06:23Z also took ~8 s.
