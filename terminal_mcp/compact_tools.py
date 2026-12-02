@@ -136,7 +136,7 @@ NODE_SSH_FAILURE_STATUSES = frozenset({
 _NODE_COMPACT_FIELDS = (
     "id", "status", "platform", "capacity_status", "draining",
     "tmux_session_count", "cpu_percent", "ram_percent",
-    "claude_available", "codex_available", "last_error",
+    "claude_available", "codex_available", "last_error", "capabilities",
 )
 _SESSION_COMPACT_FIELDS = (
     "name", "node_id", "attached", "activity", "allowed",
@@ -198,6 +198,38 @@ def _slim_session(row: Any) -> Any:
     if isinstance(slim, dict) and isinstance(lifecycle, dict) and lifecycle.get("state"):
         slim["lifecycle_state"] = lifecycle["state"]
     return slim
+
+
+# ProjectFlow #97 B06: `required_tools` is a placement requirement, so it is
+# only accepted where a placement happens. Elsewhere it would be silently
+# ignored, which is exactly the defect it exists to prevent.
+MAX_REQUIRED_TOOLS = 16
+REQUIRED_TOOL_NAME = re.compile(r"[a-z0-9][a-z0-9._+-]{0,63}")
+REQUIRED_TOOLS_ACTIONS = frozenset({"create_session", "enqueue_task"})
+
+
+def _validated_required_tools(value: Any) -> tuple[tuple[str, ...] | None, str | None]:
+    """Strict shape check for the public `required_tools` argument.
+
+    Names are the node capability names reported by capability_probe
+    (`git`, `python`, `docker`, ... plus operator-added probes). Whether a
+    name is actually available is decided by the scheduler from the fresh
+    node snapshot, never here: an unknown or unavailable name is denied
+    there (NO_ELIGIBLE_NODE / REQUIRED_TOOL_UNAVAILABLE)."""
+    if value is None:
+        return (), None
+    if not isinstance(value, (list, tuple)):
+        return None, "required_tools must be a list of capability names"
+    if len(value) > MAX_REQUIRED_TOOLS:
+        return None, f"at most {MAX_REQUIRED_TOOLS} required_tools"
+    names: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not REQUIRED_TOOL_NAME.fullmatch(item):
+            return None, ("each required_tools entry must be a lowercase capability name "
+                          "matching [a-z0-9][a-z0-9._+-]{0,63}")
+        if item not in names:
+            names.append(item)
+    return tuple(names), None
 
 
 TURN_HANDLER_ACTIONS: dict[str, str] = {
@@ -902,7 +934,7 @@ class CompactTerminalTools:
              overwrite: bool = False, mode: str | None = None,
              idempotency_key: str | None = None,
              agent_type: str = "shell", working_directory: str | None = None,
-             required_tools: tuple[str, ...] = (),
+             required_tools: list[str] | tuple[str, ...] | None = (),
              initial_prompt: str | None = None, grant_mode: str = "none",
              binding: str | None = None, node: str = "auto",
              title: str | None = None, priority: int = 0,
@@ -949,6 +981,16 @@ class CompactTerminalTools:
         """
         normalized = str(action or "").strip().lower().replace("-", "_")
         normalized = TURN_ACTION_ALIASES.get(normalized, normalized)
+        required_tools, required_tools_error = _validated_required_tools(required_tools)
+        if required_tools_error is not None:
+            return {"status": "FAILED", "error": "INVALID_REQUIRED_TOOLS", "action": normalized,
+                    "detail": required_tools_error}
+        if required_tools and not (
+                normalized in REQUIRED_TOOLS_ACTIONS
+                or (normalized == "send" and long_task and queue_submission_enabled())):
+            return {"status": "FAILED", "error": "REQUIRED_TOOLS_NOT_APPLICABLE", "action": normalized,
+                    "detail": "required_tools constrains node placement and is only honoured by create_session",
+                    "applies_to": ["create_session"]}
         if normalized == "node_ssh":
             if not isinstance(node_id, str) or not node_id.strip():
                 return {"status": "FAILED", "error": "NODE_ID_REQUIRED", "action": normalized}
