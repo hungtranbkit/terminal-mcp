@@ -715,7 +715,8 @@ def test_managed_supervise_never_falls_back_to_unpinned_input(tmp_path):
     sup = _supervisor(tmp_path, pane, Clock(), require_instance=True)
     result = sup.start("one", text="managed objective")
     assert result["task"]["receipts"]["submit_confirmed_at"] is None
-    assert result["task"]["receipt"] == "NOT_SENT"
+    assert result["task"]["receipt"] == "PERSISTED"
+    assert result["task"]["wait_reason"] == "SESSION_INSTANCE_UNAVAILABLE"
     assert pane.send_attempts == 0
 
 

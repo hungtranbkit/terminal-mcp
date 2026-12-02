@@ -344,7 +344,7 @@ class AuditStore:
             )
         return cursor.rowcount
 
-    def claim_idempotency_key(self, key: str, *, stale_after_seconds: float = 30.0) -> bool:
+    def claim_idempotency_key(self, key: str, *, stale_after_seconds: float | None = 30.0) -> bool:
         """Returns True if this call is the one that gets to actually
         perform the action (first claim of this key, ever -- durable
         across process restart since it's on disk); False if another
@@ -371,6 +371,8 @@ class AuditStore:
             )
             if cursor.rowcount == 1:
                 return True
+            if stale_after_seconds is None:
+                return False
             cutoff = (datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)).isoformat()
             reclaim = connection.execute(
                 "UPDATE idempotent_sends SET created_at = ? "

@@ -908,6 +908,11 @@ class DirectTaskSupervisor:
                        "line or supervise_complete)")}
 
     def _dispatch(self, task: dict[str, Any], now: float) -> dict[str, Any]:
+        if self._require_instance and not task.get("session_instance"):
+            return self.store.update(
+                task["task_id"], state="WAITING_INPUT", wait_reason="SESSION_INSTANCE_UNAVAILABLE",
+                reason="Managed input requires a receiver-verified session instance",
+            )
         """Send the next step or continuation; stop at an explicit limit."""
         task_id = task["task_id"]
         text, advance, terminal = self._next_text(task, now)
@@ -1165,6 +1170,8 @@ class DirectTaskSupervisor:
     def _recover_stuck(self, task, base, now):
         attempts = task.get("recovery_attempts") or 0
         fields = {**base, "state": "STUCK_COMPOSER", "wait_reason": "STUCK_COMPOSER"}
+        if self._require_instance and not task.get("session_instance"):
+            return self.store.update(task["task_id"], **fields, reason="Pinned recovery is unavailable")
         if (self._activate is None or attempts >= MAX_RECOVERY_ATTEMPTS
                 # Recovery only when verified NOT executing: never press Enter
                 # into a pane that is busy with a turn.

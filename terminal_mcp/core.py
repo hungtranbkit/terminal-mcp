@@ -1841,7 +1841,8 @@ class TerminalService:
         interleaving keystrokes from two processes into the same pane.
         """
         if idempotency_key is not None:
-            if not self.audit.claim_idempotency_key(idempotency_key):
+            claim_options = {"stale_after_seconds": None} if expected_instance is not None else {}
+            if not self.audit.claim_idempotency_key(idempotency_key, **claim_options):
                 existing = self.audit.get_idempotent_result(idempotency_key)
                 if existing is not None:
                     return existing
@@ -1873,6 +1874,15 @@ class TerminalService:
                     result = self._send_text_and_verify_locked(
                         session, text, press_enter, correlation_id=correlation_id,
                         prompt_response=prompt_response, expected_instance=expected_instance)
+        except TmuxError as exc:
+            if expected_instance is None:
+                raise
+            result = {
+                "session": session, "correlation_id": correlation_id,
+                "error": ("SESSION_INSTANCE_CHANGED" if isinstance(exc, TmuxInstanceChanged)
+                          else "PINNED_INPUT_OUTCOME_UNKNOWN"),
+                "delivery_state": DELIVERY_UNKNOWN,
+            }
         finally:
             self.leases.release(lock_key, correlation_id)
         result = self._enrich_receipt(result)
@@ -2625,6 +2635,7 @@ class TerminalService:
         namespace = "codex-pinned" if pinned else "codex"
         key = f"{namespace}:{session}:{correlation_id}"
         injection_refused = False
+        input_uncertain = False
 
         def send_keys(keys):
             if pinned:
@@ -2783,11 +2794,16 @@ class TerminalService:
                                          send_enter=send_enter, evidence=evidence,
                                          inject=inject)
         except (TmuxError, ValueError) as exc:
+            input_uncertain = pinned is not None
             self.submissions.update(record.submission_id, ack_state=ACK_STUCK, evidence=str(exc))
             result = self.submissions.get(record.submission_id).public()  # type: ignore[union-attr]
         if injection_refused:
             return {"sent": False, "enter_sent": False, "session": session,
                     "error": "PINNED_INPUT_NOT_SENT", "delivery_state": DELIVERY_BLOCKED,
+                    "submission_id": result["submission_id"]}
+        if input_uncertain:
+            return {"session": session, "correlation_id": correlation_id,
+                    "error": "PINNED_INPUT_OUTCOME_UNKNOWN", "delivery_state": DELIVERY_UNKNOWN,
                     "submission_id": result["submission_id"]}
         state = result["ack_state"]
         actual_enter_count = 0 if activation_key == "Tab" else result["enter_count"]

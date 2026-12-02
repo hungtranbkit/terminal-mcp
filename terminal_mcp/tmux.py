@@ -215,8 +215,11 @@ class TmuxClient:
             f"{command} ; display-message -p TMCP_INSTANCE_WRITE",
             "display-message -p TMCP_INSTANCE_CHANGED",
         ])
-        if result.stdout.strip() != "TMCP_INSTANCE_WRITE":
+        response = result.stdout.strip()
+        if response == "TMCP_INSTANCE_CHANGED":
             raise TmuxInstanceChanged("tmux process instance changed before input")
+        if response != "TMCP_INSTANCE_WRITE":
+            raise TmuxError("tmux did not confirm the fenced write outcome")
 
     def send_text_pinned(self, identity: SessionIdentity, text: str) -> None:
         if not text:
