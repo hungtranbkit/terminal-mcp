@@ -226,3 +226,38 @@ def test_auto_placement_on_the_live_snapshot_selects_the_online_capable_node(tmp
     controller.list_nodes()  # first health evaluation, as the controller does before placing
     placement = choose_node(controller.list_nodes(), required_capabilities=("quantum-annealer",))
     assert placement.node_id == "capable"
+
+
+# --- review FIX_REQUIRED on 19327616: queue actions must refuse, never drop the requirement --
+@pytest.mark.parametrize("action,long_task", [
+    ("enqueue_task", False), ("enqueue", False), ("ENQUEUE-TASK", False), ("send", True)])
+def test_queue_enabled_actions_refuse_required_tools_with_zero_enqueue_calls(monkeypatch, action, long_task):
+    monkeypatch.setattr(_ct, "queue_submission_enabled", lambda: True)
+    enqueue = Recorder({"status": "QUEUED", "task_id": "q-b06"})
+    tools = _tools({"enqueue_task": enqueue})
+    monkeypatch.setattr(tools, "_drive_start", lambda *a, **k: (0, "BLOCKED", "b06-fixture"))
+    out = tools.turn(action=action, target="existing-session", text="fixture only",
+                     long_task=long_task, required_tools=["docker"])
+    assert out["status"] == "FAILED" and out["error"] == "REQUIRED_TOOLS_NOT_APPLICABLE"
+    assert out["applies_to"] == ["create_session"]
+    assert not enqueue.calls
+
+
+@pytest.mark.parametrize("action,long_task", [("enqueue_task", False), ("send", True)])
+def test_queue_enabled_actions_without_required_tools_still_enqueue(monkeypatch, action, long_task):
+    monkeypatch.setattr(_ct, "queue_submission_enabled", lambda: True)
+    enqueue = Recorder({"status": "QUEUED", "task_id": "q-b06"})
+    tools = _tools({"enqueue_task": enqueue})
+    tools.turn(action=action, target="existing-session", text="fixture only", long_task=long_task)
+    assert len(enqueue.calls) == 1
+
+
+def test_only_create_session_honours_required_tools():
+    assert _ct.REQUIRED_TOOLS_ACTIONS == frozenset({"create_session"})
+
+
+@pytest.mark.parametrize("alias", ["create", "CREATE", "create-session", " create_session "])
+def test_create_aliases_still_forward_required_tools(alias):
+    create = Recorder({"session": "b06-x"})
+    out = _tools({"create_session": create}).turn(action=alias, target="b06-x", node="auto", required_tools=["docker"])
+    assert out["status"] == "OK" and create.calls[0][1]["required_tools"] == ("docker",)

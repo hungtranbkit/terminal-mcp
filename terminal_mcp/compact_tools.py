@@ -205,7 +205,7 @@ def _slim_session(row: Any) -> Any:
 # ignored, which is exactly the defect it exists to prevent.
 MAX_REQUIRED_TOOLS = 16
 REQUIRED_TOOL_NAME = re.compile(r"[a-z0-9][a-z0-9._+-]{0,63}")
-REQUIRED_TOOLS_ACTIONS = frozenset({"create_session", "enqueue_task"})
+REQUIRED_TOOLS_ACTIONS = frozenset({"create_session"})
 
 
 def _validated_required_tools(value: Any) -> tuple[tuple[str, ...] | None, str | None]:
@@ -985,9 +985,7 @@ class CompactTerminalTools:
         if required_tools_error is not None:
             return {"status": "FAILED", "error": "INVALID_REQUIRED_TOOLS", "action": normalized,
                     "detail": required_tools_error}
-        if required_tools and not (
-                normalized in REQUIRED_TOOLS_ACTIONS
-                or (normalized == "send" and long_task and queue_submission_enabled())):
+        if required_tools and normalized not in REQUIRED_TOOLS_ACTIONS:
             return {"status": "FAILED", "error": "REQUIRED_TOOLS_NOT_APPLICABLE", "action": normalized,
                     "detail": "required_tools constrains node placement and is only honoured by create_session",
                     "applies_to": ["create_session"]}
