@@ -1,0 +1,8 @@
+{"client_source": "/home/dell/.cache/tmcp-128-work/old-591b411/terminal_mcp/__init__.py", "mode": "old", "health": "ok", "create": {"error": null, "created": null, "name": null, "session": "test-compat-old-137188"}, "listed_after_create": true, "status": {"state": "IDLE", "error": null}, "old_repo_evidence_ok": true, "delete": {"error": null, "deleted": true, "killed": null}, "absent_after_delete": true}
+{"client_source": "/home/dell/.cache/tmcp-128-work/aa275-agent/terminal_mcp/__init__.py", "mode": "new", "health": "ok", "create": {"error": null, "created": null, "name": null, "session": "test-compat-new-137188"}, "listed_after_create": true, "status": {"state": "IDLE", "error": null}, "resolve_cwd": {"resolved": true, "cwd_present": true}, "valid_probe": true, "delete": {"error": null, "deleted": true, "killed": null}, "absent_after_delete": true}
+agent_log_tail:
+INFO:     127.0.0.1:58240 - "GET /v1/sessions/test-compat-new-137188/status HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58246 - "GET /v1/resolve-cwd HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58254 - "GET /v1/repo-evidence?cwd=%2Fhome%2Fdell%2F.cache%2Ftmcp-128-work%2Fpr148%2Fcompat%2Frun.s5Fo7G%2Fhome%2Fwork HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58268 - "DELETE /v1/sessions/test-compat-new-137188 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58270 - "GET /v1/sessions HTTP/1.1" 200 OK

@@ -1,0 +1,10 @@
+{
+  "at": "2026-11-30T08:39:15.348335+00:00",
+  "node_id": "rbtest",
+  "reason": "AUTO_AFTER_FAILED_ACTIVATION",
+  "restored_sha": "56ccb14ded9be3dd337a7dcf6ac64f94f6873b12",
+  "main_pid": "681236",
+  "panes_preserved": true,
+  "tmux_server_preserved": true,
+  "staged_source_retained": "/home/dell/.cache/terminal-mcp/release-aa275b95c344-agent-20261130"
+}

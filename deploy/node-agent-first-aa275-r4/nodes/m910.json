@@ -1,0 +1,14 @@
+{
+  "node_id": "m910",
+  "hostname": "mesflow-ThinkCentre-M910q",
+  "unit": "terminal-node-agent.service",
+  "repo": "/home/mesflow/terminal-mcp",
+  "venv_python": "/home/mesflow/terminal-mcp/.venv/bin/python",
+  "exec_start": "/home/mesflow/terminal-mcp/.venv/bin/terminal-node-agent",
+  "config_env": "/home/mesflow/.config/terminal-mcp/runtime-config.yaml",
+  "old_sha": "5d4ee0a29f2b98d6d35230bbe8d4881b402d328c",
+  "old_tree": "f2556e84c3b0ebd185aeec3e61474a18c36451db",
+  "old_dir": "/home/mesflow/.cache/terminal-mcp/release-5d4ee0a29f2b",
+  "new_dir": "/home/mesflow/.cache/terminal-mcp/release-aa275b95c344-agent-20261130",
+  "health_url": "http://100.117.214.87:8790/v1/health"
+}
