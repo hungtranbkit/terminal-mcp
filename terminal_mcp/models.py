@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 
@@ -86,6 +87,9 @@ class SessionIdentity:
         # tmux IDs reset when its server restarts. Include process identity
         # so a lease for a dead incarnation cannot block its replacement.
         return f"{self.session_id}:{self.pane_id}:{self.created_epoch}:{self.pane_pid}"
+
+    def instance_token(self, node_id: str) -> str:
+        return hashlib.sha256(f"{node_id}\0{self.lease_key}".encode()).hexdigest()
 
     @classmethod
     def from_session_info(cls, info: SessionInfo) -> "SessionIdentity":

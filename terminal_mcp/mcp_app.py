@@ -362,6 +362,8 @@ def build_mcp(service: TerminalService | None = None,
         direct_tasks = DirectTaskSupervisor(
             DirectTaskStore(),
             send=lambda target, text, key: compact_tools.send_task(target, text, idempotency_key=key),
+            pinned_send=lambda target, text, key, instance: compact_tools.send_task(
+                target, text, idempotency_key=key, expected_instance=instance),
             status=lambda target: compact_tools._bounded_read(
                 ("direct-task-status", target),
                 lambda: compact_tools._status(target, timeout_seconds=8), 10),

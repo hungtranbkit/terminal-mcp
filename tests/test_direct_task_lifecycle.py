@@ -654,3 +654,57 @@ def test_shell_task_self_completes_via_task_id_placeholder(tmp_path):
     assert pane.sent[-1][0] == f"printf 'TMCP-%s:%s\\n' DONE {task_id}"
     task = sup.get(task_id, refresh=False)["task"]
     assert task["state"] == "DONE" and len(pane.sent) == 4
+
+
+def test_supervised_title_and_instance_persist_before_input(tmp_path):
+    pane = FakePane()
+    clock = Clock()
+    store = DirectTaskStore(tmp_path / "direct.db")
+    instance = "a" * 64
+    current = {"instance": instance}
+
+    def observe(target):
+        return {**pane.status(target), "session_instance": current["instance"]}
+
+    def send(target, text, key):
+        [task] = store.active(target)
+        assert task["title"] == "Exact owner title"
+        assert task["session_instance"] == instance
+        return pane.send(target, text, key)
+
+    sup = DirectTaskSupervisor(store, send=send, status=observe, tail=pane.tail, clock=clock,
+                               pinned_send=lambda target, text, key, token: send(target, text, key))
+    result = sup.start("one", text="objective", title="Exact owner title", mode="agent")
+    task_id = result["task"]["task_id"]
+    assert pane.send_attempts == 1
+    assert sup.annotation("one", session_instance=instance)["task_id"] == task_id
+    assert sup.annotation("one", session_instance="b" * 64) is None
+    current["instance"] = "b" * 64
+    restarted = DirectTaskSupervisor(DirectTaskStore(store.path), send=send, status=observe,
+                                      tail=pane.tail, clock=clock)
+    restarted.tick()
+    assert restarted.get(task_id, refresh=False)["task"]["state"] == "BLOCKED"
+    assert pane.send_attempts == 1
+
+
+def test_failed_inspect_does_not_disclose_supervised_task(tmp_path):
+    pane = FakePane()
+    sup = _supervisor(tmp_path, pane, Clock())
+    assert sup.start("one", text="private work")["status"] == "OK"
+    tools = CompactTerminalTools(_Terminal(), _Controller(pane))
+    tools.direct_tasks = sup
+    tools.batch_inspect = lambda *args, **kwargs: {"targets": [{"target": "one", "error": "READ_RESTRICTED"}]}
+    result = tools.turn(action="inspect", target="one")
+    assert "supervised_task" not in result["result"]["targets"][0]
+
+
+def test_same_supervise_key_cannot_relabel_or_dispatch_a_different_request(tmp_path):
+    pane = FakePane()
+    supervisor = _supervisor(tmp_path, pane, Clock())
+    before = supervisor.start("one", text="objective", title="Original", idempotency_key="owner-1")
+    retry = supervisor.start("one", text="objective", title="Original", idempotency_key="owner-1")
+    assert retry["deduplicated"] is True
+    assert retry["task"]["task_id"] == before["task"]["task_id"]
+    conflict = supervisor.start("one", text="objective", title="Spoofed", idempotency_key="owner-1")
+    assert conflict == {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+    assert pane.send_attempts == 1

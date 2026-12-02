@@ -36,6 +36,7 @@ run journal.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -358,6 +359,7 @@ class DirectTaskStore:
         ("agent", "TEXT"), ("submission_id", "TEXT"), ("last_error", "TEXT"),
         ("last_error_hop", "TEXT"), ("unreachable_since", "REAL"), ("next_observe_at", "REAL"),
         ("late_completion", "INTEGER NOT NULL DEFAULT 0"),
+        ("title", "TEXT"), ("session_instance", "TEXT"), ("request_digest", "TEXT"),
     )
 
     def __init__(self, path: str | Path | None = None) -> None:
@@ -478,6 +480,17 @@ class DirectTaskStore:
             return self._row(connection.execute(
                 "SELECT * FROM direct_tasks WHERE task_id = ?", (task_id,)).fetchone())
 
+    def bind_instance(self, task_id: str, instance: str) -> dict[str, Any]:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE direct_tasks SET session_instance = ? "
+                "WHERE task_id = ? AND session_instance IS NULL AND completed_at IS NULL "
+                "AND dispatches = 0 AND receipt = ?",
+                (instance, task_id, RECEIPT_PERSISTED))
+            return self._row(connection.execute(
+                "SELECT * FROM direct_tasks WHERE task_id = ?", (task_id,)).fetchone())
+
     def active(self, target: str | None = None) -> list[dict[str, Any]]:
         with self._connection() as connection:
             if target is None:
@@ -564,6 +577,7 @@ class DirectTaskSupervisor:
     def __init__(self, store: DirectTaskStore, *, send: Callable[[str, str, str], dict],
                  status: Callable[[str], dict], tail: Callable[[str, int], dict],
                  activate: Callable[[str, str], dict] | None = None,
+                 pinned_send: Callable[[str, str, str, str], dict] | None = None,
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
@@ -573,6 +587,7 @@ class DirectTaskSupervisor:
         self._status = status
         self._tail = tail
         self._activate = activate
+        self._pinned_send = pinned_send
         self.clock = clock
         self.settle_seconds = float(settle_seconds)
         self.accept_wait_seconds = float(accept_wait_seconds)
@@ -583,7 +598,8 @@ class DirectTaskSupervisor:
 
     def start(self, target: str, *, text: str | None = None, steps: list[str] | None = None,
               max_continuations: int | None = None, continue_text: str | None = None,
-              mode: str = "auto", idempotency_key: str | None = None) -> dict[str, Any]:
+              mode: str = "auto", idempotency_key: str | None = None,
+              title: str | None = None) -> dict[str, Any]:
         items = [item for item in ([text] if text else []) + list(steps or [])]
         if not items:
             return {"status": "FAILED", "error": "TEXT_OR_STEPS_REQUIRED"}
@@ -604,15 +620,19 @@ class DirectTaskSupervisor:
             return {"status": "FAILED", "error": "INVALID_CONTINUE_TEXT"}
         if mode not in {"auto", "agent", "shell"}:
             return {"status": "FAILED", "error": "INVALID_MODE", "allowed": ["auto", "agent", "shell"]}
+        if title is not None and (not isinstance(title, str) or not title.strip() or len(title) > 512):
+            return {"status": "FAILED", "error": "INVALID_TITLE"}
+        request_digest = hashlib.sha256(json.dumps(
+            [target, items, title, mode, continue_text, max_continuations],
+            ensure_ascii=True, separators=(",", ":"),
+        ).encode()).hexdigest()
         if idempotency_key:
             # Idempotency first: a retried supervise (lost response, new
             # client, sidecar timeout) returns the SAME task, whatever state
             # it reached, and never sends anything again.
             existing = self.store.by_idempotency_key(idempotency_key)
             if existing is not None:
-                status = "BLOCKED" if (existing["state"] == "DISPATCH_UNCERTAIN"
-                                        or existing.get("receipt") == RECEIPT_UNCERTAIN) else "OK"
-                return {"status": status, "deduplicated": True, "task": self._view(existing)}
+                return self._deduplicated(existing, request_digest, target)
         active = self.store.active(target)
         if active:
             return {"status": "FAILED", "error": "TARGET_HAS_ACTIVE_SUPERVISED_TASK",
@@ -630,16 +650,14 @@ class DirectTaskSupervisor:
             "task_id": task_id, "target": target, "mode": mode, "state": "DISPATCHING",
             "receipt": RECEIPT_PERSISTED, "steps": items, "continue_text": continue_text,
             "max_continuations": max_continuations, "idempotency_key": idempotency_key,
-            "created_at": now, "updated_at": now,
+            "created_at": now, "updated_at": now, "title": title, "request_digest": request_digest,
         }, exclusive_target=True)
         if task.get("conflict"):
             return {"status": "FAILED", "error": "TARGET_HAS_ACTIVE_SUPERVISED_TASK",
                     "task": self._view(task),
                     "next_action": "complete or cancel that task first (supervise_complete / supervise_cancel)"}
         if task.get("deduplicated"):
-            status = "BLOCKED" if (task["state"] == "DISPATCH_UNCERTAIN"
-                                    or task.get("receipt") == RECEIPT_UNCERTAIN) else "OK"
-            return {"status": status, "deduplicated": True, "task": self._view(task)}
+            return self._deduplicated(task, request_digest, target)
         with self._lock:
             task = self._tick_task(task)
         task = self._await_acceptance(task)
@@ -648,6 +666,14 @@ class DirectTaskSupervisor:
             "OK" if task["state"] in ACTIVE_STATES or task["state"] == "DONE" else "FAILED")
         return {"status": status,
                 "task": self._view(task)}
+
+    def _deduplicated(self, task, request_digest, target):
+        prior = task.get("request_digest")
+        if task["target"] != target or (prior is not None and prior != request_digest):
+            return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+        status = "BLOCKED" if (task["state"] == "DISPATCH_UNCERTAIN"
+                                or task.get("receipt") == RECEIPT_UNCERTAIN) else "OK"
+        return {"status": status, "deduplicated": True, "task": self._view(task)}
 
     def get(self, task_id: str, *, refresh: bool = True) -> dict[str, Any]:
         if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
@@ -680,14 +706,18 @@ class DirectTaskSupervisor:
     def active_for(self, target: str) -> list[dict[str, Any]]:
         return [self._view(task) for task in self.store.active(target)]
 
-    def annotation(self, target: str) -> dict[str, Any] | None:
+    def annotation(self, target: str, *, session_instance: str | None = None) -> dict[str, Any] | None:
         """What a caller must know when a pane reads IDLE: the task is not over."""
         active = self.store.active(target)
         if not active:
             return None
         task = active[0]
+        if (task.get("session_instance") or session_instance) and task.get("session_instance") != session_instance:
+            return None
         return {
-            "task_id": task["task_id"], "task_state": task["state"],
+            "task_id": task["task_id"],
+            "instance_verified": bool(session_instance),
+            "current_task_verified": bool(session_instance and task.get("receipt") == RECEIPT_EXECUTION_ACCEPTED), "task_state": task["state"],
             "receipt": task.get("receipt"),
             "business_complete": False,
             "note": ("IDLE/composer means the agent turn ended, not that the supervised task is "
@@ -800,6 +830,8 @@ class DirectTaskSupervisor:
         if marker is None or not task.get("accepted_at"):
             return task
         observed = self._status(task["target"])
+        if task.get("session_instance") and observed.get("session_instance") != task["session_instance"]:
+            return task
         if str(observed.get("state") or "UNKNOWN").upper() != "IDLE":
             return task
         outcome, detail = marker
@@ -863,10 +895,18 @@ class DirectTaskSupervisor:
             # Another process claimed this dispatch first: never send twice.
             return self.store.get(task_id)
         try:
-            sent = self._send(task["target"], text, key)
+            sent = self._send_to_instance(task, text, key)
         except Exception as exc:  # noqa: BLE001 -- outcome unknown, verified below
             sent = {"status": "FAILED", "reason": type(exc).__name__, "evidence": {"delivery_state": "UNKNOWN"}}
         return self._record_send(task, sent, now)
+
+    def _send_to_instance(self, task, text, key):
+        instance = task.get("session_instance")
+        if instance is None:
+            return self._send(task["target"], text, key)
+        if self._pinned_send is None:
+            return {"status": "BLOCKED", "error": "PINNED_SEND_UNAVAILABLE"}
+        return self._pinned_send(task["target"], text, key, instance)
 
     def _record_send(self, task: dict[str, Any], sent: dict[str, Any], now: float) -> dict[str, Any]:
         status = sent.get("status")
@@ -929,6 +969,16 @@ class DirectTaskSupervisor:
         observed = self._status(task["target"])
         if "error" in observed or observed.get("exists") is False:
             return self._observe_failed(task, observed, now)
+        instance = observed.get("session_instance")
+        if instance and task.get("receipt") == RECEIPT_PERSISTED and not task.get("session_instance"):
+            task = self.store.bind_instance(task["task_id"], instance)
+            if task["completed_at"] is not None:
+                return task
+        if task.get("session_instance") and instance != task["session_instance"]:
+            if not instance:
+                return self._observe_failed(task, {"error": "SESSION_INSTANCE_UNAVAILABLE"}, now)
+            return self.store.update(task["task_id"], state="BLOCKED", completed_at=now,
+                                     reason="SESSION_INSTANCE_CHANGED", wait_reason=None)
         turn_state = str(observed.get("state") or "UNKNOWN").upper()
         base = {"observe_failures": 0, "last_turn_state": turn_state, "unreachable_since": None,
                 "next_observe_at": None}
@@ -1088,7 +1138,7 @@ class DirectTaskSupervisor:
         task = self.store.update(task["task_id"], **fields, recovery_attempts=attempts + 1,
                                  last_recovery_at=now)
         try:
-            result = self._activate(task["target"], key)
+            result = self._send_to_instance(task, "", key) if task.get("session_instance") else self._activate(task["target"], key)
         except Exception as exc:  # noqa: BLE001
             result = {"status": "FAILED", "reason": type(exc).__name__}
         return self.store.update(

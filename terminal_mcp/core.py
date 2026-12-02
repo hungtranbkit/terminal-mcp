@@ -1590,6 +1590,9 @@ class TerminalService:
                 # response unchanged, same as every other field here).
                 "cwd": info.pane_current_path or None,
             }
+            if info.session_id and info.pane_id and info.created_epoch and info.pane_pid:
+                identity = SessionIdentity.from_session_info(info)
+                payload["session_instance"] = identity.instance_token(self.REGISTRY_LOCAL_NODE_ID)
             if permission_request:
                 payload["permission_request"] = permission_request
             # P0 HOTFIX (task: "P0 WINDOWS SESSION STATE-LOSS / STALE
@@ -1804,7 +1807,8 @@ class TerminalService:
     def _send_text_and_verify(self, session: str, text: str, press_enter: bool, *,
                               idempotency_key: str | None = None,
                               prompt_response: bool = False,
-                              require_idle: bool = False) -> dict[str, Any]:
+                              require_idle: bool = False,
+                              expected_instance: str | None = None) -> dict[str, Any]:
         """P0-3/P0-4/P0 Part B wrapper around _send_text_and_verify_locked:
         claims an idempotency key (if given) before anything else,
         acquires the durable cross-process pane lease (lease.py -- the
@@ -1864,7 +1868,7 @@ class TerminalService:
                 else:
                     result = self._send_text_and_verify_locked(
                         session, text, press_enter, correlation_id=correlation_id,
-                        prompt_response=prompt_response)
+                        prompt_response=prompt_response, expected_instance=expected_instance)
         finally:
             self.leases.release(lock_key, correlation_id)
         result = self._enrich_receipt(result)
@@ -1873,7 +1877,8 @@ class TerminalService:
         return result
 
     def _send_text_and_verify_locked(self, session: str, text: str, press_enter: bool, *,
-                                     correlation_id: str, prompt_response: bool = False) -> dict[str, Any]:
+                                     correlation_id: str, prompt_response: bool = False,
+                                     expected_instance: str | None = None) -> dict[str, Any]:
         """Send `text` (and, if requested, Enter) through the tmux layer,
         then make a bounded, best-effort attempt to confirm Enter actually
         *submitted* rather than merely having been typed. This is the fix
@@ -1966,6 +1971,15 @@ class TerminalService:
                     "error": "SESSION_NOT_FOUND", "session": session,
                     "_submit_started_monotonic": submit_started}
         identity_before = SessionIdentity.from_session_info(info_before)
+        if expected_instance is not None and identity_before.instance_token(self.REGISTRY_LOCAL_NODE_ID) != expected_instance:
+            return {"sent": False, "enter_sent": False, "session": session,
+                    "correlation_id": correlation_id, "error": "SESSION_INSTANCE_CHANGED",
+                    "delivery_state": DELIVERY_BLOCKED,
+                    "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
+        # An explicit pin must never write via a tmux name that can resolve
+        # to a new active pane after the preflight.
+        write_target = (identity_before.pane_id if expected_instance is not None
+                        and isinstance(self.tmux, TmuxClient) else session)
         command_before = info_before.pane_current_command or ""
         adapter = select_adapter(command_before)
 
@@ -2076,7 +2090,7 @@ class TerminalService:
         if (press_enter and not prompt_response and adapter.name == "codex"
                 and self.config.submit_watchdog.enabled):
             verified = self._verified_codex_submit_locked(
-                session, text, correlation_id, identity_before, command_before, adapter,
+                session, text, correlation_id, identity_before, command_before, adapter, write_target=write_target,
             )
             # That path builds its receipt from the watchdog record rather
             # than from the dict below, so it would otherwise be the ONE
@@ -2087,7 +2101,7 @@ class TerminalService:
             verified.setdefault("_submit_started_monotonic", submit_started)
             return verified
 
-        self.tmux.send_text(session, text, press_enter=False)
+        self.tmux.send_text(write_target, text, press_enter=False)
         result: dict[str, Any] = {"sent": True, "enter_sent": False, "characters": len(text),
                                   "press_enter": press_enter, "correlation_id": correlation_id,
                                   "agent_type": adapter.name,
@@ -2182,7 +2196,7 @@ class TerminalService:
                 "so Enter was withheld and nothing can be reported as confirmed")
             return result
 
-        self.tmux.send_keys(session, ["Enter"])
+        self.tmux.send_keys(write_target, ["Enter"])
         result["enter_sent"] = True
         result["enter_count"] = 1
         result["attempts"] = 1
@@ -2268,7 +2282,7 @@ class TerminalService:
                         or retry_command != command_before):
                     break
                 time.sleep(profile.enter_interval_ms / 1000.0)
-                self.tmux.send_keys(session, ["Enter"])
+                self.tmux.send_keys(write_target, ["Enter"])
                 result["enter_count"] = attempt
                 result["attempts"] = attempt
                 if profile.fixed_enter_count > 0:
@@ -2361,9 +2375,9 @@ class TerminalService:
                 )
                 return result
             pre_recovery_snapshot = recheck_snapshot  # diff the recovery's own effect against *this*, not the original
-            self.tmux.send_keys(session, ["Escape"])
+            self.tmux.send_keys(write_target, ["Escape"])
             time.sleep(SEND_TEXT_ENTER_SETTLE_SECONDS)
-            self.tmux.send_keys(session, ["Enter"])
+            self.tmux.send_keys(write_target, ["Enter"])
             result["recovery_attempted"] = True
             result["enter_count"] = max(int(result.get("enter_count", 1)), 2)
             result["attempts"] = result["enter_count"]
@@ -2588,8 +2602,9 @@ class TerminalService:
 
     def _verified_codex_submit_locked(self, session: str, text: str, correlation_id: str,
                                       identity_before: SessionIdentity, command_before: str,
-                                      adapter: Any) -> dict[str, Any]:
+                                      adapter: Any, *, write_target: str | None = None) -> dict[str, Any]:
         """Codex-only durable submit path; never types the prompt twice."""
+        write_target = write_target or session
         key = f"codex:{session}:{correlation_id}"
         record, _ = self.submissions.create(idempotency_key=key, session=session,
                                             agent_type=adapter.name, prompt=text)
@@ -2615,7 +2630,7 @@ class TerminalService:
 
         def inject(prompt: str) -> None:
             nonlocal settle_pending
-            self.tmux.send_text(session, prompt, press_enter=False)
+            self.tmux.send_text(write_target, prompt, press_enter=False)
             # Text-only injection bypasses the transport's settle. Restore
             # that bounded delay before observing the draft or sending Enter.
             settle_pending = True
@@ -2630,7 +2645,7 @@ class TerminalService:
                 raise TmuxError("IDENTITY_CHANGED_BEFORE_RETRY")
             enter_calls += 1
             if queue_followup_requested:
-                self.tmux.send_keys(session, ["Tab"])
+                self.tmux.send_keys(write_target, ["Tab"])
                 queue_followup_requested = False
                 queue_followup_sent = True
                 activation_key = "Tab"
@@ -2640,9 +2655,9 @@ class TerminalService:
             # is still one Enter attempt (and never re-injects text); pager /
             # incomplete-buffer paths never reach this callback.
             if enter_calls >= 2:
-                self.tmux.send_keys(session, ["Escape"])
+                self.tmux.send_keys(write_target, ["Escape"])
                 time.sleep(SEND_TEXT_ENTER_SETTLE_SECONDS)
-            self.tmux.send_keys(session, ["Enter"])
+            self.tmux.send_keys(write_target, ["Enter"])
             has_submitted_enter = True
             activation_key = "Enter"
 
@@ -2958,7 +2973,7 @@ class TerminalService:
     def terminal_send_text(self, session: str, text: str, press_enter: bool = False,
                            dry_run: bool = False, idempotency_key: str | None = None, *,
                            prompt_response: bool = False,
-                           require_idle: bool = False,
+                           require_idle: bool = False, expected_instance: str | None = None,
                            origin: str | None = None, trace_id: str | None = None,
                            parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]:
         """idempotency_key (P0-4, optional): if provided, a repeat call
@@ -3005,7 +3020,7 @@ class TerminalService:
                         **self._send_text_and_verify(session, text, press_enter,
                                                      idempotency_key=idempotency_key,
                                                      prompt_response=prompt_response,
-                                                     require_idle=require_idle)}
+                                                     require_idle=require_idle, expected_instance=expected_instance)}
             if prompt_response and "error" not in response:
                 response["prompt_response"] = True
         except TmuxError as exc:
@@ -3488,7 +3503,7 @@ class TerminalService:
 
     def terminal_send_bound(self, binding: str, text: str, press_enter: bool = False,
                             dry_run: bool = False, idempotency_key: str | None = None, *,
-                            require_idle: bool = False) -> dict[str, Any]:
+                            require_idle: bool = False, expected_instance: str | None = None) -> dict[str, Any]:
         action = "send_bound"
         stored, error = self._resolve_binding(binding)
         if error:
@@ -3522,7 +3537,7 @@ class TerminalService:
                 response = {"binding": binding, "session": stored.session,
                             **self._send_text_and_verify(stored.session, text, press_enter,
                                                          idempotency_key=idempotency_key,
-                                                         require_idle=require_idle)}
+                                                         require_idle=require_idle, expected_instance=expected_instance)}
             except TmuxError as exc:
                 response = {"error": "SESSION_NOT_FOUND", "binding": binding,
                             "session": stored.session, "reason": str(exc)}

@@ -595,3 +595,30 @@ def test_ssh_management_route_rejects_arbitrary_target_fields(agent_client):
                                        "host": "169.254.169.254", "command": "id"})
     assert response.status_code == 200
     assert response.json()["error"] == "invalid_request"
+
+
+def test_pinned_send_requires_auth_and_rejects_wrong_instance(agent_client):
+    path = "/v1/sessions/agent-pinned/send-pinned"
+    response = agent_client.post(path, json={"expected_instance": "a" * 64})
+    assert response.status_code == 401
+    assert agent_client.post(path, headers=_auth(), json={}).status_code == 400
+    response = agent_client.post("/v1/sessions", headers=_auth(),
+                                 json={"name": "agent-pinned", "agent_type": "shell"})
+    assert response.status_code == 200
+    agent_client.created.append("agent-pinned")
+    state = agent_client.get("/v1/sessions/agent-pinned/status", headers=_auth()).json()
+    actual = state["session_instance"]
+    assert len(actual) == 64
+    reply = agent_client.post(path, headers=_auth(), json={
+        "expected_instance": "a" * 64, "text": "printf P0_PIN_GUARD", "press_enter": True,
+    }).json()
+    assert reply["error"] == "SESSION_INSTANCE_CHANGED"
+    assert reply["sent"] is False and reply["enter_sent"] is False
+    captured = agent_client.get("/v1/sessions/agent-pinned/tail", headers=_auth()).json()
+    assert "P0_PIN_GUARD" not in captured.get("output", "")
+    reply = agent_client.post(path, headers=_auth(), json={
+        "expected_instance": actual, "text": "printf P0_PIN_OK", "press_enter": True,
+    }).json()
+    assert reply["sent"] is True and reply["enter_sent"] is True
+    captured = agent_client.get("/v1/sessions/agent-pinned/tail", headers=_auth()).json()
+    assert "P0_PIN_OK" in captured.get("output", "")
