@@ -64,7 +64,7 @@ def test_linux_ws_terminal_attach_type_output_reconnect(tmp_path, tmux_session_f
 
     with client.websocket_connect(f"/v1/ws/terminal?session={name}&token={TOKEN}") as ws:
         ready = ws.receive_json()
-        assert ready == {"type": "ready", "session": name, "readonly": False}
+        assert ready == {"type": "ready", "session": name, "readonly": False, "input_ack": True}
         ws.send_bytes(b"echo node_ws_marker_one\n")
         _drain_until(ws, b"node_ws_marker_one")
         ws.send_bytes(b"export NODE_WS_STATE=reconnect_sees_this\n")
@@ -136,7 +136,7 @@ def test_windows_ws_terminal_attach_type_output(tmp_path):
     try:
         with client.websocket_connect(f"/v1/ws/terminal?session=wsterm-win-basic&token={TOKEN}") as ws:
             ready = ws.receive_json()
-            assert ready == {"type": "ready", "session": "wsterm-win-basic", "readonly": False}
+            assert ready == {"type": "ready", "session": "wsterm-win-basic", "readonly": False, "input_ack": False}
             ws.send_bytes(b"hello-from-windows-ws\n")
             _drain_until(ws, b"you said: hello-from-windows-ws")
         # Real evidence: closing the WS never touches the process.
