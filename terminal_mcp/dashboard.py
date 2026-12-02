@@ -12673,14 +12673,15 @@ WEBTERM_HTML = """<!doctype html>
       autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
     <div id="mobileActions">
       <button class="hdr-btn" id="mobilePaste" type="button" data-pty-input disabled>Dán</button>
-      <button class="hdr-btn" id="mobileSend" type="button" data-pty-input disabled>Gửi / Enter</button>
+      <button class="hdr-btn" id="mobileSendText" type="button" data-pty-input disabled title="Gửi nội dung, không nhấn Enter">Gửi</button>
+      <button class="hdr-btn" id="mobileSend" type="button" data-pty-input disabled title="Gửi nội dung rồi nhấn Enter">Gửi + Enter</button>
       <button class="hdr-btn" type="button" data-pty-input data-mobile-key="interrupt" disabled>Ctrl+C</button>
       <button class="hdr-btn" type="button" data-pty-input data-mobile-key="tab" disabled>Tab</button>
       <button class="hdr-btn" type="button" data-pty-input data-mobile-key="up" aria-label="Mũi tên lên" disabled>↑</button>
       <button class="hdr-btn" type="button" data-pty-input data-mobile-key="down" aria-label="Mũi tên xuống" disabled>↓</button>
       <button class="hdr-btn" id="mobileCopy" type="button">Sao chép</button>
     </div>
-    <div id="mobileStatus" role="status">Chờ kết nối. Dán lệnh vào ô, sau đó bấm Gửi để thực thi.</div>
+    <div id="mobileStatus" role="status">Chờ kết nối. Dán lệnh vào ô, sau đó bấm Gửi + Enter để thực thi.</div>
     <textarea id="mobileCopyFallback" rows="2" aria-label="Nội dung terminal để sao chép" readonly hidden></textarea>
   </section>
   <script src="/dashboard/assets/xterm.js"></script>
@@ -12773,6 +12774,7 @@ WEBTERM_HTML = """<!doctype html>
     const mobileDraft = document.getElementById('mobileDraft');
     const mobileStatus = document.getElementById('mobileStatus');
     const mobileSend = document.getElementById('mobileSend');
+    const mobileSendText = document.getElementById('mobileSendText');
     const mobileCopyFallback = document.getElementById('mobileCopyFallback');
     const inputControls = document.querySelectorAll('[data-pty-input]');
     const INPUT_FRAME_LIMIT = 65536; // Same as webterm.MAX_INPUT_FRAME_BYTES.
@@ -12788,6 +12790,7 @@ WEBTERM_HTML = """<!doctype html>
       term.options.disableStdin = !enabled;
       inputControls.forEach(control => { control.disabled = !enabled || !!pendingInput; });
       mobileSend.disabled = !enabled || !inputAck || !!pendingInput;
+      mobileSendText.disabled = mobileSend.disabled;
     }
 
     function finishInput(message, uncertain) {
@@ -12806,7 +12809,7 @@ WEBTERM_HTML = """<!doctype html>
       mobileStatus.textContent = !canSendInput()
         ? 'Chưa kết nối hoặc chỉ có quyền xem. Không thể gửi lệnh.'
         : inputAck
-          ? 'Dán vào ô rồi bấm Gửi. Enter trong ô chỉ xuống dòng.'
+          ? 'Dán vào ô rồi bấm Gửi + Enter để chạy, hoặc Gửi để chỉ nhập. Enter trong ô chỉ xuống dòng.'
           : 'Kết nối này chưa hỗ trợ xác nhận gửi bản nháp.';
     }
 
@@ -12824,12 +12827,30 @@ WEBTERM_HTML = """<!doctype html>
       }
     }
 
-    mobileSend.onclick = () => {
+    // Bracketed-paste end marker must never come from the draft itself: it would end the
+    // paste early and let the remainder run as typed keystrokes.
+    const PASTE_START = '\\x1b[200~', PASTE_END = '\\x1b[201~';
+    function draftPayload(draft, withEnter) {
+      const command = draft.replace(/\\r\\n|\\n|\\r/g, '\\r');
+      if (withEnter) return command.endsWith('\\r') ? command : command + '\\r';
+      const body = command.replace(/\\r+$/, '');
+      if (!body.includes('\\r')) return body;
+      // Multiline without Enter: only safe as a bracketed paste the running program asked
+      // for; otherwise every embedded newline would execute a line.
+      if (!term.modes.bracketedPasteMode) return null;
+      return PASTE_START + body.split('\\x1b[201~').join('') + PASTE_END;
+    }
+
+    function submitDraft(withEnter) {
       if (!canSendInput() || !inputAck || pendingInput) return;
       const socket = ws;
       const draft = mobileDraft.value;
-      const command = draft.replace(/\\r\\n|\\n|\\r/g, '\\r');
-      const data = command.endsWith('\\r') ? command : command + '\\r';
+      if (!withEnter && !draft) return;
+      const data = draftPayload(draft, withEnter);
+      if (data === null) {
+        mobileStatus.textContent = 'Nội dung nhiều dòng: chương trình này không hỗ trợ dán an toàn. Dùng Gửi + Enter, hoặc gửi từng dòng.';
+        return;
+      }
       const size = textEncoder.encode(data).length;
       if (size > INPUT_FRAME_LIMIT) {
         mobileStatus.textContent = 'Lệnh quá dài (tối đa 64 KiB). Hãy chia nhỏ.';
@@ -12850,7 +12871,9 @@ WEBTERM_HTML = """<!doctype html>
       pendingInput = { id, size, draft, timer };
       updateInputControls();
       mobileStatus.textContent = 'Đang chờ terminal xác nhận đã nhận dữ liệu…';
-    };
+    }
+    mobileSend.onclick = () => submitDraft(true);
+    mobileSendText.onclick = () => submitDraft(false);
 
     document.getElementById('mobilePaste').onclick = async () => {
       if (!canSendInput() || pendingInput) return;

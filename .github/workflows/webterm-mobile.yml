@@ -33,20 +33,27 @@ jobs:
           python-version: '3.11'
           cache: pip
       - run: python -m pip install -e '.[test,browser]'
-      - run: python -m playwright install --with-deps chromium
+      - run: python -m playwright install --with-deps chromium webkit
       - name: Run explicit browser fixtures
         run: >-
           python -m pytest -q -m browser_smoke
           tests/test_webterm_mobile_input_browser.py
           tests/test_nodes_ssh_web_browser.py
           --junitxml=webterm-browser-results.xml
+      - name: Run real-PTY Send / Send+Enter cases in WebKit (iPhone engine)
+        env:
+          TMCP_BROWSER_ENGINE: webkit
+        run: >-
+          python -m pytest -q -m browser_smoke
+          tests/test_webterm_mobile_input_browser.py -k real_pty
+          --junitxml=webterm-webkit-results.xml
       - name: Reject skipped or missing browser cases
         run: |
           python - <<'PY'
           import xml.etree.ElementTree as ET
-          root = ET.parse('webterm-browser-results.xml').getroot()
-          cases = root.findall('.//testcase')
-          assert len(cases) >= 5, f'Expected at least five browser cases, got {len(cases)}'
+          cases = [c for f in ('webterm-browser-results.xml', 'webterm-webkit-results.xml')
+                   for c in ET.parse(f).getroot().findall('.//testcase')]
+          assert len(cases) >= 11, f'Expected at least eleven browser cases, got {len(cases)}'
           assert not any(c.find('skipped') is not None for c in cases), 'Skipped browser case'
           assert not any(c.find('failure') is not None or c.find('error') is not None for c in cases), 'Browser failure'
           print(f'{len(cases)} browser cases executed without skips')
