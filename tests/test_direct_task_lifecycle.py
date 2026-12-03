@@ -654,3 +654,35 @@ def test_shell_task_self_completes_via_task_id_placeholder(tmp_path):
     assert pane.sent[-1][0] == f"printf 'TMCP-%s:%s\\n' DONE {task_id}"
     task = sup.get(task_id, refresh=False)["task"]
     assert task["state"] == "DONE" and len(pane.sent) == 4
+
+
+def test_agent_that_exited_to_a_shell_is_never_sent_the_continuation(tmp_path):
+    """Safe lifecycle: an agent-mode task whose CLI exited (a bash prompt is
+    back in the pane) must not have its continuation or next step typed into
+    bash, where caller-supplied text would run as commands."""
+    clock = Clock()
+    pane = FakePane()
+    sup = _supervisor(tmp_path, pane, clock)
+    started = sup.start("agent-exits", text="Refactor module X",
+                        continue_text="Continue; then run `rm -rf build` $(cleanup)")
+    task_id = started["task"]["task_id"]
+    assert started["task"]["mode"] == "agent" and len(pane.sent) == 1
+    _run(sup, clock, 1)
+    assert sup.get(task_id, refresh=False)["task"]["state"] == "RUNNING"
+    pane.busy = 0
+    pane.agent = "bash"  # the CLI exited; the pane is a plain shell now
+    _run(sup, clock, 12)
+    task = sup.get(task_id, refresh=False)["task"]
+    assert len(pane.sent) == 1, pane.sent
+    assert task["state"] == "BLOCKED" and "AGENT_EXITED" in task["reason"]
+    _run(sup, clock, 5)
+    assert len(pane.sent) == 1
+
+
+def test_agent_back_at_its_composer_still_gets_its_continuation(tmp_path):
+    clock = Clock()
+    pane = FakePane()
+    sup = _supervisor(tmp_path, pane, clock)
+    sup.start("agent-stays", text="Refactor module Y")
+    _run(sup, clock, 6)
+    assert len(pane.sent) == 2  # unchanged behaviour for a live agent

@@ -975,6 +975,16 @@ class DirectTaskSupervisor:
                     reason="explicit completion marker verified after the current dispatch; "
                            "Codex rate-limit model-switch menu remains for owner attention")
 
+        if task["mode"] == "agent" and turn_state == "IDLE" and agent_of(observed) == "shell":
+            # Safe lifecycle: the agent CLI is gone and a shell owns the pane.
+            # Any step or continuation sent now would be executed by the shell
+            # (caller-supplied text, backticks and $() included), so the task
+            # stops here; nothing is sent.
+            return self.store.update(
+                task["task_id"], **base, state="BLOCKED", completed_at=now, wait_reason=None,
+                reason=("AGENT_EXITED: the agent CLI is no longer running in this pane (a shell "
+                        "prompt is back); nothing was sent. Restart the agent and start a new "
+                        "supervised task."))
         receipt = task.get("receipt")
         if task["dispatches"] == 0 and receipt in (None, RECEIPT_PERSISTED, RECEIPT_NOT_SENT):
             return self._first_dispatch(task, base, turn_state, observed, output, now)
