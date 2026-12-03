@@ -619,7 +619,9 @@ class ControllerService:
             # Treat local as an alias only; never re-register a duplicate node.
             if node_id == LOCAL_NODE_ID and self.local_node_id != LOCAL_NODE_ID:
                 node_id = self.local_node_id
-            node = self.node_status(node_id)
+            node = (self.node_status(node_id) if deadline is None else self.node_status_bounded(
+                node_id, budget_seconds=min(RESOLVE_HEALTH_BUDGET_SECONDS,
+                                            RESOLVE_HEALTH_BUDGET_FRACTION * float(timeout_seconds))))
             if node is None:
                 return {"error": "NODE_NOT_FOUND", "node_id": node_id}
             # The controller has an in-process client for its own local node;
@@ -966,7 +968,12 @@ class ControllerService:
         if client is None:
             return {"error": "NODE_UNREACHABLE", "node_id": node_id,
                     "detail": "no client configured for this node"}
-        node = self.node_status(node_id)
+        remaining = float(timeout_seconds) - (time.monotonic() - started)
+        if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
+            return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id,
+                    "detail": "session resolution consumed status probe budget"}
+        node = self.node_status_bounded(node_id, budget_seconds=min(
+            RESOLVE_HEALTH_BUDGET_SECONDS, RESOLVE_HEALTH_BUDGET_FRACTION * remaining))
         if node is None or node.status != NODE_ONLINE:
             return {"error": "NODE_UNREACHABLE", "node_id": node_id,
                     "health_state": node.health_state if node else "UNKNOWN",
@@ -2151,6 +2158,36 @@ class ControllerService:
         def call() -> Node:
             return self.node_health.evaluate(node, client)
         return call
+
+    def node_status_bounded(self, node_id: str, *, budget_seconds: float) -> Node | None:
+        """node_status that cannot spend more than `budget_seconds` on a probe.
+
+        When the owner's execution-health probe is due, node_status runs it
+        inline: a transport /v1/health plus an execution probe, each with its
+        own multi-second HTTP timeout. A bounded status read (start preflight,
+        wait slices) must not inherit that. The probe keeps running on a
+        daemon thread (holding the node-health lock, so no duplicate starts)
+        and persists its verdict for the next caller; this caller uses the
+        last-known state, the same rule list_nodes applies under a deadline.
+        """
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                box["node"] = self.node_status(node_id)
+            except Exception as exc:  # noqa: BLE001 -- last-known state answers instead
+                box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=run, daemon=True, name=f"node-health-{node_id}").start()
+        if done.wait(max(0.0, float(budget_seconds))) and "error" not in box:
+            return box["node"]
+        _LOGGER.debug("controller: owner health for %s not settled within %.2fs; using last-known state",
+                      node_id, budget_seconds)
+        node = self.registry.get(node_id)
+        return None if node is None else self.node_health._cached(node)
 
     def node_status(self, node_id: str) -> Node | None:
         node = self.registry.get(node_id)
