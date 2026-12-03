@@ -857,7 +857,12 @@ Direct dispatch (`create_session` -> `send`/`send_wait`) leaves no queue row, so
 - Commit `abd3c2f6d5f6aba7d822403d70fe75455f26a2a7`; PR #66 is open at https://github.com/hungtranbkit/terminal-mcp/pull/66, all 7 PR checks passed. No merge/deploy yet. The live fleet reports HP, Dell Linux, and m910 online, but its node listing does not expose running source SHAs; HP is the shared server and has active sessions. Do not restart any shared service until release topology and a safe session-preserving rollout are established. Leave PR open until live create + first-task acceptance are verified against the deployed SHA.
 - Latest follow-up commit `4936e4020164b5e43b9fe4b75188fc373ad7bac9` limits startup classification to current pane lines after a regression proved stale daemon menu scrollback could override a composer. The focused set now passes **317** on this source. New head CI has been queued; the earlier 7/7 result belongs to `abd3c2f`.
 
-### Dot attention-mail pilot: design only, stopped at usage limit (2026-12-03, Dell workspace-6d)
-- Branch `feat/dot-attention-mail-pilot-20261203`, worktree `~/workspace/.worktrees/tmcp-dot-mail-pilot-20261203`. Not pushed, no PR.
-- Design and the remaining work are in `docs/DOT_ATTENTION_MAIL_PILOT.md`.
-- No code and no tests yet. Nothing deployed, no mail sent.
+### Dot attention-mail pilot: implemented, fake-sink only, OFF by default (2026-12-03, Dell workspace-6d)
+- Branch `feat/dot-attention-mail-pilot-20261203`, worktree `~/workspace/.worktrees/tmcp-dot-mail-pilot-20261203`. No PR, not deployed, not wired into any service.
+- Code: `terminal_mcp/dot_attention.py`, the CLI `python -m terminal_mcp.dot_attention tick|scan|deliver|status`. Tests: `tests/test_dot_attention.py`, 31 passed; 6 mutations all caught.
+- It reads `direct_tasks` and `work_approvals` read-only. The allowlist is a single node/session. The outbox `state_dir/dot_attention.db` uses a stable event_id. Only the local `.eml` fake sink exists, with no SMTP code.
+- A read-only smoke run against the live Dell stores gave 0 events and no errors.
+- Design, runbook, and the conditions for the single real mail are in `docs/DOT_ATTENTION_MAIL_PILOT.md`.
+- Next steps:
+  - run the acceptance runbook on the controller with a real test session;
+  - after that, the owner decides on a real transport and sends the one test mail.

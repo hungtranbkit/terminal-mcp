@@ -1,0 +1,540 @@
+"""Dot attention-mail pilot: Terminal MCP -> mail -> Dot -> a private ChatGPT chat.
+
+WHAT IT DOES
+
+Watches the stores Terminal MCP already keeps and, for ONE allowlisted test
+session, turns a trustworthy "a human is needed" transition into one short,
+filtered mail in a durable outbox. The pilot delivers ONLY to a local fake
+mail sink (one ``.eml`` file per event). It has no SMTP code, so the pilot
+cannot send real email or open a public endpoint.
+
+WHERE EVENTS COME FROM -- structured stores, never the terminal tail
+
+* NEEDS_INPUT: ``direct_tasks`` rows (supervised ``dt_`` tasks) with
+  state WAITING_INPUT and a wait_reason in ``NEEDS_INPUT_WAIT_REASONS``.
+  IDLE, ordinary prompts, AWAITING_EXPLICIT_COMPLETION,
+  EXPLICIT_RESUME_REQUIRED and POST_COMPLETION_ADVISORY produce nothing.
+* NEEDS_ADMIN_APPROVAL / NEEDS_ADMIN_ACTION: PENDING ``work_approvals`` rows
+  (the official gate, where the requester may not decide) on a run whose lane
+  is the allowlisted session. Kinds in ``ADMIN_ACTION_KINDS`` map to ACTION and
+  every other kind to APPROVAL.
+* Not used, on purpose: the agent's free-text ``TMCP-BLOCKED`` reason (the
+  agent writes it in the pane) and harness decisions (they carry no session).
+
+Both databases are opened READ-ONLY (``mode=ro`` URI). This module never
+migrates or writes a store it does not own.
+
+IDENTITY AND DEDUP
+
+The scanner keeps its own episode table. Each time a source row ENTERS an
+attention state its sequence number goes up by one; while it stays there,
+nothing new happens. ``event_id = sha256(source|row id|state|seq)``, and the
+outbox has event_id as its primary key. So a retry, a re-scan or a process
+restart gives the same id and exactly one row. Leaving attention closes the
+episode, and a later re-entry is a new event.
+
+WHAT A MAIL MAY CONTAIN
+
+The fields are allowlisted: state, short reason code, task id, node, session,
+one short filtered summary, one short action line, and at most one link. Text
+goes through ``redaction.redact_text``. URLs, e-mail addresses, digit runs
+of four or more (OTP-like) and key=value pairs are removed, and the text is
+clipped. Raw pane text is never read.
+
+The only link is the official ``/dashboard/work`` page, built from the
+configured controller host. It is validated (https, exact host, allowlisted
+path, no userinfo/query/port) and dropped when invalid. Links found in store
+text are never forwarded. The mail asks a human to act in the official UI. It
+approves nothing, asks for no secret and grants nothing.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from dataclasses import dataclass, field
+from email.message import EmailMessage
+from email.utils import formatdate
+from pathlib import Path
+from typing import Any, Callable, Iterable, Protocol
+from urllib.parse import urlsplit
+
+from .redaction import redact_text
+
+NEEDS_INPUT = "NEEDS_INPUT"
+NEEDS_ADMIN_APPROVAL = "NEEDS_ADMIN_APPROVAL"
+NEEDS_ADMIN_ACTION = "NEEDS_ADMIN_ACTION"
+ATTENTION_STATES = (NEEDS_INPUT, NEEDS_ADMIN_APPROVAL, NEEDS_ADMIN_ACTION)
+
+#: The only direct-task wait reasons that mean "the session itself is waiting
+#: for a person". Everything else is a supervisor bookkeeping wait.
+NEEDS_INPUT_WAIT_REASONS = frozenset({"SESSION_INPUT", "SESSION_INPUT_BEFORE_DISPATCH"})
+ADMIN_ACTION_KINDS = frozenset({"credential", "credential_change", "secret", "access",
+                                "admin_action", "manual_action"})
+SUBJECT_PREFIX = "[TMCP-DOT] "
+OFFICIAL_LINK_PATHS = frozenset({"/dashboard/work"})
+MAX_ATTEMPTS = 5
+BASE_BACKOFF_SECONDS = 30.0
+MAX_BACKOFF_SECONDS = 900.0
+SUMMARY_CHARS = 160
+_KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_ID = re.compile(r"^[A-Za-z0-9_.:\-]{1,80}$")
+_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+_URL = re.compile(r"\b(?:[a-z][a-z0-9+.\-]*://|www\.)\S+", re.IGNORECASE)
+_EMAIL = re.compile(r"\b[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+\b")
+_DIGITS = re.compile(r"\d[\d \-]{2,}\d")
+_KV = re.compile(r"\b[\w.\-]+\s*[:=]\s*\S+")
+_ADDRESS = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+_HOST = re.compile(r"^[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?)+$")
+
+
+class ConfigError(ValueError):
+    pass
+
+
+# -- config --------------------------------------------------------------------
+@dataclass(frozen=True)
+class DotMailConfig:
+    """Pilot config. Default OFF. ``sink`` can only be ``fake``."""
+
+    enabled: bool = False
+    node: str = ""
+    session: str = ""
+    local_node: str = "local"
+    mail_from: str = ""
+    mail_to: str = ""
+    controller_host: str = ""
+    sink: str = "fake"
+    sink_dir: str = ""
+    state_dir: str = ""
+
+    @classmethod
+    def from_mapping(cls, data: dict[str, Any]) -> "DotMailConfig":
+        allowed = set(cls.__dataclass_fields__)
+        unknown = set(data) - allowed - {"allowlist"}
+        if unknown:
+            raise ConfigError(f"unknown config keys: {sorted(unknown)}")
+        values = {key: data[key] for key in allowed if key in data}
+        allowlist = data.get("allowlist")
+        if allowlist is not None:
+            if not isinstance(allowlist, list) or len(allowlist) != 1:
+                raise ConfigError("allowlist must hold exactly ONE {node, session} entry")
+            entry = allowlist[0]
+            values["node"], values["session"] = str(entry.get("node") or ""), str(entry.get("session") or "")
+        config = cls(**values)
+        config.validate()
+        return config
+
+    @classmethod
+    def load(cls, path: str | os.PathLike[str] | None) -> "DotMailConfig":
+        if path is None:
+            return cls()
+        with open(path, encoding="utf-8") as handle:
+            return cls.from_mapping(json.load(handle))
+
+    def validate(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ConfigError("enabled must be a boolean")
+        if not self.enabled:
+            return
+        if self.sink != "fake":
+            raise ConfigError("the pilot only delivers to the local fake sink (sink=fake)")
+        if not _NAME.match(self.node) or not _NAME.match(self.session):
+            raise ConfigError("allowlist needs exactly one valid node and session")
+        if not _NAME.match(self.local_node):
+            raise ConfigError("local_node is invalid")
+        for name in ("mail_from", "mail_to"):
+            if not _ADDRESS.match(getattr(self, name)):
+                raise ConfigError(f"{name} must be one fixed address")
+        if self.controller_host and not _HOST.match(self.controller_host):
+            raise ConfigError("controller_host must be a bare lowercase hostname")
+        if not self.sink_dir or not self.state_dir:
+            raise ConfigError("sink_dir and state_dir are required")
+
+
+# -- filtering -----------------------------------------------------------------
+def filter_text(value: Any, limit: int = SUMMARY_CHARS) -> str:
+    """Short, single-line text with links, addresses, OTP-like digits and
+    key=value pairs removed. Applied to every free-text field before it is
+    stored in the outbox."""
+    text = redact_text(" ".join(str(value or "").split()))
+    for pattern, replacement in ((_URL, "[link]"), (_EMAIL, "[address]"),
+                                 (_KV, "[value]"), (_DIGITS, "[n]")):
+        text = pattern.sub(replacement, text)
+    text = "".join(ch for ch in text if ch.isprintable())
+    return text[:limit].rstrip()
+
+
+def official_link(host: str, path: str = "/dashboard/work") -> str | None:
+    if not host or not _HOST.match(host) or path not in OFFICIAL_LINK_PATHS:
+        return None
+    return validate_link(f"https://{host}{path}", host)
+
+
+def validate_link(url: Any, host: str) -> str | None:
+    """The link itself if it is the official page on the configured host,
+    else None. Anything unexpected drops the link; it is never repaired."""
+    if not isinstance(url, str) or not host:
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if (parts.scheme != "https" or parts.hostname != host or parts.netloc != host
+            or port is not None or parts.username or parts.password
+            or parts.path not in OFFICIAL_LINK_PATHS or parts.query or parts.fragment):
+        return None
+    return url
+
+
+# -- sources -------------------------------------------------------------------
+@dataclass(frozen=True)
+class Attention:
+    source: str          # "direct_task" | "work_approval"
+    source_id: str       # dt_... | appr_...
+    state: str
+    reason_code: str
+    task_id: str
+    node: str
+    session: str
+    summary: str = ""
+    action: str = ""
+    link: str | None = None
+    work_id: str | None = None
+
+
+def split_target(target: str, local_node: str) -> tuple[str, str]:
+    target = str(target or "").strip().removeprefix("session:")
+    if "/" in target:
+        node, _, session = target.partition("/")
+        return node, session
+    return local_node, target
+
+
+@contextlib.contextmanager
+def _readonly(path: Path):
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    connection.row_factory = sqlite3.Row
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                              (name,)).fetchone() is not None
+
+
+def direct_task_attention(path: Path, config: DotMailConfig) -> list[Attention]:
+    if not path.exists():
+        return []
+    with _readonly(path) as connection:
+        if not _table_exists(connection, "direct_tasks"):
+            return []
+        rows = connection.execute(
+            "SELECT task_id, target, state, wait_reason FROM direct_tasks "
+            "WHERE completed_at IS NULL AND state = 'WAITING_INPUT'").fetchall()
+    found = []
+    for row in rows:
+        node, session = split_target(row["target"], config.local_node)
+        if (node, session) != (config.node, config.session):
+            continue
+        if row["wait_reason"] not in NEEDS_INPUT_WAIT_REASONS or not _ID.match(row["task_id"] or ""):
+            continue
+        found.append(Attention(
+            source="direct_task", source_id=row["task_id"], state=NEEDS_INPUT,
+            reason_code=row["wait_reason"], task_id=row["task_id"], node=node, session=session,
+            summary="The session is waiting for a person to answer its prompt or dialog.",
+            action="Open the session in Terminal MCP and answer it there."))
+    return found
+
+
+def work_approval_attention(path: Path, config: DotMailConfig) -> list[Attention]:
+    if not path.exists():
+        return []
+    with _readonly(path) as connection:
+        if not (_table_exists(connection, "work_approvals") and _table_exists(connection, "work_runs")):
+            return []
+        rows = connection.execute(
+            "SELECT a.approval_id, a.work_id, a.work_task_id, a.kind, a.summary, "
+            "r.lane, r.metadata FROM work_approvals a JOIN work_runs r USING (work_id) "
+            "WHERE a.decision = 'PENDING'").fetchall()
+    found = []
+    for row in rows:
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except ValueError:
+            metadata = {}
+        node = str((metadata or {}).get("node") or config.local_node)
+        if (node, str(row["lane"] or "")) != (config.node, config.session):
+            continue
+        kind = str(row["kind"] or "").strip().lower()
+        if not _KIND.match(kind) or not _ID.match(row["approval_id"] or ""):
+            continue
+        admin_action = kind in ADMIN_ACTION_KINDS
+        found.append(Attention(
+            source="work_approval", source_id=row["approval_id"],
+            state=NEEDS_ADMIN_ACTION if admin_action else NEEDS_ADMIN_APPROVAL,
+            reason_code=kind, task_id=str(row["work_task_id"] or row["work_id"]),
+            node=node, session=config.session, summary=filter_text(row["summary"]),
+            action=("Do the action yourself, then decide the gate in the Work page."
+                    if admin_action else "Review and decide the gate in the Work page."),
+            link=official_link(config.controller_host), work_id=row["work_id"]))
+    return found
+
+
+# -- outbox --------------------------------------------------------------------
+def event_id_for(attention: Attention, seq: int) -> str:
+    raw = f"{attention.source}|{attention.source_id}|{attention.state}|{seq}"
+    return "dot_" + hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+class Outbox:
+    def __init__(self, path: Path, clock: Callable[[], float] = time.time) -> None:
+        self.path = Path(path)
+        self.clock = clock
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._connection() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS dot_episodes (source_key TEXT PRIMARY KEY, "
+                "seq INTEGER NOT NULL, open INTEGER NOT NULL, state TEXT NOT NULL)")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS dot_outbox (event_id TEXT PRIMARY KEY, "
+                "payload TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+                "next_attempt_at REAL NOT NULL, last_error TEXT, created_at REAL NOT NULL, "
+                "sent_at REAL)")
+        with contextlib.suppress(OSError):
+            self.path.chmod(0o600)
+
+    @contextlib.contextmanager
+    def _connection(self):
+        connection = sqlite3.connect(self.path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def observe(self, current: Iterable[Attention], sources: Iterable[str]) -> list[str]:
+        """Record the current attention set; enqueue one event per NEW episode.
+
+        ``sources`` names the sources that were actually read: an episode of a
+        source that was not read this time is left open (an unreadable store
+        is not a resolution)."""
+        current = list(current)
+        read = set(sources)
+        seen = {f"{a.source}|{a.source_id}|{a.state}": a for a in current}
+        created: list[str] = []
+        now = self.clock()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for key, attention in seen.items():
+                row = connection.execute("SELECT seq, open FROM dot_episodes WHERE source_key = ?",
+                                         (key,)).fetchone()
+                if row is not None and row["open"]:
+                    continue
+                seq = (row["seq"] + 1) if row is not None else 1
+                connection.execute(
+                    "INSERT INTO dot_episodes (source_key, seq, open, state) VALUES (?,?,1,?) "
+                    "ON CONFLICT(source_key) DO UPDATE SET seq = excluded.seq, open = 1",
+                    (key, seq, attention.state))
+                event_id = event_id_for(attention, seq)
+                payload = build_payload(attention, event_id, seq)
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO dot_outbox (event_id, payload, status, next_attempt_at, "
+                    "created_at) VALUES (?,?, 'PENDING', ?, ?)",
+                    (event_id, json.dumps(payload, sort_keys=True), now, now))
+                if cursor.rowcount:
+                    created.append(event_id)
+            for row in connection.execute("SELECT source_key FROM dot_episodes WHERE open = 1").fetchall():
+                key = row["source_key"]
+                if key not in seen and key.split("|", 1)[0] in read:
+                    connection.execute("UPDATE dot_episodes SET open = 0 WHERE source_key = ?", (key,))
+        return created
+
+    def due(self, limit: int = 20) -> list[sqlite3.Row]:
+        with self._connection() as connection:
+            return connection.execute(
+                "SELECT * FROM dot_outbox WHERE status = 'PENDING' AND next_attempt_at <= ? "
+                "ORDER BY created_at LIMIT ?", (self.clock(), limit)).fetchall()
+
+    def mark_sent(self, event_id: str) -> None:
+        with self._connection() as connection:
+            connection.execute("UPDATE dot_outbox SET status = 'SENT', sent_at = ?, "
+                               "attempts = attempts + 1 WHERE event_id = ?",
+                               (self.clock(), event_id))
+
+    def mark_failed(self, event_id: str, error: str) -> str:
+        with self._connection() as connection:
+            row = connection.execute("SELECT attempts FROM dot_outbox WHERE event_id = ?",
+                                     (event_id,)).fetchone()
+            attempts = (row["attempts"] if row else 0) + 1
+            status = "DEAD" if attempts >= MAX_ATTEMPTS else "PENDING"
+            delay = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** (attempts - 1)))
+            connection.execute(
+                "UPDATE dot_outbox SET attempts = ?, status = ?, next_attempt_at = ?, "
+                "last_error = ? WHERE event_id = ?",
+                (attempts, status, self.clock() + delay, error[:80], event_id))
+        return status
+
+    def rows(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT event_id, status, attempts, last_error, created_at, sent_at, payload "
+                "FROM dot_outbox ORDER BY created_at")]
+
+
+def build_payload(attention: Attention, event_id: str, seq: int) -> dict[str, Any]:
+    return {
+        "schema": "tmcp-dot-attention/1", "event_id": event_id, "episode": seq,
+        "state": attention.state, "reason_code": filter_text(attention.reason_code, 40),
+        "task_id": attention.task_id, "work_id": attention.work_id,
+        "source": attention.source, "source_id": attention.source_id,
+        "node": attention.node, "session": attention.session,
+        "summary": filter_text(attention.summary), "action": filter_text(attention.action),
+        "link": attention.link,
+    }
+
+
+# -- mail + sink ---------------------------------------------------------------
+def render_mail(payload: dict[str, Any], config: DotMailConfig) -> EmailMessage:
+    link = validate_link(payload.get("link"), config.controller_host)
+    message = EmailMessage()
+    message["From"] = config.mail_from
+    message["To"] = config.mail_to
+    message["Subject"] = (f"{SUBJECT_PREFIX}{payload['state']} {payload['node']}/"
+                          f"{payload['session']} {payload['task_id']}")
+    message["Message-ID"] = f"<{payload['event_id']}@tmcp-dot.invalid>"
+    message["Date"] = formatdate(localtime=False, usegmt=True)
+    message["X-TMCP-Event-Id"] = payload["event_id"]
+    lines = [
+        f"State: {payload['state']}", f"Reason: {payload['reason_code']}",
+        f"Task: {payload['task_id']}", f"Node: {payload['node']}",
+        f"Session: {payload['session']}", f"Event: {payload['event_id']}",
+        "", f"What: {payload['summary']}", f"Do: {payload['action']}",
+    ]
+    if link:
+        lines.append(f"Link: {link}")
+    lines += ["", "This message approves nothing and never asks for a password, code or secret."]
+    message.set_content("\n".join(lines) + "\n")
+    return message
+
+
+class Sink(Protocol):
+    def deliver(self, event_id: str, message: EmailMessage) -> None: ...
+
+
+class FakeMailSink:
+    """One ``<event_id>.eml`` per event, written atomically. Delivering the
+    same event again overwrites the same file, so the sink also cannot hold
+    duplicates."""
+
+    def __init__(self, directory: str | os.PathLike[str]) -> None:
+        self.directory = Path(directory)
+
+    def deliver(self, event_id: str, message: EmailMessage) -> None:
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        final = self.directory / f"{event_id}.eml"
+        temp = final.with_suffix(".tmp")
+        temp.write_bytes(bytes(message))
+        os.replace(temp, final)
+
+
+# -- service -------------------------------------------------------------------
+@dataclass
+class DotAttention:
+    config: DotMailConfig
+    direct_task_db: Path
+    work_db: Path
+    sink: Sink | None = None
+    clock: Callable[[], float] = time.time
+    outbox: Outbox | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        if self.config.enabled:
+            self.outbox = Outbox(Path(self.config.state_dir) / "dot_attention.db", self.clock)
+            if self.sink is None:
+                self.sink = FakeMailSink(self.config.sink_dir)
+
+    def scan(self) -> dict[str, Any]:
+        if not self.config.enabled or self.outbox is None:
+            return {"status": "DISABLED"}
+        current: list[Attention] = []
+        read: list[str] = []
+        errors: dict[str, str] = {}
+        for source, reader, path in (("direct_task", direct_task_attention, self.direct_task_db),
+                                     ("work_approval", work_approval_attention, self.work_db)):
+            try:
+                current += reader(Path(path), self.config)
+                read.append(source)
+            except sqlite3.Error as exc:
+                errors[source] = type(exc).__name__
+        created = self.outbox.observe(current, read)
+        return {"status": "OK", "attention": len(current), "created": created, "errors": errors}
+
+    def deliver(self) -> dict[str, Any]:
+        if not self.config.enabled or self.outbox is None or self.sink is None:
+            return {"status": "DISABLED"}
+        sent, failed = [], []
+        for row in self.outbox.due():
+            payload = json.loads(row["payload"])
+            try:
+                self.sink.deliver(row["event_id"], render_mail(payload, self.config))
+            except Exception as exc:  # noqa: BLE001 -- any sink failure is retried, bounded
+                failed.append({"event_id": row["event_id"],
+                               "status": self.outbox.mark_failed(row["event_id"], type(exc).__name__)})
+                continue
+            self.outbox.mark_sent(row["event_id"])
+            sent.append(row["event_id"])
+        return {"status": "OK", "sent": sent, "failed": failed}
+
+    def tick(self) -> dict[str, Any]:
+        scan = self.scan()
+        if scan["status"] != "OK":
+            return scan
+        return {**scan, "delivery": self.deliver()}
+
+
+def _default_state() -> Path:
+    state_home = os.environ.get("XDG_STATE_HOME")
+    return (Path(state_home).expanduser() if state_home else Path.home() / ".local" / "state") / "terminal-mcp"
+
+
+def main(argv: list[str] | None = None) -> int:
+    from .work_store import default_work_db_path
+
+    parser = argparse.ArgumentParser(prog="python -m terminal_mcp.dot_attention")
+    parser.add_argument("command", choices=("tick", "scan", "deliver", "status"))
+    parser.add_argument("--config", default=os.environ.get("TMCP_DOT_MAIL_CONFIG"))
+    parser.add_argument("--direct-task-db", default=str(_default_state() / "direct_tasks.db"))
+    parser.add_argument("--work-db", default=str(default_work_db_path()))
+    args = parser.parse_args(argv)
+    try:
+        config = DotMailConfig.load(args.config)
+    except (ConfigError, OSError, ValueError) as exc:
+        print(json.dumps({"status": "CONFIG_ERROR", "error": str(exc)}))
+        return 2
+    service = DotAttention(config, Path(args.direct_task_db), Path(args.work_db))
+    if args.command == "status":
+        result: dict[str, Any] = ({"status": "DISABLED"} if service.outbox is None else
+                                  {"status": "OK", "outbox": [
+                                      {k: v for k, v in row.items() if k != "payload"}
+                                      for row in service.outbox.rows()]})
+    else:
+        result = getattr(service, args.command)()
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
