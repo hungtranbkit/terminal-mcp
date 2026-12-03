@@ -8,7 +8,7 @@ from terminal_mcp.config import SessionAccessConfig, AppConfig, PermissionsConfi
 from terminal_mcp.core import TerminalService
 from terminal_mcp.supervisor import SupervisorService, SupervisorStore, watch_key
 
-from tests.conftest import tmux_cmd
+from tests.conftest import tmux, tmux_cmd
 
 
 def _config(**overrides) -> AppConfig:
@@ -626,12 +626,24 @@ def test_unwatch_then_rewatch_resumes_disabled_watch(tmp_path, tmux_session_fact
 # ---------------------------------------------------------------------------
 
 
+def _wait_for_pane_text(session: str, needle: str, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        out = tmux("capture-pane", "-p", "-t", session, check=False).stdout
+        if needle in out:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"pane {session!r} never showed {needle!r}")
+
+
 def test_redaction_before_persistence(tmp_path, tmux_session_factory):
     session = tmux_session_factory(
         "test-sup-apikey",  # avoid "secret"/"password"/etc. — those trigger a separate exact-whitelist-only rule
         "bash -lc 'printf \"OPENAI_API_KEY=sk-livesecretvalue1234567890\\nDo you want to continue? [y/N]\\n\"; read x; sleep 20'",
     )
-    time.sleep(0.3)
+    # A fixed 0.3 s sleep raced `bash -lc` start-up under load: the pane was
+    # still empty, so the event preview was '' (flaky). Wait for the text.
+    _wait_for_pane_text(session, "continue?")
     svc = _service(tmp_path)
     svc.watch(session=session)
     result = svc.run_once()
