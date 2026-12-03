@@ -386,6 +386,25 @@ class AuditStore:
                 (json.dumps(result), key),
             )
 
+    def reclaim_idempotent_result(self, key: str, expected: dict[str, Any],
+                                  replacement: dict[str, Any]) -> bool:
+        """Compare-and-swap a STORED result: True only for the one caller whose
+        `expected` still matches the row, which then owns the key again.
+
+        Used to re-run a request whose saved outcome says nothing was sent
+        (e.g. a preflight probe timeout), so a retry with the same key can
+        proceed while a concurrent retry cannot also proceed."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT result_json FROM idempotent_sends WHERE idempotency_key = ?", (key,)).fetchone()
+            if row is None or row[0] is None or json.loads(row[0]) != expected:
+                return False
+            cursor = connection.execute(
+                "UPDATE idempotent_sends SET result_json = ?, created_at = ? "
+                "WHERE idempotency_key = ? AND result_json = ?",
+                (json.dumps(replacement), datetime.now(timezone.utc).isoformat(), key, row[0]))
+        return cursor.rowcount == 1
+
     def get_idempotent_result(self, key: str) -> dict[str, Any] | None:
         """None means either the key was never claimed, or it was claimed
         but the claiming call hasn't stored a result yet (still in flight)

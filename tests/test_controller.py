@@ -1455,3 +1455,59 @@ def test_registry_reopen_local_node_uses_the_real_session_registry(tmp_path):
     finally:
         import subprocess
         subprocess.run([*tmux_cmd(), "kill-session", "-t", "ctrl-reg-local"], check=False, capture_output=True)
+
+
+class _OwnerWithSlowHealth(FakeNodeClient):
+    """Owns the session; its transport health probe stalls (congested hop)."""
+
+    def __init__(self, sessions, delay: float = 0.0) -> None:
+        super().__init__(sessions)
+        self.delay = delay
+        self.health_calls = 0
+
+    def health(self) -> dict[str, Any]:
+        import time as _time
+        self.health_calls += 1
+        _time.sleep(self.delay)
+        return {"status": "ok"}
+
+    def execution_probe(self, timeout_seconds: float = 3.0) -> dict[str, Any]:
+        return {"execution_ok": True}
+
+
+def test_bounded_status_is_not_consumed_by_the_owner_nodes_own_due_health_probe(tmp_path):
+    """Second inline cause of start-time STATUS_PROBE_TIMEOUT: when the OWNER
+    node's execution-health probe was due, terminal_status_bounded ran it
+    synchronously (transport /v1/health + execution probe) before /status,
+    whatever the caller's budget. It must answer from last-known state."""
+    import dataclasses
+    import time as _time
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+    owner = _OwnerWithSlowHealth({"pf-target": {}})
+    _register_fake_remote(controller, "owner-node", owner)
+    assert all(node.status == "online" for node in controller.list_nodes())  # history: EXECUTION_OK
+    owner.delay = 2.5
+    controller.node_health.config = dataclasses.replace(controller.node_health.config,
+                                                        probe_interval_seconds=0)  # probe now due
+
+    started = _time.monotonic()
+    result = controller.terminal_status_bounded("owner-node/pf-target", timeout_seconds=2.0)
+    elapsed = _time.monotonic() - started
+
+    assert result.get("error") is None, result
+    assert ("status", "pf-target") in owner.calls
+    assert elapsed < 1.5, elapsed
+    assert owner.health_calls >= 2  # the due probe still ran, just not on this caller's clock
+
+
+def test_bounded_owner_health_still_refuses_a_node_last_known_unhealthy(tmp_path):
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+    owner = _OwnerWithSlowHealth({"pf-target": {}})
+    owner.execution_probe = lambda timeout_seconds=3.0: {"execution_ok": False, "error": "backend down"}
+    _register_fake_remote(controller, "owner-node", owner)
+    controller.list_nodes()
+    result = controller.terminal_status_bounded("owner-node/pf-target", timeout_seconds=2.0)
+    assert result.get("error") == "NODE_UNREACHABLE", result
+    assert ("status", "pf-target") not in owner.calls
