@@ -2,6 +2,13 @@
 
 - Cause: the test slept a fixed 0.3 s after starting `bash -lc 'printf …'`, and the supervisor's first poll emits a state event even for a blank pane. When the login shell started late, the event preview was `''`, giving `assert '<REDACTED>' in ''`. Delaying the printf by 0.5 s reproduces the exact error every time.
 - Fix: `_wait_for_pane_text()` in `tests/test_supervisor.py` polls `capture-pane` (≤10 s) for the prompt before polling. No product change. Other `time.sleep(0.3)` tmux tests have the same shape but have not been seen to flake.
+## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
+- Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
+- `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.
+- Matching records in HP `direct_tasks.db`: dt_6bf695d2 (2026-11-28T13:21Z), dt_34746f1b (11-29T11:52Z), dt_0520ea6a/dt_cd025700 (12-01T01:01Z) and dt_71ffc493 (12-02T03:38Z, "both previous durable start calls returned STATUS_PROBE_TIMEOUT dispatched=false").
+- Fix: `DIRECT_START_PREFLIGHT_SECONDS = 6.0`, used both as the wait and as the status read's own `timeout_seconds`. That gives one budget, and no reader outlives the call.
+- Tests: `tests/test_codex_direct_dispatch.py` +3 cases, all 3 RED on main 8bb8bbd with the production error. Related suites: 326 passed.
+- Complements #152 (merged, NOT deployed: resolve_session health budget and `_delay` overflow for `win`, which is frozen at 1024 failures). Not deployed.
 
 ## 2026-12-02 — iPhone native paste/input box for Web Terminal (branch `fix/webterm-mobile-input-main-20261202`)
 - Why it was missing in production: the Nov 29 implementation (PR #146, head `0e0721b`) and its integrated candidate #147 were never merged. HP still serves release `591b411`, which has no `#mobileInput`. #135 is the older pinned SSH-Web release candidate.
