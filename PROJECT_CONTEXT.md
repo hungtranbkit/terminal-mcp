@@ -16,6 +16,9 @@
   - the distinct-account reviews;
   - macbook/nec1 node-agent kits plus their owners' ACKs;
   - the #128 ACKs naming the manifest, with a ≤10-min window.
+- **Second-node canary (M910, uid 1000, isolated venv, socket and port; 2026-12-03):** candidate `a271cca` started 10/10 on the first try; main `1c36944` started 0/10 (8 STATUS_PROBE_TIMEOUT); 0 duplicate submits. PF #130 shell canary on M910: 22/22.
+- **HP side canary was deliberately not run:** swap is exhausted and MemAvailable is 1.65 GiB, against the packet floor of 1 GiB. **MacBook** is not reachable from Dell; no access was granted.
+- **Formal reviews:** the only collaborator is the author, and there is no CODEOWNERS file, so a distinct-account review cannot be requested through any workflow. The owner must add or name a second reviewer account.
 - **Production is not fixed until the five-node live canary in the packet README passes.**
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
