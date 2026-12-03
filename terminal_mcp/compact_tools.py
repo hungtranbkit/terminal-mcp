@@ -1373,7 +1373,9 @@ class CompactTerminalTools:
         # durable before any status read, so a probe that times out leaves a
         # recoverable, inspectable "nothing was sent" receipt instead of no
         # trace at all (the live HP failures had no row anywhere).
-        if audit is not None and not audit.claim_idempotency_key(cache_key):
+        # A keyless start cannot be retried, so it gets no pre-probe row.
+        persist_preflight = audit is not None and request_key is not None
+        if persist_preflight and not audit.claim_idempotency_key(cache_key):
             saved = audit.get_idempotent_result(cache_key)
             if saved is None:
                 return pending  # claimed by a concurrent call that has not stored yet
@@ -1393,7 +1395,7 @@ class CompactTerminalTools:
             if not audit.reclaim_idempotent_result(cache_key, saved, record(preflight_pending)):
                 latest = audit.get_idempotent_result(cache_key)
                 return (latest or {}).get("result") or pending
-        elif audit is not None:
+        elif persist_preflight:
             finish(preflight_pending)
 
         deadline = self.monotonic() + float(timeout)
@@ -1429,9 +1431,9 @@ class CompactTerminalTools:
                       "input_sent": False, "retryable": True, "phase": "PREFLIGHT",
                       "preflight": preflight_view(before["error"]),
                       "next_action": "Nothing was sent. Retry with the same idempotency key."}
-            return finish(failed) if audit is not None else failed
+            return finish(failed) if persist_preflight else failed
         if before.get("agent_type") != "codex":
-            if audit is not None:
+            if persist_preflight:
                 finish({"status": DIRECT_START_DELEGATED})
             return None
         if audit is None:
@@ -1439,7 +1441,23 @@ class CompactTerminalTools:
         base = {**base, "preflight": preflight_view(None)}
         pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS", "phase": "SEND",
                    "next_action": "Inspect this request; do not resend with a new key."}
-        finish(pending)
+        if persist_preflight:
+            # PREFLIGHT -> SEND is a compare-and-swap from THIS call's own
+            # PREFLIGHT record: if a stalled call was reclaimed as stale in the
+            # meantime, exactly one of the two may go on to send.
+            current = audit.get_idempotent_result(cache_key)
+            if (current is None or (current.get("result") or {}).get("preflight_started_at")
+                    != preflight_pending["preflight_started_at"]
+                    or not audit.reclaim_idempotent_result(cache_key, current, record(pending))):
+                latest = audit.get_idempotent_result(cache_key)
+                return (latest or {}).get("result") or pending
+        elif not audit.claim_idempotency_key(cache_key):
+            saved = audit.get_idempotent_result(cache_key)
+            if saved is not None and saved.get("request_digest") != digest:
+                return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+            return saved["result"] if saved else pending
+        else:
+            finish(pending)
         try:
             legacy_lookup = self.handlers.get("legacy_task_by_request_key")
             legacy = legacy_lookup(key) if legacy_lookup is not None else None

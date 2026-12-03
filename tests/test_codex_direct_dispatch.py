@@ -431,3 +431,37 @@ def test_non_codex_decision_is_recorded_and_replayed(rig, monkeypatch):
     assert tools._codex_direct_start('codex', 'inert', timeout=1, request_key='cl') is None
     assert tools._codex_direct_start('codex', 'inert', timeout=1, request_key='cl') is None
     assert controller.send_calls == []
+
+
+def test_a_stalled_call_reclaimed_as_stale_never_also_sends(rig, monkeypatch):
+    """Review nit: call A stalls in preflight past the stale threshold; call B
+    reclaims the key. A's PREFLIGHT -> SEND step is a compare-and-swap from
+    its own record, so only one of them reaches send_task."""
+    import hashlib, json
+    from terminal_mcp import compact_tools
+    tools, terminal, controller = rig
+    key = 'codex-direct-start:' + hashlib.sha256(b'stall').hexdigest()
+    digest = hashlib.sha256(json.dumps(['codex', 'inert'], ensure_ascii=False).encode()).hexdigest()
+    real = controller.terminal_status_bounded
+    def first_probe_lets_b_reclaim(session, timeout_seconds):
+        saved = terminal.audit.get_idempotent_result(key)
+        if saved and saved['result'].get('phase') == 'PREFLIGHT' and not getattr(first_probe_lets_b_reclaim, 'done', False):
+            first_probe_lets_b_reclaim.done = True
+            # B arrives after the stale threshold and takes the key over.
+            stolen = {'request_digest': digest, 'result': {**saved['result'], 'preflight_started_at': -1.0}}
+            assert terminal.audit.reclaim_idempotent_result(key, saved, stolen)
+        return real(session, timeout_seconds)
+    monkeypatch.setattr(controller, 'terminal_status_bounded', first_probe_lets_b_reclaim)
+    a = tools.turn(action='start', target='codex', text='inert', timeout=1, request_key='stall')
+    assert a.get('status') != 'TASK_STARTED' and controller.send_calls == [], a
+
+
+def test_keyless_non_codex_start_leaves_no_idempotency_rows(rig, monkeypatch, tmp_path):
+    tools, terminal, controller = rig
+    monkeypatch.setattr(controller, 'terminal_status_bounded',
+                        lambda s, t: {'state': 'IDLE', 'agent_type': 'claude', 'exists': True})
+    assert tools._codex_direct_start('codex', 'inert', timeout=1, request_key=None) is None
+    import sqlite3
+    rows = sqlite3.connect(tmp_path / 'audit.db').execute(
+        "SELECT COUNT(*) FROM idempotent_sends WHERE idempotency_key LIKE 'codex-direct-start:%'").fetchone()[0]
+    assert rows == 0
