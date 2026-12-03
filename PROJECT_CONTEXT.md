@@ -858,6 +858,7 @@ Direct dispatch (`create_session` -> `send`/`send_wait`) leaves no queue row, so
 - Latest follow-up commit `4936e4020164b5e43b9fe4b75188fc373ad7bac9` limits startup classification to current pane lines after a regression proved stale daemon menu scrollback could override a composer. The focused set now passes **317** on this source. New head CI has been queued; the earlier 7/7 result belongs to `abd3c2f`.
 
 ### Admin Inbox / Dot attention-mail pilot: HP acceptance passed, fake + mock SMTP only (2026-12-03)
+- **Draft PR #162** (head ece31f3). Not merged, not deployed.
 - **Branch and code:**
   - Branch `feat/dot-attention-mail-pilot-20261203`, worktree `~/workspace/.worktrees/tmcp-dot-mail-pilot-20261203` (Dell).
   - Code: `terminal_mcp/dot_attention.py`, with CLI commands `tick|scan|deliver|status|inbox|run`.
