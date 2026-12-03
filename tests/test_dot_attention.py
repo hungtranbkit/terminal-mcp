@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+import importlib.util
+import sqlite3
+
 from terminal_mcp import dot_attention as dot
 from terminal_mcp.direct_task import DirectTaskStore
 from terminal_mcp.work_store import WorkStore
@@ -277,7 +280,7 @@ def test_payload_is_allowlisted_and_filtered(env):
     service = env["service"]()
     service.scan()
     payload = json.loads(service.outbox.rows()[0]["payload"])
-    assert set(payload) == {"schema", "event_id", "episode", "state", "reason_code", "task_id",
+    assert set(payload) == {"schema", "event_id", "episode", "state", "priority", "reason_code", "task_id",
                             "work_id", "source", "source_id", "node", "session", "summary",
                             "action", "link"}
 
@@ -314,3 +317,225 @@ def test_cli_entry_point(env, tmp_path, capsys):
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"enabled": True, "sink": "smtp"}))
     assert dot.main(["tick", "--config", str(bad)]) == 2
+
+
+# -- Admin Inbox / resolved / priority / watch_all / SMTP ----------------------
+_MOCK = Path(__file__).resolve().parents[1] / "scripts" / "dot_mock_smtp.py"
+_spec = importlib.util.spec_from_file_location("dot_mock_smtp", _MOCK)
+mock_smtp = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mock_smtp)
+
+
+def test_auth_required_is_p0_admin_action(env):
+    run = env["work"].create_run(title="t", goal="g", lane="dot-pilot",
+                                 metadata={"node": "dell-linux"})
+    env["work"].request_approval(run.work_id, kind="deploy", summary="s", requested_by="agent")
+    env["work"].request_approval(run.work_id, kind="auth_required",
+                                 summary="Codex login needed", requested_by="agent")
+    add_task(env["direct"], "dt_0000000000000001", "dell-linux/dot-pilot", "WAITING_INPUT",
+             "SESSION_INPUT")
+    service = env["service"]()
+    service.scan()
+    items = service.outbox.inbox()
+    assert [(i["priority"], i["state"]) for i in items] == [
+        ("P0", "NEEDS_ADMIN_ACTION"), ("P1", "NEEDS_ADMIN_APPROVAL"), ("P2", "NEEDS_INPUT")]
+    assert items[0]["reason_code"] == "auth_required"
+    # P0 is delivered first.
+    assert service.deliver()["sent"][0] == items[0]["event_id"]
+
+
+def test_resolved_status_and_no_mail_after_resolution(env):
+    add_task(env["direct"], "dt_0000000000000001", "dell-linux/dot-pilot", "WAITING_INPUT",
+             "SESSION_INPUT")
+    add_task(env["direct"], "dt_0000000000000002", "dot-pilot", "WAITING_INPUT", "SESSION_INPUT")
+    service = env["service"]()
+    first = service.tick()
+    assert len(first["delivery"]["sent"]) == 2
+    # one resolves after it was mailed; the scan records RESOLVED, no new mail
+    env["direct"].update("dt_0000000000000001", state="RUNNING", wait_reason=None)
+    result = service.tick()
+    assert len(result["resolved"]) == 1 and result["created"] == []
+    inbox = {i["task_id"]: i for i in service.outbox.inbox(include_resolved=True)}
+    assert inbox["dt_0000000000000001"]["status"] == "RESOLVED"
+    assert inbox["dt_0000000000000001"]["delivery"] == "SENT"
+    assert inbox["dt_0000000000000002"]["status"] == "OPEN"
+    assert [i["task_id"] for i in service.outbox.inbox()] == ["dt_0000000000000002"]
+    # resolved BEFORE delivery is never mailed
+    add_task(env["direct"], "dt_0000000000000003", "dot-pilot", "WAITING_INPUT", "SESSION_INPUT")
+    service.scan()
+    env["direct"].update("dt_0000000000000003", state="RUNNING", wait_reason=None)
+    service.scan()
+    assert service.deliver()["sent"] == []
+    statuses = {json.loads(r["payload"])["task_id"]: r["status"] for r in service.outbox.rows()}
+    assert statuses["dt_0000000000000003"] == "RESOLVED_BEFORE_SEND"
+    assert len(mails(env["tmp"])) == 2
+
+
+def test_restart_persists_open_episode_and_resolution(env):
+    add_task(env["direct"], "dt_0000000000000001", "dot-pilot", "WAITING_INPUT", "SESSION_INPUT")
+    (event_id,) = env["service"]().tick()["created"]
+    env["direct"].update("dt_0000000000000001", state="RUNNING", wait_reason=None)
+    restarted = env["service"]()
+    assert restarted.tick()["resolved"] == [event_id]
+    again = env["service"]()
+    assert again.tick() | {"scan_ms": 0} == again.tick() | {"scan_ms": 0}
+    (item,) = again.outbox.inbox(include_resolved=True)
+    assert item["event_id"] == event_id and item["status"] == "RESOLVED"
+
+
+def test_outbox_migrates_a_pre_resolution_database(env, tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    old = sqlite3.connect(state / "dot_attention.db")
+    old.execute("CREATE TABLE dot_episodes (source_key TEXT PRIMARY KEY, seq INTEGER NOT NULL, "
+                "open INTEGER NOT NULL, state TEXT NOT NULL)")
+    old.execute("CREATE TABLE dot_outbox (event_id TEXT PRIMARY KEY, payload TEXT NOT NULL, "
+                "status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL "
+                "NOT NULL, last_error TEXT, created_at REAL NOT NULL, sent_at REAL)")
+    old.commit()
+    old.close()
+    add_task(env["direct"], "dt_0000000000000001", "dot-pilot", "WAITING_INPUT", "SESSION_INPUT")
+    assert len(env["service"]().tick()["delivery"]["sent"]) == 1
+
+
+def test_watch_all_fills_inbox_but_mails_only_allowlisted(env, tmp_path):
+    for n, target in enumerate(["dell-linux/dot-pilot", "dell-linux/other", "hp-linux/x",
+                                "hp-linux/y"], start=1):
+        add_task(env["direct"], f"dt_000000000000000{n}", target, "WAITING_INPUT",
+                 "SESSION_INPUT")
+    add_task(env["direct"], "dt_0000000000000009", "hp-linux/bad name;rm", "WAITING_INPUT",
+             "SESSION_INPUT")
+    service = env["service"](make_config(tmp_path, watch_all=True))
+    result = service.tick()
+    assert result["attention"] == 4 and result["sessions"] == 4
+    assert len(result["delivery"]["sent"]) == 1
+    statuses = sorted(r["status"] for r in service.outbox.rows())
+    assert statuses == ["INBOX_ONLY", "INBOX_ONLY", "INBOX_ONLY", "SENT"]
+    assert len(mails(env["tmp"])) == 1
+
+
+def test_run_loop_is_bounded(env):
+    add_task(env["direct"], "dt_0000000000000001", "dot-pilot", "WAITING_INPUT", "SESSION_INPUT")
+    sleeps = []
+    result = env["service"]().run(interval=1, max_ticks=3, sleep=sleeps.append)
+    assert result["ticks"] == 3 and result["created"] == 1
+    assert sleeps == [5.0, 5.0]  # interval floor
+
+
+def smtp_config(tmp_path, port, **overrides):
+    return make_config(tmp_path, sink="smtp", smtp_host="127.0.0.1", smtp_port=port,
+                       smtp_starttls=False, **overrides)
+
+
+def test_smtp_sink_against_local_mock(env, tmp_path):
+    inbox = tmp_path / "mock-inbox"
+    server = mock_smtp.MockSmtpServer(inbox).start()
+    try:
+        add_task(env["direct"], "dt_0000000000000001", "dot-pilot", "WAITING_INPUT",
+                 "SESSION_INPUT")
+        service = env["service"](smtp_config(tmp_path, server.port))
+        (event_id,) = service.tick()["delivery"]["sent"]
+    finally:
+        server.shutdown()
+        server.server_close()
+    (receipt,) = [json.loads(line) for line in (inbox / "receipts.jsonl").read_text().splitlines()]
+    assert receipt["event_id"] == event_id
+    assert receipt["envelope_from"] == "tmcp-dot@example.test"
+    assert receipt["envelope_to"] == ["dot-inbox@example.test"]
+    assert receipt["message_id"] == f"<{event_id}@tmcp-dot.invalid>"
+    assert service.outbox.rows()[0]["transport"] == "smtp"
+
+
+def test_smtp_failure_retries_then_budget_caps_real_sends(env, tmp_path):
+    inbox = tmp_path / "mock-inbox"
+    server = mock_smtp.MockSmtpServer(inbox, fail_first=1).start()
+    try:
+        add_task(env["direct"], "dt_0000000000000001", "dot-pilot", "WAITING_INPUT",
+                 "SESSION_INPUT")
+        add_task(env["direct"], "dt_0000000000000002", "dot-pilot", "WAITING_INPUT",
+                 "SESSION_INPUT_BEFORE_DISPATCH")
+        service = env["service"](smtp_config(tmp_path, server.port))  # budget 1
+        first = service.tick()["delivery"]
+        assert first["failed"][0]["status"] == "PENDING"  # 451 from the mock
+        assert len(first["sent"]) == 1
+        env["clock"].now += dot.MAX_BACKOFF_SECONDS
+        second = service.deliver()
+        assert second["sent"] == [] and len(second["budget_exhausted"]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len((inbox / "receipts.jsonl").read_text().splitlines()) == 1
+    assert sorted(r["status"] for r in service.outbox.rows()) == ["BUDGET_EXHAUSTED", "SENT"]
+    assert sorted(r["last_error"] or "" for r in service.outbox.rows())[1] == "SMTPDataError"
+
+
+def test_smtp_unreachable_is_bounded_failure(env, tmp_path):
+    add_task(env["direct"], "dt_0000000000000001", "dot-pilot", "WAITING_INPUT", "SESSION_INPUT")
+    service = env["service"](smtp_config(tmp_path, 1))  # nothing listens on port 1
+    result = service.tick()["delivery"]
+    assert result["failed"][0]["status"] == "PENDING"
+    assert service.outbox.rows()[0]["last_error"] == "ConnectionRefusedError"
+
+
+def test_smtp_config_guards(tmp_path):
+    with pytest.raises(dot.ConfigError):
+        make_config(tmp_path, sink="smtp", smtp_host="smtp.example.test", smtp_starttls=False)
+    with pytest.raises(dot.ConfigError):
+        make_config(tmp_path, sink="smtp", smtp_host="smtp.example.test", smtp_username="u")
+    with pytest.raises(dot.ConfigError):
+        make_config(tmp_path, sink="smtp", smtp_host="127.0.0.1", send_budget=50)
+    with pytest.raises(dot.ConfigError):
+        make_config(tmp_path, sink="webhook")
+
+
+def test_smtp_password_is_never_in_outbox_or_output(env, tmp_path):
+    secret_file = tmp_path / "pw"
+    secret_file.write_text("S3cr3t-Pass-Do-Not-Leak")
+
+    class Fake:
+        def __init__(self, *a, **k):
+            self.logged = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, password):
+            raise sqlite3.Error("boom " + password)  # a careless library echoing the secret
+
+        def send_message(self, *a, **k):
+            return {}
+    add_task(env["direct"], "dt_0000000000000001", "dot-pilot", "WAITING_INPUT", "SESSION_INPUT")
+    config = make_config(tmp_path, sink="smtp", smtp_host="smtp.example.test",
+                         smtp_username="u", smtp_password_file=str(secret_file))
+    service = env["service"](config, sink=dot.SmtpSink(config, factory=Fake))
+    out = json.dumps(service.tick())
+    dump = json.dumps(service.outbox.rows()) + out + (tmp_path / "state" / "dot_attention.db").read_bytes().decode("latin-1")
+    assert "S3cr3t" not in dump
+    assert service.outbox.rows()[0]["last_error"] == "Error"
+
+
+def test_cli_inbox_command(env, tmp_path, capsys):
+    run = env["work"].create_run(title="t", goal="g", lane="dot-pilot",
+                                 metadata={"node": "dell-linux"})
+    env["work"].request_approval(run.work_id, kind="auth_required", summary="login token=abc",
+                                 requested_by="agent")
+    config_path = tmp_path / "dot.json"
+    config_path.write_text(json.dumps({
+        "enabled": True, "allowlist": [{"node": "dell-linux", "session": "dot-pilot"}],
+        "local_node": "dell-linux", "mail_from": "tmcp-dot@example.test",
+        "mail_to": "dot-inbox@example.test", "controller_host": HOST,
+        "sink_dir": str(tmp_path / "sink"), "state_dir": str(tmp_path / "state")}))
+    args = ["--config", str(config_path), "--direct-task-db", str(tmp_path / "direct_tasks.db"),
+            "--work-db", str(tmp_path / "work.db")]
+    assert dot.main(["scan", *args]) == 0
+    capsys.readouterr()
+    assert dot.main(["inbox", *args]) == 0
+    (item,) = json.loads(capsys.readouterr().out)["items"]
+    assert item["priority"] == "P0" and item["status"] == "OPEN" and item["delivery"] == "PENDING"
+    assert "abc" not in json.dumps(item)

@@ -55,7 +55,9 @@ import hashlib
 import json
 import os
 import re
+import smtplib
 import sqlite3
+import ssl
 import sys
 import time
 from dataclasses import dataclass, field
@@ -76,7 +78,15 @@ ATTENTION_STATES = (NEEDS_INPUT, NEEDS_ADMIN_APPROVAL, NEEDS_ADMIN_ACTION)
 #: for a person". Everything else is a supervisor bookkeeping wait.
 NEEDS_INPUT_WAIT_REASONS = frozenset({"SESSION_INPUT", "SESSION_INPUT_BEFORE_DISPATCH"})
 ADMIN_ACTION_KINDS = frozenset({"credential", "credential_change", "secret", "access",
-                                "admin_action", "manual_action"})
+                                "admin_action", "manual_action", "auth_required",
+                                "login_required"})
+#: P0 first: an admin action (auth/credential) blocks everything behind it.
+PRIORITY = {NEEDS_ADMIN_ACTION: "P0", NEEDS_ADMIN_APPROVAL: "P1", NEEDS_INPUT: "P2"}
+SINKS = ("fake", "smtp")
+#: Hard cap on real (smtp) sends over the outbox's whole life. The pilot is
+#: allowed ONE test mail; raising it is a deliberate config change.
+DEFAULT_SEND_BUDGET = 1
+MAX_DELIVERIES_PER_TICK = 20
 SUBJECT_PREFIX = "[TMCP-DOT] "
 OFFICIAL_LINK_PATHS = frozenset({"/dashboard/work"})
 MAX_ATTEMPTS = 5
@@ -113,6 +123,15 @@ class DotMailConfig:
     sink: str = "fake"
     sink_dir: str = ""
     state_dir: str = ""
+    #: Record every session's attention in the inbox (no mail for them).
+    watch_all: bool = False
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_starttls: bool = True
+    smtp_username: str = ""
+    #: Path to a file the OWNER installs (0600). Read only at send time.
+    smtp_password_file: str = ""
+    send_budget: int = DEFAULT_SEND_BUDGET
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> "DotMailConfig":
@@ -143,8 +162,20 @@ class DotMailConfig:
             raise ConfigError("enabled must be a boolean")
         if not self.enabled:
             return
-        if self.sink != "fake":
-            raise ConfigError("the pilot only delivers to the local fake sink (sink=fake)")
+        if self.sink not in SINKS:
+            raise ConfigError(f"sink must be one of {SINKS}")
+        if not isinstance(self.watch_all, bool) or not isinstance(self.smtp_starttls, bool):
+            raise ConfigError("watch_all and smtp_starttls must be booleans")
+        if self.sink == "smtp":
+            if not self.smtp_host or not isinstance(self.smtp_port, int):
+                raise ConfigError("sink=smtp needs smtp_host and an integer smtp_port")
+            local = self.smtp_host in ("127.0.0.1", "localhost", "::1")
+            if not local and not self.smtp_starttls:
+                raise ConfigError("a non-local SMTP server requires STARTTLS")
+            if self.smtp_username and not self.smtp_password_file:
+                raise ConfigError("smtp_username needs smtp_password_file (owner-installed)")
+            if not isinstance(self.send_budget, int) or not 0 <= self.send_budget <= 5:
+                raise ConfigError("send_budget must be an integer 0..5")
         if not _NAME.match(self.node) or not _NAME.match(self.session):
             raise ConfigError("allowlist needs exactly one valid node and session")
         if not _NAME.match(self.local_node):
@@ -154,8 +185,8 @@ class DotMailConfig:
                 raise ConfigError(f"{name} must be one fixed address")
         if self.controller_host and not _HOST.match(self.controller_host):
             raise ConfigError("controller_host must be a bare lowercase hostname")
-        if not self.sink_dir or not self.state_dir:
-            raise ConfigError("sink_dir and state_dir are required")
+        if not self.state_dir or (self.sink == "fake" and not self.sink_dir):
+            raise ConfigError("state_dir (and sink_dir for the fake sink) are required")
 
 
 # -- filtering -----------------------------------------------------------------
@@ -218,6 +249,16 @@ def split_target(target: str, local_node: str) -> tuple[str, str]:
     return local_node, target
 
 
+def allowlisted(config: DotMailConfig, node: str, session: str) -> bool:
+    return (node, session) == (config.node, config.session)
+
+
+def _in_scope(config: DotMailConfig, node: str, session: str) -> bool:
+    if allowlisted(config, node, session):
+        return True
+    return bool(config.watch_all and _NAME.match(node or "") and _NAME.match(session or ""))
+
+
 @contextlib.contextmanager
 def _readonly(path: Path):
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
@@ -245,7 +286,7 @@ def direct_task_attention(path: Path, config: DotMailConfig) -> list[Attention]:
     found = []
     for row in rows:
         node, session = split_target(row["target"], config.local_node)
-        if (node, session) != (config.node, config.session):
+        if not _in_scope(config, node, session):
             continue
         if row["wait_reason"] not in NEEDS_INPUT_WAIT_REASONS or not _ID.match(row["task_id"] or ""):
             continue
@@ -274,7 +315,8 @@ def work_approval_attention(path: Path, config: DotMailConfig) -> list[Attention
         except ValueError:
             metadata = {}
         node = str((metadata or {}).get("node") or config.local_node)
-        if (node, str(row["lane"] or "")) != (config.node, config.session):
+        session = str(row["lane"] or "")
+        if not _in_scope(config, node, session):
             continue
         kind = str(row["kind"] or "").strip().lower()
         if not _KIND.match(kind) or not _ID.match(row["approval_id"] or ""):
@@ -284,7 +326,7 @@ def work_approval_attention(path: Path, config: DotMailConfig) -> list[Attention
             source="work_approval", source_id=row["approval_id"],
             state=NEEDS_ADMIN_ACTION if admin_action else NEEDS_ADMIN_APPROVAL,
             reason_code=kind, task_id=str(row["work_task_id"] or row["work_id"]),
-            node=node, session=config.session, summary=filter_text(row["summary"]),
+            node=node, session=session, summary=filter_text(row["summary"]),
             action=("Do the action yourself, then decide the gate in the Work page."
                     if admin_action else "Review and decide the gate in the Work page."),
             link=official_link(config.controller_host), work_id=row["work_id"]))
@@ -295,6 +337,16 @@ def work_approval_attention(path: Path, config: DotMailConfig) -> list[Attention
 def event_id_for(attention: Attention, seq: int) -> str:
     raw = f"{attention.source}|{attention.source_id}|{attention.state}|{seq}"
     return "dot_" + hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+#: Outbox statuses. PENDING -> SENT | DEAD | RESOLVED_BEFORE_SEND | BUDGET_EXHAUSTED.
+#: INBOX_ONLY rows (watch_all, outside the allowlist) are never mailed.
+PENDING, SENT, DEAD = "PENDING", "SENT", "DEAD"
+RESOLVED_BEFORE_SEND, BUDGET_EXHAUSTED, INBOX_ONLY = (
+    "RESOLVED_BEFORE_SEND", "BUDGET_EXHAUSTED", "INBOX_ONLY")
+_OUTBOX_ADDED = (("priority", "TEXT NOT NULL DEFAULT 'P2'"), ("resolved_at", "REAL"),
+                 ("node", "TEXT"), ("session", "TEXT"), ("transport", "TEXT"))
+_EPISODE_ADDED = (("event_id", "TEXT"), ("opened_at", "REAL"), ("resolved_at", "REAL"))
 
 
 class Outbox:
@@ -312,6 +364,12 @@ class Outbox:
                 "payload TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
                 "next_attempt_at REAL NOT NULL, last_error TEXT, created_at REAL NOT NULL, "
                 "sent_at REAL)")
+            connection.execute("CREATE TABLE IF NOT EXISTS dot_meta (key TEXT PRIMARY KEY, value TEXT)")
+            for table, added in (("dot_outbox", _OUTBOX_ADDED), ("dot_episodes", _EPISODE_ADDED)):
+                existing = {r["name"] for r in connection.execute(f"PRAGMA table_info({table})")}
+                for name, kind in added:
+                    if name not in existing:
+                        connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
         with contextlib.suppress(OSError):
             self.path.chmod(0o600)
 
@@ -325,8 +383,10 @@ class Outbox:
         finally:
             connection.close()
 
-    def observe(self, current: Iterable[Attention], sources: Iterable[str]) -> list[str]:
-        """Record the current attention set; enqueue one event per NEW episode.
+    def observe(self, current: Iterable[Attention], sources: Iterable[str],
+                mailable: Callable[[Attention], bool] = lambda _a: True) -> dict[str, list[str]]:
+        """Record the current attention set; enqueue one event per NEW episode
+        and mark the events of episodes that ended as resolved.
 
         ``sources`` names the sources that were actually read: an episode of a
         source that was not read this time is left open (an unreadable store
@@ -335,6 +395,7 @@ class Outbox:
         read = set(sources)
         seen = {f"{a.source}|{a.source_id}|{a.state}": a for a in current}
         created: list[str] = []
+        resolved: list[str] = []
         now = self.clock()
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -344,42 +405,57 @@ class Outbox:
                 if row is not None and row["open"]:
                     continue
                 seq = (row["seq"] + 1) if row is not None else 1
-                connection.execute(
-                    "INSERT INTO dot_episodes (source_key, seq, open, state) VALUES (?,?,1,?) "
-                    "ON CONFLICT(source_key) DO UPDATE SET seq = excluded.seq, open = 1",
-                    (key, seq, attention.state))
                 event_id = event_id_for(attention, seq)
+                connection.execute(
+                    "INSERT INTO dot_episodes (source_key, seq, open, state, event_id, opened_at, "
+                    "resolved_at) VALUES (?,?,1,?,?,?,NULL) ON CONFLICT(source_key) DO UPDATE SET "
+                    "seq = excluded.seq, open = 1, event_id = excluded.event_id, "
+                    "opened_at = excluded.opened_at, resolved_at = NULL",
+                    (key, seq, attention.state, event_id, now))
                 payload = build_payload(attention, event_id, seq)
                 cursor = connection.execute(
                     "INSERT OR IGNORE INTO dot_outbox (event_id, payload, status, next_attempt_at, "
-                    "created_at) VALUES (?,?, 'PENDING', ?, ?)",
-                    (event_id, json.dumps(payload, sort_keys=True), now, now))
+                    "created_at, priority, node, session) VALUES (?,?,?,?,?,?,?,?)",
+                    (event_id, json.dumps(payload, sort_keys=True),
+                     PENDING if mailable(attention) else INBOX_ONLY, now, now,
+                     PRIORITY[attention.state], attention.node, attention.session))
                 if cursor.rowcount:
                     created.append(event_id)
-            for row in connection.execute("SELECT source_key FROM dot_episodes WHERE open = 1").fetchall():
+            for row in connection.execute(
+                    "SELECT source_key, event_id FROM dot_episodes WHERE open = 1").fetchall():
                 key = row["source_key"]
-                if key not in seen and key.split("|", 1)[0] in read:
-                    connection.execute("UPDATE dot_episodes SET open = 0 WHERE source_key = ?", (key,))
-        return created
+                if key in seen or key.split("|", 1)[0] not in read:
+                    continue
+                connection.execute("UPDATE dot_episodes SET open = 0, resolved_at = ? "
+                                   "WHERE source_key = ?", (now, key))
+                if row["event_id"]:
+                    connection.execute("UPDATE dot_outbox SET resolved_at = ? WHERE event_id = ?",
+                                       (now, row["event_id"]))
+                    # A mail about something already resolved is noise: never send it.
+                    connection.execute("UPDATE dot_outbox SET status = ? WHERE event_id = ? "
+                                       "AND status = ?", (RESOLVED_BEFORE_SEND, row["event_id"],
+                                                          PENDING))
+                    resolved.append(row["event_id"])
+        return {"created": created, "resolved": resolved}
 
-    def due(self, limit: int = 20) -> list[sqlite3.Row]:
+    def due(self, limit: int = MAX_DELIVERIES_PER_TICK) -> list[sqlite3.Row]:
         with self._connection() as connection:
             return connection.execute(
-                "SELECT * FROM dot_outbox WHERE status = 'PENDING' AND next_attempt_at <= ? "
-                "ORDER BY created_at LIMIT ?", (self.clock(), limit)).fetchall()
+                "SELECT * FROM dot_outbox WHERE status = ? AND next_attempt_at <= ? "
+                "ORDER BY priority, created_at LIMIT ?", (PENDING, self.clock(), limit)).fetchall()
 
-    def mark_sent(self, event_id: str) -> None:
+    def mark_sent(self, event_id: str, transport: str) -> None:
         with self._connection() as connection:
-            connection.execute("UPDATE dot_outbox SET status = 'SENT', sent_at = ?, "
+            connection.execute("UPDATE dot_outbox SET status = ?, sent_at = ?, transport = ?, "
                                "attempts = attempts + 1 WHERE event_id = ?",
-                               (self.clock(), event_id))
+                               (SENT, self.clock(), transport, event_id))
 
     def mark_failed(self, event_id: str, error: str) -> str:
         with self._connection() as connection:
             row = connection.execute("SELECT attempts FROM dot_outbox WHERE event_id = ?",
                                      (event_id,)).fetchone()
             attempts = (row["attempts"] if row else 0) + 1
-            status = "DEAD" if attempts >= MAX_ATTEMPTS else "PENDING"
+            status = DEAD if attempts >= MAX_ATTEMPTS else PENDING
             delay = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** (attempts - 1)))
             connection.execute(
                 "UPDATE dot_outbox SET attempts = ?, status = ?, next_attempt_at = ?, "
@@ -387,17 +463,64 @@ class Outbox:
                 (attempts, status, self.clock() + delay, error[:80], event_id))
         return status
 
+    def mark_status(self, event_id: str, status: str) -> None:
+        with self._connection() as connection:
+            connection.execute("UPDATE dot_outbox SET status = ? WHERE event_id = ?",
+                               (status, event_id))
+
+    def sent_count(self, transport: str) -> int:
+        with self._connection() as connection:
+            return connection.execute("SELECT COUNT(*) FROM dot_outbox WHERE status = ? AND "
+                                      "transport = ?", (SENT, transport)).fetchone()[0]
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._connection() as connection:
+            connection.execute("INSERT INTO dot_meta (key, value) VALUES (?,?) ON CONFLICT(key) "
+                               "DO UPDATE SET value = excluded.value", (key, value))
+
+    def meta(self) -> dict[str, str]:
+        with self._connection() as connection:
+            return {r["key"]: r["value"] for r in connection.execute("SELECT * FROM dot_meta")}
+
     def rows(self) -> list[dict[str, Any]]:
         with self._connection() as connection:
             return [dict(row) for row in connection.execute(
-                "SELECT event_id, status, attempts, last_error, created_at, sent_at, payload "
+                "SELECT event_id, status, priority, node, session, attempts, last_error, "
+                "transport, created_at, sent_at, resolved_at, payload "
                 "FROM dot_outbox ORDER BY created_at")]
+
+    def inbox(self, *, include_resolved: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+        """The ChatGPT-first view: open items first, P0 first. Payloads are
+        the already-filtered allowlisted fields; nothing else is returned."""
+        sql = ("SELECT event_id, status, priority, attempts, created_at, sent_at, resolved_at, "
+               "payload FROM dot_outbox")
+        if not include_resolved:
+            sql += " WHERE resolved_at IS NULL"
+        sql += " ORDER BY resolved_at IS NOT NULL, priority, created_at LIMIT ?"
+        with self._connection() as connection:
+            rows = connection.execute(sql, (max(1, min(int(limit), 200)),)).fetchall()
+        items = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            items.append({
+                "event_id": row["event_id"], "priority": row["priority"],
+                "state": payload["state"], "reason_code": payload["reason_code"],
+                "task_id": payload["task_id"], "node": payload["node"],
+                "session": payload["session"], "summary": payload["summary"],
+                "action": payload["action"], "link": payload["link"],
+                "status": "RESOLVED" if row["resolved_at"] else "OPEN",
+                "delivery": row["status"], "attempts": row["attempts"],
+                "created_at": row["created_at"], "sent_at": row["sent_at"],
+                "resolved_at": row["resolved_at"],
+            })
+        return items
 
 
 def build_payload(attention: Attention, event_id: str, seq: int) -> dict[str, Any]:
     return {
         "schema": "tmcp-dot-attention/1", "event_id": event_id, "episode": seq,
-        "state": attention.state, "reason_code": filter_text(attention.reason_code, 40),
+        "state": attention.state, "priority": PRIORITY[attention.state],
+        "reason_code": filter_text(attention.reason_code, 40),
         "task_id": attention.task_id, "work_id": attention.work_id,
         "source": attention.source, "source_id": attention.source_id,
         "node": attention.node, "session": attention.session,
@@ -406,7 +529,7 @@ def build_payload(attention: Attention, event_id: str, seq: int) -> dict[str, An
     }
 
 
-# -- mail + sink ---------------------------------------------------------------
+# -- mail + sinks --------------------------------------------------------------
 def render_mail(payload: dict[str, Any], config: DotMailConfig) -> EmailMessage:
     link = validate_link(payload.get("link"), config.controller_host)
     message = EmailMessage()
@@ -418,7 +541,8 @@ def render_mail(payload: dict[str, Any], config: DotMailConfig) -> EmailMessage:
     message["Date"] = formatdate(localtime=False, usegmt=True)
     message["X-TMCP-Event-Id"] = payload["event_id"]
     lines = [
-        f"State: {payload['state']}", f"Reason: {payload['reason_code']}",
+        f"State: {payload['state']} ({payload.get('priority', '')})",
+        f"Reason: {payload['reason_code']}",
         f"Task: {payload['task_id']}", f"Node: {payload['node']}",
         f"Session: {payload['session']}", f"Event: {payload['event_id']}",
         "", f"What: {payload['summary']}", f"Do: {payload['action']}",
@@ -431,6 +555,8 @@ def render_mail(payload: dict[str, Any], config: DotMailConfig) -> EmailMessage:
 
 
 class Sink(Protocol):
+    name: str
+
     def deliver(self, event_id: str, message: EmailMessage) -> None: ...
 
 
@@ -438,6 +564,8 @@ class FakeMailSink:
     """One ``<event_id>.eml`` per event, written atomically. Delivering the
     same event again overwrites the same file, so the sink also cannot hold
     duplicates."""
+
+    name = "fake"
 
     def __init__(self, directory: str | os.PathLike[str]) -> None:
         self.directory = Path(directory)
@@ -448,6 +576,32 @@ class FakeMailSink:
         temp = final.with_suffix(".tmp")
         temp.write_bytes(bytes(message))
         os.replace(temp, final)
+
+
+class SmtpSink:
+    """Real SMTP delivery. The password is read from an owner-installed file
+    at send time and never stored, logged or returned. Errors propagate as
+    their class only (see Outbox.mark_failed)."""
+
+    name = "smtp"
+
+    def __init__(self, config: DotMailConfig,
+                 factory: Callable[..., smtplib.SMTP] = smtplib.SMTP) -> None:
+        self.config = config
+        self.factory = factory
+
+    def deliver(self, event_id: str, message: EmailMessage) -> None:
+        config = self.config
+        with self.factory(config.smtp_host, config.smtp_port, timeout=20) as server:
+            if config.smtp_starttls:
+                server.starttls(context=ssl.create_default_context())
+            if config.smtp_username:
+                secret = Path(config.smtp_password_file).read_text(encoding="utf-8").strip()
+                server.login(config.smtp_username, secret)
+            refused = server.send_message(message, from_addr=config.mail_from,
+                                          to_addrs=[config.mail_to])
+            if refused:
+                raise RuntimeError("RECIPIENT_REFUSED")
 
 
 # -- service -------------------------------------------------------------------
@@ -464,11 +618,16 @@ class DotAttention:
         if self.config.enabled:
             self.outbox = Outbox(Path(self.config.state_dir) / "dot_attention.db", self.clock)
             if self.sink is None:
-                self.sink = FakeMailSink(self.config.sink_dir)
+                self.sink = (SmtpSink(self.config) if self.config.sink == "smtp"
+                             else FakeMailSink(self.config.sink_dir))
+
+    def _mailable(self, attention: Attention) -> bool:
+        return allowlisted(self.config, attention.node, attention.session)
 
     def scan(self) -> dict[str, Any]:
         if not self.config.enabled or self.outbox is None:
             return {"status": "DISABLED"}
+        started = time.monotonic()
         current: list[Attention] = []
         read: list[str] = []
         errors: dict[str, str] = {}
@@ -479,14 +638,26 @@ class DotAttention:
                 read.append(source)
             except sqlite3.Error as exc:
                 errors[source] = type(exc).__name__
-        created = self.outbox.observe(current, read)
-        return {"status": "OK", "attention": len(current), "created": created, "errors": errors}
+        changes = self.outbox.observe(current, read, self._mailable)
+        scan_ms = round((time.monotonic() - started) * 1000, 1)
+        self.outbox.set_meta("last_scan", json.dumps({"at": self.clock(), "scan_ms": scan_ms,
+                                                      "attention": len(current),
+                                                      "errors": errors}))
+        return {"status": "OK", "attention": len(current),
+                "sessions": len({(a.node, a.session) for a in current}),
+                "created": changes["created"], "resolved": changes["resolved"],
+                "errors": errors, "scan_ms": scan_ms}
 
     def deliver(self) -> dict[str, Any]:
         if not self.config.enabled or self.outbox is None or self.sink is None:
             return {"status": "DISABLED"}
-        sent, failed = [], []
+        sent, failed, skipped = [], [], []
+        name = getattr(self.sink, "name", "fake")
         for row in self.outbox.due():
+            if name == "smtp" and self.outbox.sent_count("smtp") >= self.config.send_budget:
+                self.outbox.mark_status(row["event_id"], BUDGET_EXHAUSTED)
+                skipped.append(row["event_id"])
+                continue
             payload = json.loads(row["payload"])
             try:
                 self.sink.deliver(row["event_id"], render_mail(payload, self.config))
@@ -494,15 +665,32 @@ class DotAttention:
                 failed.append({"event_id": row["event_id"],
                                "status": self.outbox.mark_failed(row["event_id"], type(exc).__name__)})
                 continue
-            self.outbox.mark_sent(row["event_id"])
+            self.outbox.mark_sent(row["event_id"], name)
             sent.append(row["event_id"])
-        return {"status": "OK", "sent": sent, "failed": failed}
+        return {"status": "OK", "sent": sent, "failed": failed, "budget_exhausted": skipped}
 
     def tick(self) -> dict[str, Any]:
         scan = self.scan()
         if scan["status"] != "OK":
             return scan
         return {**scan, "delivery": self.deliver()}
+
+    def run(self, *, interval: float, max_ticks: int,
+            sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+        """Bounded polling loop: one cheap indexed read per store per tick
+        (no pane probes), at most MAX_DELIVERIES_PER_TICK sends per tick."""
+        interval = max(5.0, float(interval))
+        ticks, created, slowest = 0, 0, 0.0
+        for index in range(max(1, int(max_ticks))):
+            result = self.tick()
+            if result["status"] != "OK":
+                return result
+            ticks += 1
+            created += len(result["created"])
+            slowest = max(slowest, result["scan_ms"])
+            if index + 1 < max_ticks:
+                sleep(interval)
+        return {"status": "OK", "ticks": ticks, "created": created, "slowest_scan_ms": slowest}
 
 
 def _default_state() -> Path:
@@ -514,22 +702,29 @@ def main(argv: list[str] | None = None) -> int:
     from .work_store import default_work_db_path
 
     parser = argparse.ArgumentParser(prog="python -m terminal_mcp.dot_attention")
-    parser.add_argument("command", choices=("tick", "scan", "deliver", "status"))
+    parser.add_argument("command", choices=("tick", "scan", "deliver", "status", "inbox", "run"))
     parser.add_argument("--config", default=os.environ.get("TMCP_DOT_MAIL_CONFIG"))
     parser.add_argument("--direct-task-db", default=str(_default_state() / "direct_tasks.db"))
     parser.add_argument("--work-db", default=str(default_work_db_path()))
+    parser.add_argument("--all", action="store_true", help="inbox: include resolved items")
+    parser.add_argument("--interval", type=float, default=30.0)
+    parser.add_argument("--max-ticks", type=int, default=1)
     args = parser.parse_args(argv)
     try:
         config = DotMailConfig.load(args.config)
-    except (ConfigError, OSError, ValueError) as exc:
+    except (ConfigError, OSError, ValueError, TypeError) as exc:
         print(json.dumps({"status": "CONFIG_ERROR", "error": str(exc)}))
         return 2
     service = DotAttention(config, Path(args.direct_task_db), Path(args.work_db))
-    if args.command == "status":
-        result: dict[str, Any] = ({"status": "DISABLED"} if service.outbox is None else
-                                  {"status": "OK", "outbox": [
-                                      {k: v for k, v in row.items() if k != "payload"}
-                                      for row in service.outbox.rows()]})
+    if service.outbox is None:
+        result: dict[str, Any] = {"status": "DISABLED"}
+    elif args.command == "status":
+        result = {"status": "OK", "meta": service.outbox.meta(), "outbox": [
+            {k: v for k, v in row.items() if k != "payload"} for row in service.outbox.rows()]}
+    elif args.command == "inbox":
+        result = {"status": "OK", "items": service.outbox.inbox(include_resolved=args.all)}
+    elif args.command == "run":
+        result = service.run(interval=args.interval, max_ticks=args.max_ticks)
     else:
         result = getattr(service, args.command)()
     print(json.dumps(result, sort_keys=True))
