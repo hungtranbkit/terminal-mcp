@@ -1043,9 +1043,13 @@ class ControllerService:
             return {"error": "TASK_LABEL_SYNC_FAILED", "detail": f"{type(exc).__name__}: {exc}"}
 
     def terminal_delete_session(self, name: str, *, confirm: bool = False,
-                                requested_by: str | None = None) -> dict[str, Any]:
+                                requested_by: str | None = None,
+                                confirm_token: str | None = None) -> dict[str, Any]:
+        if confirm_token is None:
+            return self._route(name, "delete", lambda client, bare: client.delete_session(
+                bare, confirm=confirm, requested_by=requested_by))
         return self._route(name, "delete", lambda client, bare: client.delete_session(
-            bare, confirm=confirm, requested_by=requested_by))
+            bare, confirm=False, requested_by=requested_by, confirm_token=confirm_token))
 
     def terminal_kill_session(self, name: str, confirm_name: str, *, requested_by: str | None = None) -> dict[str, Any]:
         return self._route(name, "kill", lambda client, bare: client.kill_session(

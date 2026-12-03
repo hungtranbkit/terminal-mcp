@@ -923,9 +923,11 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         except ValueError:
             body = {}
         name = request.path_params["name"]
+        token = body.get("confirm_token") if isinstance(body, dict) else None
         result = await anyio.to_thread.run_sync(lambda: client.delete_session(
             name, confirm=body.get("confirm") is True,
-            requested_by=body.get("requested_by")))
+            requested_by=body.get("requested_by"),
+            confirm_token=token if isinstance(token, str) else None))
         await anyio.to_thread.run_sync(lambda: _forget_task_label(name, result))
         return JSONResponse(result)
 

@@ -916,7 +916,8 @@ class CompactTerminalTools:
              task_ids: list[str] | None = None,
              long_task: bool = False,
              url: str | None = None, args: dict | None = None,
-             confirm: bool | None = None, node_id: str | None = None) -> dict[str, Any]:
+             confirm: bool | None = None, node_id: str | None = None,
+             confirm_token: str | None = None) -> dict[str, Any]:
         """One MCP-call surface for one logical terminal turn.
 
         Pane actions, implemented here:
@@ -934,10 +935,14 @@ class CompactTerminalTools:
         - list_sessions (list, sessions), list_nodes (nodes)
         - create_session (create): `target` is the new name; agent_type,
           working_directory, initial_prompt, grant_mode, binding, node apply.
-        - delete_session (delete, kill): `target` is the name; requires
-          `confirm=true` (or `args={"confirm": true}`; omitted ->
-          CONFIRMATION_REQUIRED, nothing deleted). Attached,
-          leased, recovering, protected and active-work sessions are refused
+        - delete_session (delete, kill): two calls. 1) `target` only ->
+          CONFIRMATION_REQUIRED, nothing deleted, plus `confirmation`: a
+          one-time `confirm_token` bound to this node, session, tmux
+          instance and caller, valid 300s. 2) the owner repeats with
+          `confirm=true, confirm_token=<token>` (or the same keys in args).
+          confirm=true alone is answered like step 1. Attached, leased,
+          recovering, protected, RUNNING, active-child (tool/background
+          job), queued/active-task and recreated sessions are refused
           regardless of confirmation.
         - enqueue_task (enqueue): `target` is the session, `text` the prompt;
           title, priority, metadata, request_key apply.
@@ -1033,6 +1038,17 @@ class CompactTerminalTools:
                 return {"status": "FAILED", "error": "INVALID_ARGUMENT", "action": normalized,
                         "detail": "confirm and args.confirm disagree"}
             args = {**(args if isinstance(args, dict) else {}), "confirm": confirm}
+        if normalized == "delete_session" and confirm_token is not None:
+            # First-class in the published schema (a client that renders
+            # only top-level fields can still confirm); args.confirm_token is
+            # the same value spelled inside args.
+            if not isinstance(confirm_token, str):
+                return {"status": "FAILED", "error": "INVALID_ARGUMENT", "action": normalized,
+                        "detail": "confirm_token must be a string"}
+            if isinstance(args, dict) and "confirm_token" in args and args["confirm_token"] != confirm_token:
+                return {"status": "FAILED", "error": "INVALID_ARGUMENT", "action": normalized,
+                        "detail": "confirm_token and args.confirm_token disagree"}
+            args = {**(args if isinstance(args, dict) else {}), "confirm_token": confirm_token}
 
         if normalized in HEADLESS_ACTIONS:
             manager = getattr(self, "headless", None)
@@ -1781,9 +1797,11 @@ class CompactTerminalTools:
             return {"status": status, "action": action, "result": result}
 
         if action == "delete_session" and args is not None:
-            if not isinstance(args, dict) or set(args) - {"confirm"} or type(args.get("confirm", False)) is not bool:
+            if (not isinstance(args, dict) or set(args) - {"confirm", "confirm_token"}
+                    or type(args.get("confirm", False)) is not bool
+                    or not isinstance(args.get("confirm_token", ""), str)):
                 return {"status": "FAILED", "error": "INVALID_ARGUMENT", "action": action,
-                        "detail": "delete args must contain only boolean confirm"}
+                        "detail": "delete args may contain only boolean confirm and string confirm_token"}
 
         calls: dict[str, Callable[[], Any]] = {
             # Not routed through `args`: the payload is large and the path is
@@ -1804,8 +1822,8 @@ class CompactTerminalTools:
                 target.strip(), agent_type=agent_type, working_directory=working_directory,
                 initial_prompt=initial_prompt, grant_mode=grant_mode, binding=binding,
                 node=node, **({"required_tools": required_tools} if required_tools else {})),
-            "delete_session": lambda: (handler(target.strip(), confirm=args["confirm"])
-                                        if args and "confirm" in args else handler(target.strip())),
+            "delete_session": lambda: handler(target.strip(), **{
+                key: args[key] for key in ("confirm", "confirm_token") if args and key in args}),
             "enqueue_task": lambda: handler(
                 target.strip(), text, title=title, priority=priority,
                 metadata=metadata, request_key=request_key),

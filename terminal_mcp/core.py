@@ -4802,8 +4802,78 @@ class TerminalService:
             "recovery_state": None,
         }
 
+    def _delete_confirmations(self):
+        store = getattr(self, "_delete_confirmation_store", None)
+        if store is None:
+            from .delete_confirmation import DeleteConfirmationStore
+            store = self._delete_confirmation_store = DeleteConfirmationStore()
+        return store
+
+    def _session_delete_lifecycle_check(self, name: str) -> dict[str, Any]:
+        """Everything that must be true of the LIVE instance right before a
+        kill. Shared by the request step (a token is issued only for a
+        deletable instance) and the confirm step (re-checked beside the
+        kill). Returns {"info", "identity", "checks"} or {"error", ...}."""
+        from .delete_confirmation import active_child_processes
+        try:
+            info = self.tmux.get_session(name)
+        except TmuxError as exc:
+            return {"error": "TMUX_ERROR", "reason": str(exc)}
+        if info is None:
+            return {"info": None, "identity": None, "checks": {"present": False}}
+        identity = instance_identity(getattr(info, "session_id", None), getattr(info, "created_epoch", None))
+        if identity is not None and getattr(info, "pane_pid", 0):
+            # session_id@created_epoch alone collides when the tmux server
+            # restarts within one second ($0 again, same epoch); the pane's
+            # live pid cannot be shared by the old and the new instance.
+            identity = f"{identity}#pid{info.pane_pid}"
+        if (blocker := self._session_delete_runtime_blocker(name, info)) is not None:
+            return {"error": blocker, "identity": identity}
+        checks: dict[str, Any] = {"present": True, "attached": False, "lease": None,
+                                  "durable_tasks": "none" if getattr(self, "durable_deletion_guard", None)
+                                  else "not_on_this_node"}
+        try:
+            output = "\n".join(self.tmux.capture_lines(name, 80))
+            state, _, _ = classify_status(info, output)
+        except TmuxError as exc:
+            return {"error": "TMUX_ERROR", "reason": str(exc), "identity": identity}
+        checks["state"] = state
+        from .delete_confirmation import SHELL_NAMES
+        pane_command = os.path.basename(getattr(info, "pane_current_command", "") or "").lstrip("-").lower()
+        # Agent in the foreground (codex, claude, ...): RUNNING is read from
+        # its own working indicator. With a shell in the foreground RUNNING
+        # is only a quiet-time timer; the process tree below is the evidence
+        # (and catches a shell's foreground job, whatever its name).
+        if state == "RUNNING" and pane_command not in SHELL_NAMES:
+            return {"error": "SESSION_RUNNING", "identity": identity, "checks": checks}
+        if os.name == "nt":
+            checks["active_children"] = "unsupported_platform"
+        else:
+            lister = getattr(self.tmux, "list_pane_processes", None)
+            try:
+                panes = lister(name) if lister is not None else []
+            except TmuxError as exc:
+                return {"error": "TMUX_ERROR", "reason": str(exc), "identity": identity}
+            if not panes:
+                if getattr(info, "windows", 1) != 1 or not getattr(info, "pane_pid", 0):
+                    return {"error": "SESSION_PANES_UNVERIFIED", "identity": identity, "checks": checks}
+                panes = [(info.pane_pid, info.pane_current_command)]
+            children: list[dict[str, Any]] = []
+            for pane_pid, command in panes:
+                found = active_child_processes(pane_pid, command)
+                if found is None:
+                    return {"error": "PROCESS_TABLE_UNAVAILABLE", "identity": identity, "checks": checks}
+                children.extend(found)
+            checks["panes"] = len(panes)
+            if children:
+                checks["active_children"] = children[:10]
+                return {"error": "SESSION_HAS_ACTIVE_CHILD", "identity": identity, "checks": checks}
+            checks["active_children"] = []
+        return {"info": info, "identity": identity, "checks": checks}
+
     def terminal_delete_session(self, name: str, *, confirm: bool = False,
-                                requested_by: str | None = None) -> dict[str, Any]:
+                                requested_by: str | None = None,
+                                confirm_token: str | None = None) -> dict[str, Any]:
         """Terminate and remove exactly one tmux session (`kill-session`,
         never `kill-server`) -- the protected set (config.session_
         lifecycle.protected_sessions, always including "terminal-mcp")
@@ -4828,28 +4898,54 @@ class TerminalService:
             self.audit.record(action=action, session=None, result="BLOCKED", reason="ACCESS_DENIED",
                               actor=requested_by, node_id=self.REGISTRY_LOCAL_NODE_ID)
             return {"error": "ACCESS_DENIED"}
-        if confirm is not True:
-            self.audit.record(action=action, session=name, result="BLOCKED", reason="CONFIRMATION_REQUIRED",
-                              actor=requested_by, node_id=self.REGISTRY_LOCAL_NODE_ID)
+        node_id = self.REGISTRY_LOCAL_NODE_ID
+        not_attempted = {"node_id": node_id, "tmux_kill": "not_attempted", "registry_tombstone": None}
+        if name in self.config.session_lifecycle.protected_sessions:
+            self.audit.record(action=action, session=name, result="BLOCKED", reason="SESSION_PROTECTED",
+                              actor=requested_by, node_id=node_id)
+            return {"error": "SESSION_PROTECTED", "session": name, "deleted": False, "receipt": not_attempted}
+
+        def refuse(code: str, fingerprint: str | None = None, **extra: Any) -> dict[str, Any]:
+            self.audit.record(action=action, session=name, result="BLOCKED", reason=code,
+                              actor=requested_by, node_id=node_id, correlation_id=fingerprint)
+            return {"error": code, "session": name, "deleted": False, "receipt": not_attempted, **extra}
+
+        scope: dict[str, Any] | None = None
+        if confirm_token is not None:
+            error, scope = self._delete_confirmations().redeem(
+                confirm_token, node_id=node_id, session=name, actor=requested_by)
+            if error is not None:
+                return refuse(error, scope.get("fingerprint"), confirmation=scope,
+                              next_action="request a new confirmation: delete_session without confirm")
+        if confirm is not True and scope is None:
+            # Request step. Run every check first so a token is only ever
+            # issued for an instance that is deletable right now.
+            checked = self._session_delete_lifecycle_check(name)
+            if "error" in checked:
+                return refuse(checked["error"], **{k: v for k, v in checked.items()
+                                                   if k in ("reason", "checks", "identity")})
+            challenge = self._delete_confirmations().issue(
+                node_id=node_id, session=name, identity=checked["identity"], actor=requested_by)
             # `deleted: false` + receipt: nothing was killed and nothing was
             # tombstoned. Callers that skimmed past `error` used to report
             # these refusals as successful deletes.
-            return {"error": "CONFIRMATION_REQUIRED", "session": name, "deleted": False,
-                    "receipt": {"node_id": self.REGISTRY_LOCAL_NODE_ID, "tmux_kill": "not_attempted",
-                                "registry_tombstone": None},
-                    "next_action": ("retry with confirm=true (terminal_delete_session) or "
-                                    "terminal_turn(action='delete_session', target=<name>, "
-                                    "args={'confirm': true})")}
-        try:
-            info = self.tmux.get_session(name)
-        except TmuxError as exc:
-            self.audit.record(action=action, session=name, result="BLOCKED", reason="TMUX_ERROR",
-                              actor=requested_by, node_id=self.REGISTRY_LOCAL_NODE_ID)
-            return {"error": "TMUX_ERROR", "reason": str(exc), "session": name}
-        if info is not None and (blocker := self._session_delete_runtime_blocker(name, info)) is not None:
-            self.audit.record(action=action, session=name, result="BLOCKED", reason=blocker,
-                              actor=requested_by, node_id=self.REGISTRY_LOCAL_NODE_ID)
-            return {"error": blocker, "session": name}
+            result = refuse("CONFIRMATION_REQUIRED", challenge["fingerprint"],
+                            confirmation=challenge, checks=checked["checks"])
+            result["next_action"] = (
+                "the owner confirms THIS instance within %ds: terminal_turn(action='delete_session', "
+                "target='%s', confirm=true, confirm_token='%s')" % (
+                    challenge["ttl_seconds"], name, challenge["confirm_token"]))
+            return result
+        checked = self._session_delete_lifecycle_check(name)
+        fingerprint = scope.get("fingerprint") if scope else None
+        if "error" in checked:
+            return refuse(checked["error"], fingerprint, **{k: v for k, v in checked.items()
+                                                            if k in ("reason", "checks", "identity")})
+        if scope is not None and checked["identity"] != scope.get("identity"):
+            return refuse("SESSION_GENERATION_CHANGED", fingerprint, confirmation=scope,
+                          identity=checked["identity"],
+                          next_action="the session was recreated or replaced; request a new confirmation")
+        info = checked["info"]
         references = self._session_delete_local_references(name)
         result = self.lifecycle.delete(name, protected_sessions=self.config.session_lifecycle.protected_sessions)
         ok = "error" not in result
@@ -4859,10 +4955,13 @@ class TerminalService:
                                          getattr(info, "created_epoch", None)) if info is not None else None
             result["receipt"] = self._delete_tombstone(name, identity, result,
                                                        actor=requested_by or "dashboard:delete")
+            result["receipt"]["confirmation"] = ({"scoped": True, **scope} if scope is not None
+                                                 else {"scoped": False})
+            result["receipt"]["checks"] = checked["checks"]
             result["references"] = references
         self.audit.record(action=action, session=name, result="DELETED" if ok else "BLOCKED",
                           reason=result.get("error") or result.get("action"), actor=requested_by,
-                          node_id=self.REGISTRY_LOCAL_NODE_ID)
+                          node_id=self.REGISTRY_LOCAL_NODE_ID, correlation_id=fingerprint)
         return result
 
     def _delete_tombstone(self, name: str, identity: str | None, result: dict[str, Any], *,
