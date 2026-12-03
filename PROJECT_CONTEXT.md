@@ -1,3 +1,52 @@
+## 2026-12-03 — scoped delete_session confirmation (dt_ac359a071f6e4b99, branch `fix/delete-session-scoped-confirmation-20261203`, not deployed)
+
+**Finding.** The published `terminal_turn` contract was never missing `confirm`. Live HP 591b411 exposes `args` and `confirm` on both the controller (:8766) and the ChatGPT sidecar (:8768, the public tunnel), and documents `delete_session ... (confirm=true, or args={"confirm": true})`. The audit log shows MCP deletes that completed with it (e.g. 2026-11-26 22:58→22:59). The 2026-12-03T16:10:34Z refusal of `mesflow-b06-offline-cache-hp-20261130` was never retried with confirm, so the client view dropped the field. The real gap is that `confirm` was a bare boolean, bound to nothing the caller had seen.
+
+**Change:**
+- `terminal_mcp/delete_confirmation.py` (new):
+  - `DeleteConfirmationStore`: an in-memory, per-node `dcf_` token, single use, with a 300 s TTL. It is bound to node_id, session, instance and actor; a newer request replaces the older token. Only a sha256 fingerprint is written to audit (`correlation_id`) and to receipts.
+  - `active_child_processes`: in a shell pane, any live descendant counts as an active child. In an agent pane, only a shell and anything under it count; MCP helper children and `codex-code-mode-host` are allowed. The pane PID's OWN name decides (tmux `pane_current_command` is the foreground job). An unreadable process table is a refusal.
+- `core.terminal_delete_session(..., confirm_token=None)`:
+  - The protected check runs first.
+  - `_session_delete_lifecycle_check` runs on BOTH steps: existing durable guard, attached, recovering, lease; then RUNNING (agent foreground only; a shell's RUNNING is a timer); then active children across all panes (`TmuxClient.list_pane_processes`).
+  - The request step issues a token only when every check passes. The confirm step redeems, re-checks, and compares the instance.
+  - The token identity is `session_id@created_epoch#pid<pane_pid>`. The pid suffix is there because `$0@epoch` collides when the tmux server restarts within one second (a test caught a stale token deleting the recreated session).
+  - Refusals now carry `deleted:false` and a `receipt`. A success receipt adds `confirmation` and `checks`.
+  - The legacy core `confirm=True` path (dashboard, reconciler, direct callers) stays, but now also gets the RUNNING and active-child checks.
+- MCP (`mcp_app.terminal_delete_session`, `terminal_turn`):
+  - The MCP surface never forwards an unscoped `confirm=true`. With no token it is the request step, and a `detail` explains why.
+  - `confirm_token` is a new top-level, described `terminal_turn` field. `args.confirm_token` is the same value; the two must agree.
+  - `confirm` now has a description.
+  - The sidecar legacy translation carries `confirm_token`.
+- Routing:
+  - controller, node_client and node_agent pass `confirm_token`.
+  - `RemoteNodeClient` sends a token with `confirm:false`, so an OLD node agent refuses (CONFIRMATION_REQUIRED) instead of deleting unscoped. MCP then reports `scoped_confirmation: UNSUPPORTED_BY_NODE_AGENT`.
+  - Consequence: MCP deletes on a remote node need that node's agent upgraded. Local controller sessions (hp-linux) work as soon as the controller is released.
+
+**Tests:**
+- `tests/test_delete_scoped_confirmation.py` (19 tests, 5/5 repeat runs green) covers:
+  - omitted confirmation refuses, issues a token and leaves the session alive;
+  - an explicit token deletes, with a KILLED tombstone, a receipt and an audit fingerprint;
+  - single use, expiry and stale generation;
+  - a cross-node token is unknown on the other node; node, session and actor mismatches;
+  - a foreground or background active child refuses both steps;
+  - a queued task refuses both steps; a protected session gets no token; an unreadable process table refuses;
+  - the MCP two-step flow, where bare confirm is not enough, and the args spelling;
+  - schema discovery: `confirm_token`, `confirm` and `args` are described; the sidecar carries the token.
+- Verified at head 295c839:
+  - delete-touching suites: 366 passed;
+  - wide comparison over 55 affected files: branch 2002 passed / 29 failed; main 5af5c0a 1983 passed / 29 failed, with an IDENTICAL failure set (pre-existing `test_session_ownership`, `test_dashboard_multinode_sessions` and `test_dashboard_nodes_connect` failures);
+  - PR #167 CI 8/8 pass.
+- Existing tests updated for the new refusal shape and the next_action text (`test_session_lifecycle.py`, `test_session_lifecycle_reconciler.py`, `test_compact_delete_confirmation.py`: the request step may read tmux, never mutate).
+
+**Coordination.** PR #102 (`fix/delete-session-owner-confirmation-mainline`, 65 behind main) goes the OPPOSITE way: it deletes idle sessions with no confirmation. This branch supersedes #102's `terminal_turn` contract part; #102 should not merge as is.
+
+**HP candidates (read-only, 2026-12-03):**
+- `mesflow-b06-offline-cache-hp-20261130` and `esp-wifi-setting-cancel-p0-20261128` are detached, 1 window and 1 pane each, idle at the Codex prompt after a handoff.
+- They have no direct_tasks, journal_runs, queue_tasks, wait_continuations or long_task_watches rows, and their only children are MCP helpers.
+- Archive: `/home/kimex/.local/state/terminal-mcp/session-archives/20261203T161026Z/` (log + meta for both).
+- Not deleted. The other four idle Codex sessions are to be preserved.
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.

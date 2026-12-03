@@ -602,7 +602,8 @@ def test_delete_refuses_attached_session(tmp_path, tmux_session_factory, monkeyp
     real = service.tmux.get_session(name)
     monkeypatch.setattr(service.tmux, "get_session", lambda target: replace(real, attached=True))
     result = service.terminal_delete_session(name, confirm=True)
-    assert result == {"error": "SESSION_ATTACHED", "session": name}
+    assert (result["error"], result["session"], result["deleted"]) == ("SESSION_ATTACHED", name, False)
+    assert result["receipt"]["tmux_kill"] == "not_attempted"
     monkeypatch.undo()
     assert service.tmux.get_session(name) is not None
 
@@ -616,7 +617,8 @@ def test_delete_refuses_live_pane_lease(tmp_path, tmux_session_factory, legacy):
            else service.resolve_identity(name).lease_key)
     assert service.leases.acquire(key, "test-owner", ttl_seconds=60)
     result = service.terminal_delete_session(name, confirm=True)
-    assert result == {"error": "SESSION_LEASED", "session": name}
+    assert (result["error"], result["session"], result["deleted"]) == ("SESSION_LEASED", name, False)
+    assert result["receipt"]["tmux_kill"] == "not_attempted"
     assert service.tmux.get_session(name) is not None
     service.leases.release(key, "test-owner")
 
@@ -643,7 +645,7 @@ def test_delete_terminates_exact_target_only(tmp_path, tmux_session_factory):
     victim = tmux_session_factory("lifecycle-victim")
     bystander = tmux_session_factory("lifecycle-bystander")
     result = service.terminal_delete_session(victim, confirm=True)
-    assert result["deleted"] is True
+    assert result["deleted"] is True, result
     assert service.tmux.get_session(victim) is None
     assert service.tmux.get_session(bystander) is not None
 

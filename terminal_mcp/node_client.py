@@ -69,7 +69,8 @@ class NodeClient(Protocol):
                        timeout_seconds: float | None = None) -> dict[str, Any]: ...
     def clear_task_label(self, session: str, *, timeout_seconds: float | None = None) -> dict[str, Any]: ...
     def delete_session(self, name: str, *, confirm: bool = False,
-                       requested_by: str | None = None) -> dict[str, Any]: ...
+                       requested_by: str | None = None,
+                       confirm_token: str | None = None) -> dict[str, Any]: ...
     def put_file(self, path: str, content_b64: str, *, overwrite: bool = False,
                  mode: str | None = None, requested_by: str | None = None) -> dict[str, Any]: ...
     def kill_session(self, name: str, confirm_name: str, *, requested_by: str | None = None) -> dict[str, Any]: ...
@@ -197,8 +198,10 @@ class LocalNodeClient:
         return {"status": "OK", "session": session, "removed": removed}
 
     def delete_session(self, name: str, *, confirm: bool = False,
-                       requested_by: str | None = None) -> dict[str, Any]:
-        return self._terminal.terminal_delete_session(name, confirm=confirm, requested_by=requested_by)
+                       requested_by: str | None = None,
+                       confirm_token: str | None = None) -> dict[str, Any]:
+        return self._terminal.terminal_delete_session(name, confirm=confirm, requested_by=requested_by,
+                                                      confirm_token=confirm_token)
 
     def put_file(self, path: str, content_b64: str, *, overwrite: bool = False,
                  mode: str | None = None, requested_by: str | None = None) -> dict[str, Any]:
@@ -605,9 +608,16 @@ class RemoteNodeClient:
                              timeout_seconds=timeout_seconds)
 
     def delete_session(self, name: str, *, confirm: bool = False,
-                       requested_by: str | None = None) -> dict[str, Any]:
-        return self._request("DELETE", f"/v1/sessions/{urllib.parse.quote(name)}",
-                             body={"confirm": confirm, "requested_by": requested_by})
+                       requested_by: str | None = None,
+                       confirm_token: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"confirm": confirm, "requested_by": requested_by}
+        if confirm_token is not None:
+            # Scoped confirmation is sent with confirm=false ON PURPOSE: an
+            # older node agent ignores confirm_token, sees no confirm, and
+            # refuses CONFIRMATION_REQUIRED -- it can never turn a scoped
+            # request into an unscoped delete.
+            body = {"confirm": False, "confirm_token": confirm_token, "requested_by": requested_by}
+        return self._request("DELETE", f"/v1/sessions/{urllib.parse.quote(name)}", body=body)
 
     def put_file(self, path: str, content_b64: str, *, overwrite: bool = False,
                  mode: str | None = None, requested_by: str | None = None) -> dict[str, Any]:
