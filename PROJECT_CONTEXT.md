@@ -1,3 +1,9 @@
+## 2026-12-03: supervised agent task never typed into a shell after its agent exits (branch `fix/supervised-agent-exited-guard-20261203`, PR #165, not deployed)
+
+- `terminal_mcp/direct_task.py` `_tick_task`: an `agent`-mode task that is IDLE with `agent_of(observed) == "shell"` ends `BLOCKED` with `AGENT_EXITED`, and nothing is sent. Before this, the next step or continuation (caller text, `$()` included) went to bash. Completion markers are still honoured first.
+- Tests: the reproduction in `tests/test_direct_task_lifecycle.py` is RED on main 1c36944. Lifecycle, supervisor ×9 and one-call start: 263 passed. `test_supervisor.py::test_redaction_before_persistence` is order/load-flaky in combined runs; it passes 3/3 alone with and without the change.
+- Next: owner review, then merge, then the normal HP release. Automatic agent restart and resume is intentionally not done; that is an owner decision.
+
 ## 2026-12-02 — iPhone native paste/input box for Web Terminal (branch `fix/webterm-mobile-input-main-20261202`)
 - Why it was missing in production: the Nov 29 implementation (PR #146, head `0e0721b`) and its integrated candidate #147 were never merged. HP still serves release `591b411`, which has no `#mobileInput`. #135 is the older pinned SSH-Web release candidate.
 - This branch: #146's 4 commits rebased onto main `8bb8bbd` without conflicts, plus a separate **Gửi** (send without Enter) next to **Gửi + Enter**. Both share `submitDraft()`, the `{type:"input",id,data}` acked frame and the 64 KiB limit.
