@@ -224,3 +224,83 @@ def test_explicit_idempotency_key_takes_precedence_over_legacy_request_key(rig):
                         request_key='changed-legacy', idempotency_key='explicit')
     assert replay == first
     assert len(controller.send_calls) == 1
+
+
+# --- 2026-12-02 STATUS_PROBE_TIMEOUT on durable start (live HP 591b411) ------------------
+# A cold bare-name status read measured 2.9-4.1 s live (location-cache miss -> fleet scan),
+# while start's pre-observation waited only 2.0 s and gave its reader the WHOLE request
+# timeout. Result: FAILED STATUS_PROBE_TIMEOUT dispatched=false on the first start, and an
+# orphan reader that made a quick retry fail the same way.
+def _real_clock(tools):
+    import time
+    tools.monotonic, tools.sleep = time.monotonic, time.sleep
+
+
+def test_cold_bare_name_preflight_slower_than_two_seconds_still_starts(rig, monkeypatch):
+    import time
+    tools, _, controller = rig
+    _real_clock(tools)
+    seen = []
+    replies = iter([{'state': 'IDLE', 'agent_type': 'codex', 'exists': True}])
+    def slow_then_running(session, timeout_seconds):
+        seen.append(timeout_seconds)
+        first = next(replies, None)
+        if first is not None:
+            time.sleep(2.4)  # cold fleet resolution, within the preflight budget
+            return first
+        return {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True}
+    monkeypatch.setattr(controller, 'terminal_status_bounded', slow_then_running)
+
+    result = tools.turn(action='start', target='codex', text='inert task', timeout=8,
+                        request_key='cold-bare')
+
+    assert result['status'] == 'TASK_STARTED', result
+    assert result['dispatched'] is True
+    assert len(controller.send_calls) == 1
+
+
+def test_preflight_reader_budget_equals_the_wait_so_no_reader_outlives_it(rig, monkeypatch):
+    import threading, time
+    from terminal_mcp import compact_tools
+    tools, _, controller = rig
+    _real_clock(tools)
+    monkeypatch.setattr(compact_tools, 'DIRECT_START_PREFLIGHT_SECONDS', 0.3, raising=False)
+    budgets, release = [], threading.Event()
+    def hang(session, timeout_seconds):
+        budgets.append(timeout_seconds)
+        release.wait(min(timeout_seconds, 2))
+        return {'error': 'STATUS_PROBE_TIMEOUT'}
+    monkeypatch.setattr(controller, 'terminal_status_bounded', hang)
+    try:
+        began = time.monotonic()
+        result = tools.turn(action='start', target='codex', text='inert', timeout=10, request_key='hang')
+        assert result['error'] == 'STATUS_PROBE_TIMEOUT' and result['dispatched'] is False
+        assert time.monotonic() - began < 1.0
+        assert controller.send_calls == []
+        # The node-side read was told the same budget the caller waits for, not 30 s.
+        assert budgets and budgets[0] <= 0.3 + 1e-6
+    finally:
+        release.set()
+
+
+def test_immediate_retry_after_preflight_timeout_is_not_blocked_by_an_orphan_reader(rig, monkeypatch):
+    import time
+    from terminal_mcp import compact_tools
+    tools, _, controller = rig
+    _real_clock(tools)
+    monkeypatch.setattr(compact_tools, 'DIRECT_START_PREFLIGHT_SECONDS', 0.3, raising=False)
+    calls = []
+    def first_slow(session, timeout_seconds):
+        calls.append(timeout_seconds)
+        if len(calls) == 1:
+            time.sleep(timeout_seconds)  # honours its budget, as terminal_status_bounded does
+            return {'error': 'STATUS_PROBE_TIMEOUT'}
+        return {'state': 'IDLE' if len(calls) == 2 else 'RUNNING', 'agent_type': 'codex', 'exists': True}
+    monkeypatch.setattr(controller, 'terminal_status_bounded', first_slow)
+
+    first = tools.turn(action='start', target='codex', text='inert', timeout=10, request_key='r1')
+    assert first['error'] == 'STATUS_PROBE_TIMEOUT' and controller.send_calls == []
+    time.sleep(0.05)
+    second = tools.turn(action='start', target='codex', text='inert', timeout=10, request_key='r1')
+    assert second['status'] == 'TASK_STARTED', second
+    assert len(controller.send_calls) == 1
