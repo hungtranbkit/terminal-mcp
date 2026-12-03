@@ -1,6 +1,6 @@
 ## 2026-12-03: supervised agent task never typed into a shell after its agent exits (branch `fix/supervised-agent-exited-guard-20261203`, PR #165, not deployed)
 
-- `terminal_mcp/direct_task.py` `_tick_task`: an `agent`-mode task that is IDLE with `agent_of(observed) == "shell"` ends `BLOCKED` with `AGENT_EXITED`, and nothing is sent. Before this, the next step or continuation (caller text, `$()` included) went to bash. Completion markers are still honoured first.
+- `terminal_mcp/direct_task.py` `_tick_task`: an `agent`-mode task that is IDLE with `pane_is_plain_shell(observed)` (positive evidence: the foreground command is in `adapters.SHELL_COMMANDS`, or the reason says "shell prompt is back") ends `BLOCKED` with `AGENT_EXITED`, and nothing is sent. Before this, the next step or continuation (caller text, `$()` included) went to bash. Completion markers are still honoured first.
 - Tests: the reproduction in `tests/test_direct_task_lifecycle.py` is RED on main 1c36944. Lifecycle, supervisor ×9 and one-call start: 263 passed. `test_supervisor.py::test_redaction_before_persistence` is order/load-flaky in combined runs; it passes 3/3 alone with and without the change.
 - Next: owner review, then merge, then the normal HP release. Automatic agent restart and resume is intentionally not done; that is an owner decision.
 

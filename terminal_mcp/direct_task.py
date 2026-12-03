@@ -334,6 +334,23 @@ def agent_of(observed: dict[str, Any]) -> str | None:
     return None
 
 
+def pane_is_plain_shell(observed: dict[str, Any]) -> bool:
+    """POSITIVE evidence that a plain shell owns the pane (not agent_of's
+    fallback, which also answers "shell" for node/ssh/version-named agent
+    processes). Used only to refuse a send, never to choose one."""
+    from .adapters import SHELL_COMMANDS, normalize_command
+    if agent_of(observed) in _AGENT_HINTS:
+        return False
+    for key in ("pane_current_command", "current_command"):
+        if normalize_command(str(observed.get(key) or "")) in SHELL_COMMANDS:
+            return True
+    reason = str(observed.get("reason") or "")
+    match = _COMMAND_IN_REASON.search(reason)
+    if match and normalize_command(match.group(1)) in SHELL_COMMANDS:
+        return True
+    return "shell prompt is back" in reason.lower()
+
+
 def _error_hop(observed: dict[str, Any]) -> str:
     code = str(observed.get("error") or "").upper()
     if code == "SESSION_NOT_FOUND" or observed.get("exists") is False:
@@ -975,7 +992,7 @@ class DirectTaskSupervisor:
                     reason="explicit completion marker verified after the current dispatch; "
                            "Codex rate-limit model-switch menu remains for owner attention")
 
-        if task["mode"] == "agent" and turn_state == "IDLE" and agent_of(observed) == "shell":
+        if task["mode"] == "agent" and turn_state == "IDLE" and pane_is_plain_shell(observed):
             # Safe lifecycle: the agent CLI is gone and a shell owns the pane.
             # Any step or continuation sent now would be executed by the shell
             # (caller-supplied text, backticks and $() included), so the task

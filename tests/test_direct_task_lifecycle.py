@@ -686,3 +686,38 @@ def test_agent_back_at_its_composer_still_gets_its_continuation(tmp_path):
     sup.start("agent-stays", text="Refactor module Y")
     _run(sup, clock, 6)
     assert len(pane.sent) == 2  # unchanged behaviour for a live agent
+
+
+@pytest.mark.parametrize("command", ["node", "2.1.3", "ssh", "python3"])
+def test_live_agent_under_a_non_shell_process_name_is_not_blocked(tmp_path, command):
+    """Review finding: Claude via npm shows `node`, a native build can show its
+    version, an agent over ssh shows `ssh`. Those are not shell evidence."""
+    clock = Clock()
+    pane = FakePane()
+    sup = _supervisor(tmp_path, pane, clock)
+    started = sup.start("agent-node", text="Refactor module Z", mode="agent")
+    real = pane.status
+    def status(target):
+        out = real(target)
+        if out.get("state") == "IDLE":
+            out = {"state": "IDLE", "agent_type": "generic",
+                   "reason": f"agent footer is idle; current command is {command!r}"}
+        return out
+    pane.status = status
+    sup._status = status
+    _run(sup, clock, 6)
+    task = sup.get(started["task"]["task_id"], refresh=False)["task"]
+    assert task["state"] != "BLOCKED", task["reason"]
+    assert len(pane.sent) == 2
+
+
+@pytest.mark.parametrize("observed, expected", [
+    ({"state": "IDLE", "current_command": "bash"}, True),
+    ({"state": "IDLE", "reason": "shell prompt is back"}, True),
+    ({"state": "IDLE", "reason": "idle; current command is 'zsh'"}, True),
+    ({"state": "IDLE", "agent_type": "generic", "reason": "idle; current command is 'node'"}, False),
+    ({"state": "IDLE", "agent_type": "claude", "current_command": "bash"}, False),
+])
+def test_pane_is_plain_shell_needs_positive_shell_evidence(observed, expected):
+    from terminal_mcp.direct_task import pane_is_plain_shell
+    assert pane_is_plain_shell(observed) is expected
