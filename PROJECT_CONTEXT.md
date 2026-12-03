@@ -1,3 +1,7 @@
+## 2026-12-03: flaky `test_redaction_before_persistence` (branch `fix/test-redaction-flake-20261203`, test-only)
+
+- Cause: the test slept a fixed 0.3 s after starting `bash -lc 'printf …'`, and the supervisor's first poll emits a state event even for a blank pane. When the login shell started late, the event preview was `''`, giving `assert '<REDACTED>' in ''`. Delaying the printf by 0.5 s reproduces the exact error every time.
+- Fix: `_wait_for_pane_text()` in `tests/test_supervisor.py` polls `capture-pane` (≤10 s) for the prompt before polling. No product change. Other `time.sleep(0.3)` tmux tests have the same shape but have not been seen to flake.
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.
