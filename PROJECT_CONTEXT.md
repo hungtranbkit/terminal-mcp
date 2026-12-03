@@ -17,7 +17,13 @@
   - `tests/test_codex_direct_dispatch.py` 29/29, of which 7 new tests are RED on `e48a325`.
   - New controller tests are RED pre-fix.
   - 36 related suites: 1155 passed, 0 failed.
-- **Next:** merge #158, then this. Release it with the next HP packet revision; HP is still on 591b411, and #152 also awaits release.
+- **Review fixes (`724b8af`):** PREFLIGHT→SEND is a compare-and-swap from the call's own record; keyless starts write no pre-probe rows. The independent review found nothing else important.
+- **Staging canary** (Dell loopback, dedicated tmux socket `tmcp-canary-pb`, 3 s cold-read and NODE_UNREACHABLE injection; scripts in `~/.cache/terminal-mcp/staging-probe164-20261203/`):
+  - main: 2/10 started on the first try, and the same-key retry also failed;
+  - #158: 8/10;
+  - this PR: 10/10, 0 duplicate submits.
+- **Final regression:** 1157 passed across 36 suites.
+- **Next:** merge #158, then this. Release it with the next HP packet revision; HP is still on 591b411, and #152 also awaits release. After release, run the five-node canary described in the PR #164 comment.
 
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
