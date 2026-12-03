@@ -1,3 +1,30 @@
+## 2026-12-03: P0 release state (start STATUS_PROBE_TIMEOUT + lifecycle). Merged in part, NOT deployed
+
+- **Merged:** #158 (`5af5c0a`). **Open and mergeable, CI green on final heads:** #164 `905a73d` (6/6), #163 `a01ea4d` (2/2, after a macOS rerun), #165 `1bac197` (2/2), #166 `583436e` (tests only, no workflow), and this PR #161 (docs).
+- **Merge order:** #164, #163, #165, #166, #161. After #164, the next three conflict **only** in `PROJECT_CONTEXT.md`; keep both sections. Code merges cleanly (simulated).
+- **Candidate:** `a271ccad` (branch `integration/p0-candidate-20261203`, no PR). Runtime `terminal_mcp/` is `a096a9c7`.
+  - Integrated full suite: 9971 passed; the 42 failures are identical on main `1c36944` (red baseline).
+  - Affected suites on the candidate: 446 passed.
+  - Staging canary: 10/10 (main 2/10).
+- **HP packet r6:** Dell `~/.local/state/terminal-mcp/issue128-controller-p0-a271ccad-packet-r6-20261203/`, manifest sha256 `e82854f3…`, 50 packet tests. Never push it here, because it holds HP baselines.
+  - The gate binds on runtime identity: final main `terminal_mcp/` must equal `a096a9c7`.
+  - It also needs a distinct-account APPROVED review on the final heads of #158, #164, #163 and #165.
+  - Rollback: remove the `z…z-p0-a271ccad.conf` drop-in, which restores `591b411`.
+  - HP baselines were re-verified read-only on 12-03 and are unchanged.
+- **Blockers (owner):**
+  - the merges (the agent's `gh pr merge` was refused by its permission policy);
+  - the distinct-account reviews;
+  - macbook/nec1 node-agent kits plus their owners' ACKs;
+  - the #128 ACKs naming the manifest, with a ≤10-min window.
+- **Second-node canary (M910, uid 1000, isolated venv, socket and port; 2026-12-03):** candidate `a271cca` started 10/10 on the first try; main `1c36944` started 0/10 (8 STATUS_PROBE_TIMEOUT); 0 duplicate submits. PF #130 shell canary on M910: 22/22.
+- **HP side canary was deliberately not run:** swap is exhausted and MemAvailable is 1.65 GiB, against the packet floor of 1 GiB. **MacBook** is not reachable from Dell; no access was granted.
+- **Formal reviews:** the only collaborator is the author, and there is no CODEOWNERS file, so a distinct-account review cannot be requested through any workflow. The owner must add or name a second reviewer account.
+- **Release prep, final (#128 comment 7384181317):**
+  - Packet r6 integrity is OK; rollback reviewed.
+  - Node compat, probed without tokens: dell-linux and m910 have `/v1/resolve-cwd` (401); **macbook and nec1 do not (404)**, so kits r2/r3 must run first.
+  - HP RAM is marginal (MemAvailable 1.38 GiB, swap full). Safe reclaim of about 2.7 GB awaits owner approval: stale `/tmp` tmpfs (~2.3 GB), orphan Oct test/dev servers, and the Nov 9 ssh-canary unit. Idle owner Codex sessions (8.2 GB) are an owner decision only.
+  - The comment also has proposed ACK wording for b03/b04/m910/release_lane and the macbook/nec1 owners.
+- **Production is not fixed until the five-node live canary in the packet README passes.**
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.
