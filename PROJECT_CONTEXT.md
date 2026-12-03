@@ -1,3 +1,10 @@
+## 2026-12-03: queued shell task exit status (branch `fix/queue-shell-exit-status-20261203`, PR #163, not deployed)
+
+- `terminal_mcp/queue_engine.py` `_check_completion` (VERIFYING) now calls `shell_dispatch.parse_shell_exit` for `execution_mode=shell` tasks after the completion-marker check. A non-zero `###TERMINAL_MCP_SHELL_EXIT … rc=N###` bound to this task's id, attempt and `verification_nonce` moves the task to FAILED with `last_error="SHELL_EXIT_NONZERO: rc=N"` (the long-task watch also becomes FAILED). Before this, the marker had no reader and the task waited in VERIFYING until timeout (audit finding 3 in #161, `docs/NATIVE_SHELL_MODE_AUDIT.md`).
+- Invariants kept: no guard, permission or coordinator change. The too-short-prompt pause still applies: test scripts are realistic commands, never `false`. Agent tasks are never judged by this marker.
+- Verified on Dell: the new tests in `tests/test_queue_engine.py` run the dispatched line in a real bash; 12/12 shell tests pass, and the 3 non-zero cases fail on unpatched main. 15 related queue/dispatch test files: 407 passed. The full suite was not run (slow, and already red at HEAD on unrelated tests).
+- Next: owner review and merge, then the HP controller release. `queue_engine.py` is also touched by open PRs #137/#139/#154/#158, so rebase whichever lands later. Related: ProjectFlow PR #130 (native Shell mode; Dell canary 22/22).
+
 ## 2026-12-02 — iPhone native paste/input box for Web Terminal (branch `fix/webterm-mobile-input-main-20261202`)
 - Why it was missing in production: the Nov 29 implementation (PR #146, head `0e0721b`) and its integrated candidate #147 were never merged. HP still serves release `591b411`, which has no `#mobileInput`. #135 is the older pinned SSH-Web release candidate.
 - This branch: #146's 4 commits rebased onto main `8bb8bbd` without conflicts, plus a separate **Gửi** (send without Enter) next to **Gửi + Enter**. Both share `submitDraft()`, the `{type:"input",id,data}` acked frame and the 64 KiB limit.
