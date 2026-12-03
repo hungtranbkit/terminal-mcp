@@ -861,12 +861,19 @@ Direct dispatch (`create_session` -> `send`/`send_wait`) leaves no queue row, so
 - **Draft PR #162** (head ece31f3). Not merged, not deployed.
 - **Branch and code:**
   - Branch `feat/dot-attention-mail-pilot-20261203`, worktree `~/workspace/.worktrees/tmcp-dot-mail-pilot-20261203` (Dell).
-  - Code: `terminal_mcp/dot_attention.py`, with CLI commands `tick|scan|deliver|status|inbox|run`.
-  - Scripts: `scripts/dot_mock_smtp.py`, `scripts/dot_pilot_acceptance.py`.
+  - Code: `terminal_mcp/dot_attention.py`, with CLI commands `tick|scan|deliver|status|inbox|run|confirm`.
+  - Scripts: `scripts/dot_mock_smtp.py`, `scripts/dot_pilot_acceptance.py`, `scripts/dot_synthetic_event.py`.
   - Docs: `docs/DOT_ATTENTION_MAIL_PILOT.md`.
 - **Tests:** 43/43 passed on Dell and on HP. The HP acceptance run passed 20/20.
   - HP evidence: `~/.cache/tmcp-dot-pilot-20261203/acceptance-20261203T123343/evidence.json` (the HP user's home).
   - The live read-only watch on HP's real stores found 0 attention items, sent 0 mails, and each scan took ≤2.5 ms.
 - **Status:** no real mail has been sent, because neither host has a verified sender. Dot's receipt has not been observed. Not deployed, no timer.
-- **Next:** the owner installs a sender credential file on HP and confirms the admin inbox, then the one test mail is sent per the doc.
+- **Delivery-safety hardening (NEC1, 2026-12-03):** branch `agent/claude/dot-pr162-hardening`, on top of `c9fca431`.
+  - Claim and budget are now one atomic transaction, so concurrent workers cannot send an event twice or overrun the budget.
+  - An ambiguous result after SMTP accept (or a crash mid-send) becomes `UNCERTAIN`, which is never auto-retried and is settled by an operator with `confirm`. Only a confirmed not-sent failure is retried.
+  - Mail text is template-only; free approval summaries are no longer forwarded.
+  - `event_id` is the receivers' dedup key; there is no exactly-once promise.
+  - Results: 66 tests passed and the CLI acceptance passed 27/27. The regressions fail on `c9fca431`.
+  - Gap recorded: `terminal_turn` has no inbox action, so ChatGPT cannot poll the inbox yet. The doc was fixed; no endpoint was opened.
+- **Next:** the owner installs a sender credential file on HP and confirms the admin inbox. Then exactly one synthetic event is sent, per the runbook in the doc.
 - **P0 seen (not ours):** HP root disk is 96% used (11G free), and `terminal-mcp-fleet-doctor.service` has failed.
