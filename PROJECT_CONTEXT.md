@@ -25,6 +25,12 @@
 - **Final regression:** 1157 passed across 36 suites.
 - **Next:** merge #158, then this. Release it with the next HP packet revision; HP is still on 591b411, and #152 also awaits release. After release, run the five-node canary described in the PR #164 comment.
 
+## 2026-12-03: queued shell task exit status (branch `fix/queue-shell-exit-status-20261203`, PR #163, not deployed)
+
+- `terminal_mcp/queue_engine.py` `_check_completion` (VERIFYING) now calls `shell_dispatch.parse_shell_exit` for `execution_mode=shell` tasks after the completion-marker check. A non-zero `###TERMINAL_MCP_SHELL_EXIT … rc=N###` bound to this task's id, attempt and `verification_nonce` moves the task to FAILED with `last_error="SHELL_EXIT_NONZERO: rc=N"` (the long-task watch also becomes FAILED). Before this, the marker had no reader and the task waited in VERIFYING until timeout (audit finding 3 in #161, `docs/NATIVE_SHELL_MODE_AUDIT.md`).
+- Invariants kept: no guard, permission or coordinator change. The too-short-prompt pause still applies: test scripts are realistic commands, never `false`. Agent tasks are never judged by this marker.
+- Verified on Dell: the new tests in `tests/test_queue_engine.py` run the dispatched line in a real bash; 12/12 shell tests pass, and the 3 non-zero cases fail on unpatched main. 15 related queue/dispatch test files: 407 passed. The full suite was not run (slow, and already red at HEAD on unrelated tests).
+- Next: owner review and merge, then the HP controller release. `queue_engine.py` is also touched by open PRs #137/#139/#154/#158, so rebase whichever lands later. Related: ProjectFlow PR #130 (native Shell mode; Dell canary 22/22).
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.
