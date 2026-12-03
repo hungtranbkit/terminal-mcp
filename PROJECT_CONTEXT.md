@@ -1,3 +1,23 @@
+## 2026-12-03: P0 release state (start STATUS_PROBE_TIMEOUT + lifecycle). Merged in part, NOT deployed
+
+- **Merged:** #158 (`5af5c0a`). **Open and mergeable, CI green on final heads:** #164 `905a73d` (6/6), #163 `a01ea4d` (2/2, after a macOS rerun), #165 `1bac197` (2/2), #166 `583436e` (tests only, no workflow), and this PR #161 (docs).
+- **Merge order:** #164, #163, #165, #166, #161. After #164, the next three conflict **only** in `PROJECT_CONTEXT.md`; keep both sections. Code merges cleanly (simulated).
+- **Candidate:** `a271ccad` (branch `integration/p0-candidate-20261203`, no PR). Runtime `terminal_mcp/` is `a096a9c7`.
+  - Integrated full suite: 9971 passed; the 42 failures are identical on main `1c36944` (red baseline).
+  - Affected suites on the candidate: 446 passed.
+  - Staging canary: 10/10 (main 2/10).
+- **HP packet r6:** Dell `~/.local/state/terminal-mcp/issue128-controller-p0-a271ccad-packet-r6-20261203/`, manifest sha256 `e82854f3…`, 50 packet tests. Never push it here, because it holds HP baselines.
+  - The gate binds on runtime identity: final main `terminal_mcp/` must equal `a096a9c7`.
+  - It also needs a distinct-account APPROVED review on the final heads of #158, #164, #163 and #165.
+  - Rollback: remove the `z…z-p0-a271ccad.conf` drop-in, which restores `591b411`.
+  - HP baselines were re-verified read-only on 12-03 and are unchanged.
+- **Blockers (owner):**
+  - the merges (the agent's `gh pr merge` was refused by its permission policy);
+  - the distinct-account reviews;
+  - macbook/nec1 node-agent kits plus their owners' ACKs;
+  - the #128 ACKs naming the manifest, with a ≤10-min window.
+- **Production is not fixed until the five-node live canary in the packet README passes.**
+
 ## 2026-12-02 — iPhone native paste/input box for Web Terminal (branch `fix/webterm-mobile-input-main-20261202`)
 - Why it was missing in production: the Nov 29 implementation (PR #146, head `0e0721b`) and its integrated candidate #147 were never merged. HP still serves release `591b411`, which has no `#mobileInput`. #135 is the older pinned SSH-Web release candidate.
 - This branch: #146's 4 commits rebased onto main `8bb8bbd` without conflicts, plus a separate **Gửi** (send without Enter) next to **Gửi + Enter**. Both share `submitDraft()`, the `{type:"input",id,data}` acked frame and the 64 KiB limit.
