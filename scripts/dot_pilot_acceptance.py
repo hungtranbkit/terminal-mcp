@@ -16,6 +16,7 @@ import argparse
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -165,7 +166,6 @@ def main() -> int:
         check("failure_recorded_class_only",
               any(r["last_error"] == "SMTPDataError" for r in status))
         # backoff: rewind the row's next_attempt_at instead of sleeping 30 s
-        import sqlite3
         db = sqlite3.connect(root / "state-smtp" / "dot_attention.db")
         db.execute("UPDATE dot_outbox SET next_attempt_at = 0 WHERE status = 'PENDING'")
         db.commit()
@@ -183,6 +183,68 @@ def main() -> int:
     check("smtp_budget_caps_sends", all(r["status"] in ("SENT", "BUDGET_EXHAUSTED") for r in final)
           and len(sent_ids) == 1, [(r["event_id"], r["status"]) for r in final])
     check("smtp_retry_progressed", bool(retried["sent"]) or bool(failed["delivery"]["sent"]))
+
+    # 7. two concurrent CLI workers (separate processes), budget 1, two due
+    #    events: exactly one receipt; the other event is BUDGET_EXHAUSTED.
+    mock2 = load_mock().MockSmtpServer(root / "mock-smtp-race").start()
+    try:
+        race_cfg = config(root / "dot-race.json", sink="smtp", smtp_host="127.0.0.1",
+                          smtp_port=mock2.port, smtp_starttls=False, send_budget=1,
+                          state_dir=str(root / "state-race"))
+        cli("scan", race_cfg)
+        procs = [subprocess.Popen(
+            [sys.executable, "-m", "terminal_mcp.dot_attention", "deliver", "--config",
+             str(race_cfg), "--direct-task-db", str(stores / "direct_tasks.db"),
+             "--work-db", str(stores / "work.db")], cwd=REPO, stdout=subprocess.PIPE,
+            text=True, env={**os.environ, "PYTHONPATH": str(REPO)}) for _ in range(4)]
+        race_out = [json.loads(proc.communicate(timeout=60)[0] or "{}") for proc in procs]
+        calls.append({"command": "deliver x4 concurrent", "out": race_out})
+        race_rows = cli("status", race_cfg)["outbox"]
+    finally:
+        mock2.shutdown()
+        mock2.server_close()
+    race_receipts = (root / "mock-smtp-race" / "receipts.jsonl").read_text().splitlines() \
+        if (root / "mock-smtp-race" / "receipts.jsonl").exists() else []
+    check("concurrent_cli_workers_one_receipt", len(race_receipts) == 1, len(race_receipts))
+    check("concurrent_cli_budget_held",
+          sorted(r["status"] for r in race_rows) == ["BUDGET_EXHAUSTED", "SENT"],
+          [r["status"] for r in race_rows])
+
+    # 8. accepted but no reply (connection dropped after DATA): UNCERTAIN,
+    #    never retried; operator `confirm` settles it.
+    mock3 = load_mock().MockSmtpServer(root / "mock-smtp-drop", drop_after_data=1).start()
+    try:
+        drop_cfg = config(root / "dot-drop.json", sink="smtp", smtp_host="127.0.0.1",
+                          smtp_port=mock3.port, smtp_starttls=False, send_budget=2,
+                          state_dir=str(root / "state-drop"))
+        drop_first = cli("tick", drop_cfg)["delivery"]
+        db = sqlite3.connect(root / "state-drop" / "dot_attention.db")
+        db.execute("UPDATE dot_outbox SET next_attempt_at = 0")
+        db.commit()
+        db.close()
+        drop_again = [cli("deliver", drop_cfg) for _ in range(2)]
+        drop_rows = cli("status", drop_cfg)["outbox"]
+    finally:
+        mock3.shutdown()
+        mock3.server_close()
+    drop_receipts = (root / "mock-smtp-drop" / "receipts.jsonl").read_text().splitlines()
+    uncertain_ids = [r["event_id"] for r in drop_rows if r["status"] == "UNCERTAIN"]
+    check("ambiguous_after_accept_is_uncertain", len(drop_first["uncertain"]) == 1
+          and all(not d["sent"] and not d["failed"] for d in drop_again), drop_first)
+    drop_event_ids = [json.loads(line)["event_id"] for line in drop_receipts]
+    check("ambiguous_not_retried_one_receipt_per_event",
+          len(drop_event_ids) == len(set(drop_event_ids)) and uncertain_ids
+          and drop_event_ids.count(uncertain_ids[0]) == 1, drop_event_ids)
+    confirm_bad = cli("confirm", drop_cfg)
+    check("confirm_requires_arguments", confirm_bad.get("status") == "USAGE_ERROR")
+    confirmed = cli("confirm", drop_cfg, "--event-id", uncertain_ids[0] if uncertain_ids else "x",
+                    "--outcome", "sent")
+    check("confirm_settles_uncertain", confirmed.get("result") == "SENT", confirmed)
+
+    # 9. template-only text: the requester's free summary never reaches mail/inbox
+    tmpl_blob = "".join(p.read_text(errors="replace") for p in emls)
+    check("free_summary_not_forwarded", "Codex login needed" not in tmpl_blob
+          and "Codex login needed" not in json.dumps(full))
 
     evidence = {"node": args.node, "session": SESSION, "root": str(root),
                 "event_ids": {"fake_sink": event_ids, "reentry": reentry["created"],

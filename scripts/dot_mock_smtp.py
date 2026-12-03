@@ -4,7 +4,10 @@ Listens on 127.0.0.1 only, accepts plain SMTP (no AUTH, no relay) and
 writes each received message to ``<dir>/<n>.eml`` plus a JSON line in
 ``<dir>/receipts.jsonl`` (envelope from/to, Message-ID, size). It never
 forwards anything. ``--fail-first N`` answers the first N DATA commands
-with 451 to exercise the outbox retry path.
+with 451 to exercise the outbox retry path. ``--drop-after-data N`` stores
+the first N messages and then closes the connection WITHOUT replying (the
+"accepted, but the client never heard back" case the outbox must treat as
+UNCERTAIN, not retry).
 
     python scripts/dot_mock_smtp.py --port 2525 --dir /path/to/mock-inbox
 """
@@ -66,6 +69,11 @@ class _Handler(socketserver.StreamRequestHandler):
                                              "message_id": message.get("Message-ID"),
                                              "event_id": message.get("X-TMCP-Event-Id"),
                                              "bytes": len(data)}) + "\n")
+                with server.lock:
+                    drop = server.dropped < server.drop_after_data
+                    server.dropped += drop
+                if drop:
+                    return  # stored, but no reply: the client cannot know
                 self._reply(f"250 OK queued as mock-{number}")
             elif verb == "RSET":
                 mail_from, rcpt = None, []
@@ -83,11 +91,14 @@ class MockSmtpServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, directory: str | Path, port: int = 0, fail_first: int = 0) -> None:
+    def __init__(self, directory: str | Path, port: int = 0, fail_first: int = 0,
+                 drop_after_data: int = 0) -> None:
         super().__init__(("127.0.0.1", port), _Handler)
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.fail_first = fail_first
+        self.drop_after_data = drop_after_data
+        self.dropped = 0
         self.data_commands = 0
         self.count = 0
         self.lock = threading.Lock()
@@ -106,8 +117,9 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=2525)
     parser.add_argument("--dir", required=True)
     parser.add_argument("--fail-first", type=int, default=0)
+    parser.add_argument("--drop-after-data", type=int, default=0)
     args = parser.parse_args()
-    server = MockSmtpServer(args.dir, args.port, args.fail_first)
+    server = MockSmtpServer(args.dir, args.port, args.fail_first, args.drop_after_data)
     print(json.dumps({"listening": f"127.0.0.1:{server.port}", "dir": args.dir}), flush=True)
     server.serve_forever()
 

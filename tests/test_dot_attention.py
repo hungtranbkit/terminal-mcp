@@ -236,7 +236,8 @@ class FlakySink:
     def deliver(self, event_id, message):
         self.calls += 1
         if self.calls <= self.failures:
-            raise ConnectionError("sink down")
+            # A sink reports "confirmed not sent" explicitly; only that is retried.
+            raise dot.DeliveryNotSent("ConnectionError")
         self.inner.deliver(event_id, message)
 
 

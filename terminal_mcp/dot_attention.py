@@ -4,9 +4,9 @@ WHAT IT DOES
 
 Watches the stores Terminal MCP already keeps and, for ONE allowlisted test
 session, turns a trustworthy "a human is needed" transition into one short,
-filtered mail in a durable outbox. The pilot delivers ONLY to a local fake
-mail sink (one ``.eml`` file per event). It has no SMTP code, so the pilot
-cannot send real email or open a public endpoint.
+filtered mail in a durable outbox. Default OFF. Sinks: a local fake mail
+sink (one ``.eml`` file per event), or SMTP with STARTTLS and a hard
+``send_budget`` (default 1). It never opens an endpoint of any kind.
 
 WHERE EVENTS COME FROM -- structured stores, never the terminal tail
 
@@ -46,6 +46,27 @@ configured controller host. It is validated (https, exact host, allowlisted
 path, no userinfo/query/port) and dropped when invalid. Links found in store
 text are never forwarded. The mail asks a human to act in the official UI. It
 approves nothing, asks for no secret and grants nothing.
+
+DELIVERY: at most once per event, never "exactly once"
+
+SMTP cannot promise exactly-once, so the outbox does not try to. A worker
+CLAIMS one row in a single ``BEGIN IMMEDIATE`` transaction: it checks that
+the row is still PENDING, unresolved and due, and checks the send budget
+(SENT + SENDING + UNCERTAIN rows count against it), then moves the row to
+SENDING with a claim token. Two workers therefore can never send the same
+event, and the budget cannot be overrun. After the send:
+
+* accepted (250 to the end of DATA) -> SENT;
+* confirmed NOT sent (a refusal before DATA, or a negative reply to DATA) ->
+  back to PENDING with backoff, at most MAX_ATTEMPTS, then DEAD;
+* anything else (timeout or disconnect during DATA, an unknown error, or a
+  crash that leaves the row SENDING past CLAIM_LEASE_SECONDS) -> UNCERTAIN.
+  UNCERTAIN is never retried automatically: the mail may already be in the
+  inbox. An operator checks the inbox for the event's ``X-TMCP-Event-Id``
+  and runs ``confirm --outcome sent|not_sent``.
+
+The receiver must still deduplicate on ``event_id`` (``X-TMCP-Event-Id`` and
+``Message-ID``): it is the only dedup key across the whole chain.
 """
 from __future__ import annotations
 
@@ -93,6 +114,27 @@ MAX_ATTEMPTS = 5
 BASE_BACKOFF_SECONDS = 30.0
 MAX_BACKOFF_SECONDS = 900.0
 SUMMARY_CHARS = 160
+#: A SENDING row whose claim is older than this is assumed to have crashed
+#: mid-send. It becomes UNCERTAIN (never silently retried). Far above
+#: SMTP_TIMEOUT_SECONDS so a live send cannot be expired.
+CLAIM_LEASE_SECONDS = 300.0
+SMTP_TIMEOUT_SECONDS = 20
+#: Mail and inbox text comes from these fixed templates only. Free text from
+#: a store (an approval summary, an agent's reason) is never forwarded.
+STATE_TEMPLATES = {
+    NEEDS_INPUT: ("The session is waiting for a person to answer its prompt or dialog.",
+                  "Open the session in Terminal MCP and answer it there."),
+    NEEDS_ADMIN_APPROVAL: ("A task is waiting for an admin decision on its gate.",
+                           "Review and decide the gate in the Work page."),
+    NEEDS_ADMIN_ACTION: ("A task needs an admin to do something themselves "
+                         "(for example sign in) before it can continue.",
+                         "Do the action yourself, then decide the gate in the Work page."),
+}
+#: Approval kinds that are forwarded as-is as the reason code. Any other kind
+#: (agents choose kinds freely) is forwarded as "other".
+KNOWN_APPROVAL_KINDS = frozenset({"deploy", "merge", "release", "push", "restart", "delete",
+                                  "migration", "review", "spend", "external_send",
+                                  "scope_change", "publish"})
 _KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _ID = re.compile(r"^[A-Za-z0-9_.:\-]{1,80}$")
 _NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
@@ -111,7 +153,7 @@ class ConfigError(ValueError):
 # -- config --------------------------------------------------------------------
 @dataclass(frozen=True)
 class DotMailConfig:
-    """Pilot config. Default OFF. ``sink`` can only be ``fake``."""
+    """Pilot config. Default OFF. ``sink`` is ``fake`` or ``smtp``."""
 
     enabled: bool = False
     node: str = ""
@@ -293,9 +335,14 @@ def direct_task_attention(path: Path, config: DotMailConfig) -> list[Attention]:
         found.append(Attention(
             source="direct_task", source_id=row["task_id"], state=NEEDS_INPUT,
             reason_code=row["wait_reason"], task_id=row["task_id"], node=node, session=session,
-            summary="The session is waiting for a person to answer its prompt or dialog.",
-            action="Open the session in Terminal MCP and answer it there."))
+            summary=STATE_TEMPLATES[NEEDS_INPUT][0], action=STATE_TEMPLATES[NEEDS_INPUT][1]))
     return found
+
+
+def reason_code_for_kind(kind: str) -> str:
+    if kind in ADMIN_ACTION_KINDS or kind in KNOWN_APPROVAL_KINDS:
+        return kind
+    return "other"
 
 
 def work_approval_attention(path: Path, config: DotMailConfig) -> list[Attention]:
@@ -319,16 +366,17 @@ def work_approval_attention(path: Path, config: DotMailConfig) -> list[Attention
         if not _in_scope(config, node, session):
             continue
         kind = str(row["kind"] or "").strip().lower()
-        if not _KIND.match(kind) or not _ID.match(row["approval_id"] or ""):
+        task_id = str(row["work_task_id"] or row["work_id"] or "")
+        if (not _KIND.match(kind) or not _ID.match(row["approval_id"] or "")
+                or not _ID.match(task_id) or not _ID.match(str(row["work_id"] or ""))):
             continue
-        admin_action = kind in ADMIN_ACTION_KINDS
+        state = NEEDS_ADMIN_ACTION if kind in ADMIN_ACTION_KINDS else NEEDS_ADMIN_APPROVAL
+        summary, action = STATE_TEMPLATES[state]
+        # row["summary"] is free text written by the requester: never forwarded.
         found.append(Attention(
-            source="work_approval", source_id=row["approval_id"],
-            state=NEEDS_ADMIN_ACTION if admin_action else NEEDS_ADMIN_APPROVAL,
-            reason_code=kind, task_id=str(row["work_task_id"] or row["work_id"]),
-            node=node, session=session, summary=filter_text(row["summary"]),
-            action=("Do the action yourself, then decide the gate in the Work page."
-                    if admin_action else "Review and decide the gate in the Work page."),
+            source="work_approval", source_id=row["approval_id"], state=state,
+            reason_code=reason_code_for_kind(kind), task_id=task_id,
+            node=node, session=session, summary=summary, action=action,
             link=official_link(config.controller_host), work_id=row["work_id"]))
     return found
 
@@ -339,13 +387,28 @@ def event_id_for(attention: Attention, seq: int) -> str:
     return "dot_" + hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
-#: Outbox statuses. PENDING -> SENT | DEAD | RESOLVED_BEFORE_SEND | BUDGET_EXHAUSTED.
+#: Outbox statuses. PENDING -> SENDING (claimed) -> SENT | PENDING (confirmed
+#: not sent, retried) | DEAD | UNCERTAIN (maybe sent: never auto-retried).
+#: PENDING -> RESOLVED_BEFORE_SEND | BUDGET_EXHAUSTED.
 #: INBOX_ONLY rows (watch_all, outside the allowlist) are never mailed.
-PENDING, SENT, DEAD = "PENDING", "SENT", "DEAD"
+PENDING, SENDING, SENT, DEAD, UNCERTAIN = "PENDING", "SENDING", "SENT", "DEAD", "UNCERTAIN"
 RESOLVED_BEFORE_SEND, BUDGET_EXHAUSTED, INBOX_ONLY = (
     "RESOLVED_BEFORE_SEND", "BUDGET_EXHAUSTED", "INBOX_ONLY")
+#: Rows that use up send budget: a SENDING or UNCERTAIN mail may have arrived.
+_BUDGET_STATUSES = (SENT, SENDING, UNCERTAIN)
 _OUTBOX_ADDED = (("priority", "TEXT NOT NULL DEFAULT 'P2'"), ("resolved_at", "REAL"),
-                 ("node", "TEXT"), ("session", "TEXT"), ("transport", "TEXT"))
+                 ("node", "TEXT"), ("session", "TEXT"), ("transport", "TEXT"),
+                 ("claim_token", "TEXT"), ("claimed_at", "REAL"))
+
+
+class DeliveryNotSent(Exception):
+    """Raised by a sink only when the message was CONFIRMED not accepted
+    (refused before DATA, or a negative reply to DATA). Only this is retried.
+    ``cause`` is an error class name, never a server message."""
+
+    def __init__(self, cause: str) -> None:
+        super().__init__(cause)
+        self.cause = cause
 _EPISODE_ADDED = (("event_id", "TEXT"), ("opened_at", "REAL"), ("resolved_at", "REAL"))
 
 
@@ -439,39 +502,123 @@ class Outbox:
         return {"created": created, "resolved": resolved}
 
     def due(self, limit: int = MAX_DELIVERIES_PER_TICK) -> list[sqlite3.Row]:
+        """Read-only view of what is due. Delivery never uses it: see claim()."""
         with self._connection() as connection:
             return connection.execute(
                 "SELECT * FROM dot_outbox WHERE status = ? AND next_attempt_at <= ? "
-                "ORDER BY priority, created_at LIMIT ?", (PENDING, self.clock(), limit)).fetchall()
+                "AND resolved_at IS NULL ORDER BY priority, created_at LIMIT ?",
+                (PENDING, self.clock(), limit)).fetchall()
 
-    def mark_sent(self, event_id: str, transport: str) -> None:
-        with self._connection() as connection:
-            connection.execute("UPDATE dot_outbox SET status = ?, sent_at = ?, transport = ?, "
-                               "attempts = attempts + 1 WHERE event_id = ?",
-                               (SENT, self.clock(), transport, event_id))
+    def claim(self, transport: str, budget: int | None) -> dict[str, Any] | None:
+        """Atomically take the next due event for delivery, or None.
 
-    def mark_failed(self, event_id: str, error: str) -> str:
+        In one write transaction: expire stale SENDING claims to UNCERTAIN,
+        pick the next PENDING, unresolved, due row, check the budget, and
+        move the row to SENDING with a fresh claim token. Returns
+        ``{"event_id", "payload", "token"}``, or ``{"event_id",
+        "budget_exhausted": True}`` when the budget refused it."""
+        now = self.clock()
+        token = os.urandom(12).hex()
         with self._connection() as connection:
-            row = connection.execute("SELECT attempts FROM dot_outbox WHERE event_id = ?",
-                                     (event_id,)).fetchone()
-            attempts = (row["attempts"] if row else 0) + 1
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE dot_outbox SET status = ?, last_error = 'LEASE_EXPIRED' "
+                "WHERE status = ? AND claimed_at < ?",
+                (UNCERTAIN, SENDING, now - CLAIM_LEASE_SECONDS))
+            row = connection.execute(
+                "SELECT event_id, payload FROM dot_outbox WHERE status = ? AND next_attempt_at <= ? "
+                "AND resolved_at IS NULL ORDER BY priority, created_at LIMIT 1",
+                (PENDING, now)).fetchone()
+            if row is None:
+                return None
+            if budget is not None:
+                used = connection.execute(
+                    f"SELECT COUNT(*) FROM dot_outbox WHERE transport = ? AND status IN "
+                    f"({','.join('?' * len(_BUDGET_STATUSES))})",
+                    (transport, *_BUDGET_STATUSES)).fetchone()[0]
+                if used >= budget:
+                    connection.execute("UPDATE dot_outbox SET status = ? WHERE event_id = ?",
+                                       (BUDGET_EXHAUSTED, row["event_id"]))
+                    return {"event_id": row["event_id"], "budget_exhausted": True}
+            cursor = connection.execute(
+                "UPDATE dot_outbox SET status = ?, claim_token = ?, claimed_at = ?, "
+                "transport = ?, attempts = attempts + 1 WHERE event_id = ? AND status = ?",
+                (SENDING, token, now, transport, row["event_id"], PENDING))
+            if cursor.rowcount != 1:  # pragma: no cover - guarded by BEGIN IMMEDIATE
+                return None
+            return {"event_id": row["event_id"], "payload": row["payload"], "token": token}
+
+    def complete(self, event_id: str, token: str) -> bool:
+        """The server accepted the message. Also settles a claim whose lease
+        had expired meanwhile (UNCERTAIN), because acceptance is now known."""
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE dot_outbox SET status = ?, sent_at = ?, claim_token = NULL "
+                "WHERE event_id = ? AND claim_token = ? AND status IN (?, ?)",
+                (SENT, self.clock(), event_id, token, SENDING, UNCERTAIN))
+            return cursor.rowcount == 1
+
+    def release_not_sent(self, event_id: str, token: str, cause: str) -> str | None:
+        """Confirmed not sent: retry later with backoff, or DEAD when out of
+        attempts. Only the holder of the claim may release it."""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT attempts FROM dot_outbox WHERE event_id = ? AND claim_token = ? "
+                "AND status = ?", (event_id, token, SENDING)).fetchone()
+            if row is None:
+                return None
+            attempts = row["attempts"]
             status = DEAD if attempts >= MAX_ATTEMPTS else PENDING
             delay = min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** (attempts - 1)))
             connection.execute(
-                "UPDATE dot_outbox SET attempts = ?, status = ?, next_attempt_at = ?, "
-                "last_error = ? WHERE event_id = ?",
-                (attempts, status, self.clock() + delay, error[:80], event_id))
-        return status
+                "UPDATE dot_outbox SET status = ?, next_attempt_at = ?, last_error = ?, "
+                "claim_token = NULL WHERE event_id = ?",
+                (status, self.clock() + delay, _error_code(cause), event_id))
+            return status
 
-    def mark_status(self, event_id: str, status: str) -> None:
+    def mark_uncertain(self, event_id: str, token: str, cause: str) -> str | None:
+        """The message may have been accepted. Never retried automatically."""
         with self._connection() as connection:
-            connection.execute("UPDATE dot_outbox SET status = ? WHERE event_id = ?",
-                               (status, event_id))
+            cursor = connection.execute(
+                "UPDATE dot_outbox SET status = ?, last_error = ?, claim_token = NULL "
+                "WHERE event_id = ? AND claim_token = ? AND status = ?",
+                (UNCERTAIN, _error_code(cause), event_id, token, SENDING))
+            return UNCERTAIN if cursor.rowcount == 1 else None
+
+    def confirm(self, event_id: str, outcome: str) -> str:
+        """Operator settles an UNCERTAIN event after checking the inbox for
+        its X-TMCP-Event-Id: ``sent`` -> SENT; ``not_sent`` -> PENDING
+        (or RESOLVED_BEFORE_SEND / DEAD). Any other row is refused."""
+        if outcome not in ("sent", "not_sent"):
+            raise ValueError("outcome must be sent or not_sent")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT status, attempts, resolved_at FROM dot_outbox "
+                                     "WHERE event_id = ?", (event_id,)).fetchone()
+            if row is None or row["status"] != UNCERTAIN:
+                return "NOT_UNCERTAIN"
+            if outcome == "sent":
+                status = SENT
+            elif row["resolved_at"] is not None:
+                status = RESOLVED_BEFORE_SEND
+            else:
+                status = DEAD if row["attempts"] >= MAX_ATTEMPTS else PENDING
+            connection.execute(
+                "UPDATE dot_outbox SET status = ?, next_attempt_at = ?, "
+                "sent_at = CASE WHEN ? = 'SENT' THEN ? ELSE sent_at END WHERE event_id = ?",
+                (status, self.clock(), status, self.clock(), event_id))
+            return status
 
     def sent_count(self, transport: str) -> int:
         with self._connection() as connection:
             return connection.execute("SELECT COUNT(*) FROM dot_outbox WHERE status = ? AND "
                                       "transport = ?", (SENT, transport)).fetchone()[0]
+
+    def counts(self) -> dict[str, int]:
+        with self._connection() as connection:
+            return {r["status"]: r["n"] for r in connection.execute(
+                "SELECT status, COUNT(*) AS n FROM dot_outbox GROUP BY status")}
 
     def set_meta(self, key: str, value: str) -> None:
         with self._connection() as connection:
@@ -514,6 +661,12 @@ class Outbox:
                 "resolved_at": row["resolved_at"],
             })
         return items
+
+
+def _error_code(cause: str) -> str:
+    """An error class name or fixed code only: never a server reply."""
+    cause = str(cause or "")
+    return cause[:80] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", cause) else "Error"
 
 
 def build_payload(attention: Attention, event_id: str, seq: int) -> dict[str, Any]:
@@ -571,17 +724,26 @@ class FakeMailSink:
         self.directory = Path(directory)
 
     def deliver(self, event_id: str, message: EmailMessage) -> None:
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        final = self.directory / f"{event_id}.eml"
-        temp = final.with_suffix(".tmp")
-        temp.write_bytes(bytes(message))
-        os.replace(temp, final)
+        try:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            final = self.directory / f"{event_id}.eml"
+            temp = final.with_suffix(".tmp")
+            temp.write_bytes(bytes(message))
+            os.replace(temp, final)  # atomic: before it, nothing was delivered
+        except OSError as exc:
+            raise DeliveryNotSent(type(exc).__name__) from None
 
 
 class SmtpSink:
     """Real SMTP delivery. The password is read from an owner-installed file
-    at send time and never stored, logged or returned. Errors propagate as
-    their class only (see Outbox.mark_failed)."""
+    at send time and never stored, logged or returned.
+
+    The send is split into its SMTP phases so a failure can be classified:
+    anything that fails before the DATA command, or a negative reply to DATA,
+    is DeliveryNotSent (safe to retry). A timeout or disconnect while the
+    message is in flight, or any unexpected error, propagates as-is and the
+    outbox records UNCERTAIN. Once DATA got 250 the message counts as sent,
+    whatever QUIT does."""
 
     name = "smtp"
 
@@ -592,16 +754,44 @@ class SmtpSink:
 
     def deliver(self, event_id: str, message: EmailMessage) -> None:
         config = self.config
-        with self.factory(config.smtp_host, config.smtp_port, timeout=20) as server:
-            if config.smtp_starttls:
-                server.starttls(context=ssl.create_default_context())
-            if config.smtp_username:
-                secret = Path(config.smtp_password_file).read_text(encoding="utf-8").strip()
-                server.login(config.smtp_username, secret)
-            refused = server.send_message(message, from_addr=config.mail_from,
-                                          to_addrs=[config.mail_to])
-            if refused:
-                raise RuntimeError("RECIPIENT_REFUSED")
+        server = None
+        try:
+            try:
+                server = self.factory(config.smtp_host, config.smtp_port,
+                                      timeout=SMTP_TIMEOUT_SECONDS)
+                if config.smtp_starttls:
+                    server.starttls(context=ssl.create_default_context())
+                if config.smtp_username:
+                    secret = Path(config.smtp_password_file).read_text(encoding="utf-8").strip()
+                    server.login(config.smtp_username, secret)
+                    del secret
+                server.ehlo_or_helo_if_needed()
+                code, _ = server.mail(config.mail_from)
+                if code != 250:
+                    raise DeliveryNotSent("SMTPSenderRefused")
+                code, _ = server.rcpt(config.mail_to)
+                if code not in (250, 251):
+                    raise DeliveryNotSent("SMTPRecipientsRefused")
+                data = message.as_bytes(policy=message.policy.clone(linesep="\r\n"))
+            except DeliveryNotSent:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- nothing was transmitted yet
+                raise DeliveryNotSent(type(exc).__name__) from None
+            try:
+                code, _ = server.data(data)
+            except smtplib.SMTPDataError:
+                # An explicit negative reply (to DATA or to the end of data):
+                # the server did not take the message.
+                raise DeliveryNotSent("SMTPDataError") from None
+            if code != 250:  # pragma: no cover - smtplib raises SMTPDataError
+                raise DeliveryNotSent("SMTPDataError")
+            # Accepted. Everything after this point is cleanup.
+        finally:
+            if server is not None:
+                with contextlib.suppress(Exception):
+                    server.quit()
+                with contextlib.suppress(Exception):
+                    server.close()
 
 
 # -- service -------------------------------------------------------------------
@@ -649,25 +839,36 @@ class DotAttention:
                 "errors": errors, "scan_ms": scan_ms}
 
     def deliver(self) -> dict[str, Any]:
+        """Deliver due events, each claimed atomically (see Outbox.claim), so
+        any number of concurrent workers send each event at most once."""
         if not self.config.enabled or self.outbox is None or self.sink is None:
             return {"status": "DISABLED"}
-        sent, failed, skipped = [], [], []
+        sent, failed, skipped, uncertain = [], [], [], []
         name = getattr(self.sink, "name", "fake")
-        for row in self.outbox.due():
-            if name == "smtp" and self.outbox.sent_count("smtp") >= self.config.send_budget:
-                self.outbox.mark_status(row["event_id"], BUDGET_EXHAUSTED)
-                skipped.append(row["event_id"])
+        budget = self.config.send_budget if name == "smtp" else None
+        for _ in range(MAX_DELIVERIES_PER_TICK):
+            claim = self.outbox.claim(name, budget)
+            if claim is None:
+                break
+            event_id = claim["event_id"]
+            if claim.get("budget_exhausted"):
+                skipped.append(event_id)
                 continue
-            payload = json.loads(row["payload"])
+            payload = json.loads(claim["payload"])
             try:
-                self.sink.deliver(row["event_id"], render_mail(payload, self.config))
-            except Exception as exc:  # noqa: BLE001 -- any sink failure is retried, bounded
-                failed.append({"event_id": row["event_id"],
-                               "status": self.outbox.mark_failed(row["event_id"], type(exc).__name__)})
+                self.sink.deliver(event_id, render_mail(payload, self.config))
+            except DeliveryNotSent as exc:
+                failed.append({"event_id": event_id, "status":
+                               self.outbox.release_not_sent(event_id, claim["token"], exc.cause)})
                 continue
-            self.outbox.mark_sent(row["event_id"], name)
-            sent.append(row["event_id"])
-        return {"status": "OK", "sent": sent, "failed": failed, "budget_exhausted": skipped}
+            except Exception as exc:  # noqa: BLE001 -- maybe sent: fail closed, no retry
+                self.outbox.mark_uncertain(event_id, claim["token"], type(exc).__name__)
+                uncertain.append(event_id)
+                continue
+            self.outbox.complete(event_id, claim["token"])
+            sent.append(event_id)
+        return {"status": "OK", "sent": sent, "failed": failed, "budget_exhausted": skipped,
+                "uncertain": uncertain}
 
     def tick(self) -> dict[str, Any]:
         scan = self.scan()
@@ -702,13 +903,17 @@ def main(argv: list[str] | None = None) -> int:
     from .work_store import default_work_db_path
 
     parser = argparse.ArgumentParser(prog="python -m terminal_mcp.dot_attention")
-    parser.add_argument("command", choices=("tick", "scan", "deliver", "status", "inbox", "run"))
+    parser.add_argument("command", choices=("tick", "scan", "deliver", "status", "inbox", "run",
+                                            "confirm"))
     parser.add_argument("--config", default=os.environ.get("TMCP_DOT_MAIL_CONFIG"))
     parser.add_argument("--direct-task-db", default=str(_default_state() / "direct_tasks.db"))
     parser.add_argument("--work-db", default=str(default_work_db_path()))
     parser.add_argument("--all", action="store_true", help="inbox: include resolved items")
     parser.add_argument("--interval", type=float, default=30.0)
     parser.add_argument("--max-ticks", type=int, default=1)
+    parser.add_argument("--event-id", help="confirm: the UNCERTAIN event to settle")
+    parser.add_argument("--outcome", choices=("sent", "not_sent"),
+                        help="confirm: what the inbox check showed")
     args = parser.parse_args(argv)
     try:
         config = DotMailConfig.load(args.config)
@@ -718,8 +923,18 @@ def main(argv: list[str] | None = None) -> int:
     service = DotAttention(config, Path(args.direct_task_db), Path(args.work_db))
     if service.outbox is None:
         result: dict[str, Any] = {"status": "DISABLED"}
+    elif args.command == "confirm":
+        if not args.event_id or not args.outcome:
+            print(json.dumps({"status": "USAGE_ERROR",
+                              "error": "confirm needs --event-id and --outcome"}))
+            return 2
+        settled = service.outbox.confirm(args.event_id, args.outcome)
+        print(json.dumps({"status": "OK" if settled != "NOT_UNCERTAIN" else "REFUSED",
+                          "event_id": args.event_id, "result": settled}, sort_keys=True))
+        return 0 if settled != "NOT_UNCERTAIN" else 1
     elif args.command == "status":
-        result = {"status": "OK", "meta": service.outbox.meta(), "outbox": [
+        result = {"status": "OK", "meta": service.outbox.meta(),
+                  "counts": service.outbox.counts(), "outbox": [
             {k: v for k, v in row.items() if k != "payload"} for row in service.outbox.rows()]}
     elif args.command == "inbox":
         result = {"status": "OK", "items": service.outbox.inbox(include_resolved=args.all)}
