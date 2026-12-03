@@ -4809,7 +4809,8 @@ class TerminalService:
             store = self._delete_confirmation_store = DeleteConfirmationStore()
         return store
 
-    def _session_delete_lifecycle_check(self, name: str) -> dict[str, Any]:
+    def _session_delete_lifecycle_check(self, name: str, *,
+                                        expected_identity: Any = ...) -> dict[str, Any]:
         """Everything that must be true of the LIVE instance right before a
         kill. Shared by the request step (a token is issued only for a
         deletable instance) and the confirm step (re-checked beside the
@@ -4820,6 +4821,8 @@ class TerminalService:
         except TmuxError as exc:
             return {"error": "TMUX_ERROR", "reason": str(exc)}
         if info is None:
+            if expected_identity is not ... and expected_identity is not None:
+                return {"error": "SESSION_GENERATION_CHANGED", "identity": None}
             return {"info": None, "identity": None, "checks": {"present": False}}
         identity = instance_identity(getattr(info, "session_id", None), getattr(info, "created_epoch", None))
         if identity is not None and getattr(info, "pane_pid", 0):
@@ -4827,6 +4830,10 @@ class TerminalService:
             # restarts within one second ($0 again, same epoch); the pane's
             # live pid cannot be shared by the old and the new instance.
             identity = f"{identity}#pid{info.pane_pid}"
+        if expected_identity is not ... and identity != expected_identity:
+            # Checked first: a recreated instance is refused as such, before
+            # any of its own state is looked at.
+            return {"error": "SESSION_GENERATION_CHANGED", "identity": identity}
         if (blocker := self._session_delete_runtime_blocker(name, info)) is not None:
             return {"error": blocker, "identity": identity}
         checks: dict[str, Any] = {"present": True, "attached": False, "lease": None,
@@ -4936,15 +4943,16 @@ class TerminalService:
                 "target='%s', confirm=true, confirm_token='%s')" % (
                     challenge["ttl_seconds"], name, challenge["confirm_token"]))
             return result
-        checked = self._session_delete_lifecycle_check(name)
+        checked = self._session_delete_lifecycle_check(
+            name, **({"expected_identity": scope.get("identity")} if scope is not None else {}))
         fingerprint = scope.get("fingerprint") if scope else None
-        if "error" in checked:
-            return refuse(checked["error"], fingerprint, **{k: v for k, v in checked.items()
-                                                            if k in ("reason", "checks", "identity")})
-        if scope is not None and checked["identity"] != scope.get("identity"):
+        if checked.get("error") == "SESSION_GENERATION_CHANGED":
             return refuse("SESSION_GENERATION_CHANGED", fingerprint, confirmation=scope,
                           identity=checked["identity"],
                           next_action="the session was recreated or replaced; request a new confirmation")
+        if "error" in checked:
+            return refuse(checked["error"], fingerprint, **{k: v for k, v in checked.items()
+                                                            if k in ("reason", "checks", "identity")})
         info = checked["info"]
         references = self._session_delete_local_references(name)
         result = self.lifecycle.delete(name, protected_sessions=self.config.session_lifecycle.protected_sessions)

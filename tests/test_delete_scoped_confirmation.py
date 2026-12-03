@@ -266,6 +266,7 @@ def test_mcp_two_step_flow_and_bare_confirm_is_not_enough(tmp_path, tmux_session
     assert "confirm_token" in refused["detail"]
     assert service.tmux.get_session(name) is not None
     token = refused["confirmation"]["confirm_token"]
+    assert f"target='{service.REGISTRY_LOCAL_NODE_ID}/{name}'" in refused["next_action"]
 
     token_without_confirm = asyncio.run(_call(server, action="delete_session", target=name, confirm_token=token))
     assert token_without_confirm["result"]["error"] == "CONFIRMATION_REQUIRED"

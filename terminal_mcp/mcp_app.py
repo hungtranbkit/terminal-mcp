@@ -1376,6 +1376,15 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
             name, confirm=False, requested_by="mcp",
             confirm_token=confirm_token if confirm is True else None)
         if result.get("error") == "CONFIRMATION_REQUIRED" and confirm_token is None:
+            challenge = result.get("confirmation")
+            if isinstance(challenge, dict) and challenge.get("confirm_token"):
+                # The owning node names its bare session; echo the node-
+                # qualified target so the confirm call routes to that node.
+                qualified = f"{result.get('node_id') or challenge.get('node_id')}/{challenge.get('session')}"
+                result["next_action"] = (
+                    "the owner confirms THIS instance within %ss: terminal_turn(action='delete_session', "
+                    "target='%s', confirm=true, confirm_token='%s')" % (
+                        challenge.get("ttl_seconds"), qualified, challenge["confirm_token"]))
             if confirm is True:
                 result["detail"] = ("confirm=true alone is not a confirmation on MCP: repeat with "
                                     "confirm=true and the confirm_token below")
