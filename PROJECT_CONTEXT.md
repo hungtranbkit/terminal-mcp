@@ -33,6 +33,10 @@
   - a queued task refuses both steps; a protected session gets no token; an unreadable process table refuses;
   - the MCP two-step flow, where bare confirm is not enough, and the args spelling;
   - schema discovery: `confirm_token`, `confirm` and `args` are described; the sidecar carries the token.
+- Verified at head 295c839:
+  - delete-touching suites: 366 passed;
+  - wide comparison over 55 affected files: branch 2002 passed / 29 failed; main 5af5c0a 1983 passed / 29 failed, with an IDENTICAL failure set (pre-existing `test_session_ownership`, `test_dashboard_multinode_sessions` and `test_dashboard_nodes_connect` failures);
+  - PR #167 CI 8/8 pass.
 - Existing tests updated for the new refusal shape and the next_action text (`test_session_lifecycle.py`, `test_session_lifecycle_reconciler.py`, `test_compact_delete_confirmation.py`: the request step may read tmux, never mutate).
 
 **Coordination.** PR #102 (`fix/delete-session-owner-confirmation-mainline`, 65 behind main) goes the OPPOSITE way: it deletes idle sessions with no confirmation. This branch supersedes #102's `terminal_turn` contract part; #102 should not merge as is.
