@@ -1,7 +1,8 @@
 ## 2026-12-04 — Memanto memory adapter pilot (branch `feat/memanto-adapter-20261204`, flag OFF, not deployed)
 - Added `terminal_mcp/memanto_adapter.py` + 7 lines in `mcp_app.py`: `terminal_memory_brief` / `terminal_memory_checkpoint` are registered ONLY when `TERMINAL_MCP_MEMANTO_ADAPTER=1` AND URL + token file are set (camofox pattern). The default catalog is unchanged.
+- QA fix 9181057 (cherry-picked from QA 1101c23): outbox flush is bounded. It stops at the first failure, has an item and time budget, and holds an exclusive lock, so a hung gateway cannot stall `terminal_memory_checkpoint`. `tests/test_memanto_adapter.py` 8 passed.
 - Adapter calls the memanto-pilot governance gateway (repo `memanto-pilot`, Dell `127.0.0.1:18860`). It is bounded (2 s, 1 retry) and fails open: degraded on outage, 0600 outbox spool and replay, idempotent checkpoints, `denied` on 403. Memory is a hint, never live truth or authority.
-- Verified: `tests/test_memanto_adapter.py` 7 passed. All 32 tool-inventory test files (incl. camofox/chat_checkpoint): 885 passed, 2 skipped (live camofox). Live smoke against the Dell pilot gateway: checkpoint, idempotent replay, brief 3 ms, cross-project brief = denied.
+- Verified: `tests/test_memanto_adapter.py` 8 passed. All 32 tool-inventory test files (incl. camofox/chat_checkpoint): 885 passed, 2 skipped (live camofox). Live smoke against the Dell pilot gateway: checkpoint, idempotent replay, brief 3 ms, cross-project brief = denied.
 - Not done (by design): not enabled anywhere, production MCP/HP controller not restarted, no dispatch-lifecycle auto-hook yet (next step after admin acceptance). Docs: `docs/memanto-adapter.md`.
 
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
