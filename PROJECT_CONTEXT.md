@@ -864,3 +864,24 @@ Direct dispatch (`create_session` -> `send`/`send_wait`) leaves no queue row, so
 - Patched-source live smoke ran on Dell with a unique tmux socket and temporary XDG state: create returned `READY/TASK_READY`, `composer_ready=true`, `tool_ready=false`; first supervised task receipt was `SUBMIT_CONFIRMED` followed by independent `RUNNING`/`EXECUTION_ACCEPTED`. The smoke task was cancelled and its own session/socket/state were removed after evidence capture.
 - Commit `abd3c2f6d5f6aba7d822403d70fe75455f26a2a7`; PR #66 is open at https://github.com/hungtranbkit/terminal-mcp/pull/66, all 7 PR checks passed. No merge/deploy yet. The live fleet reports HP, Dell Linux, and m910 online, but its node listing does not expose running source SHAs; HP is the shared server and has active sessions. Do not restart any shared service until release topology and a safe session-preserving rollout are established. Leave PR open until live create + first-task acceptance are verified against the deployed SHA.
 - Latest follow-up commit `4936e4020164b5e43b9fe4b75188fc373ad7bac9` limits startup classification to current pane lines after a regression proved stale daemon menu scrollback could override a composer. The focused set now passes **317** on this source. New head CI has been queued; the earlier 7/7 result belongs to `abd3c2f`.
+
+### Admin Inbox / Dot attention-mail pilot: HP acceptance passed, fake + mock SMTP only (2026-12-03)
+- **Draft PR #162** (head ece31f3). Not merged, not deployed.
+- **Branch and code:**
+  - Branch `feat/dot-attention-mail-pilot-20261203`, worktree `~/workspace/.worktrees/tmcp-dot-mail-pilot-20261203` (Dell).
+  - Code: `terminal_mcp/dot_attention.py`, with CLI commands `tick|scan|deliver|status|inbox|run|confirm`.
+  - Scripts: `scripts/dot_mock_smtp.py`, `scripts/dot_pilot_acceptance.py`, `scripts/dot_synthetic_event.py`.
+  - Docs: `docs/DOT_ATTENTION_MAIL_PILOT.md`.
+- **Tests:** 43/43 passed on Dell and on HP. The HP acceptance run passed 20/20.
+  - HP evidence: `~/.cache/tmcp-dot-pilot-20261203/acceptance-20261203T123343/evidence.json` (the HP user's home).
+  - The live read-only watch on HP's real stores found 0 attention items, sent 0 mails, and each scan took ≤2.5 ms.
+- **Status:** no real mail has been sent, because neither host has a verified sender. Dot's receipt has not been observed. Not deployed, no timer.
+- **Delivery-safety hardening (NEC1, 2026-12-03):** branch `agent/claude/dot-pr162-hardening`, on top of `c9fca431`.
+  - Claim and budget are now one atomic transaction, so concurrent workers cannot send an event twice or overrun the budget.
+  - An ambiguous result after SMTP accept (or a crash mid-send) becomes `UNCERTAIN`, which is never auto-retried and is settled by an operator with `confirm`. Only a confirmed not-sent failure is retried.
+  - Mail text is template-only; free approval summaries are no longer forwarded.
+  - `event_id` is the receivers' dedup key; there is no exactly-once promise.
+  - Results: 66 tests passed and the CLI acceptance passed 27/27. The regressions fail on `c9fca431`.
+  - Gap recorded: `terminal_turn` has no inbox action, so ChatGPT cannot poll the inbox yet. The doc was fixed; no endpoint was opened.
+- **Next:** the owner installs a sender credential file on HP and confirms the admin inbox. Then exactly one synthetic event is sent, per the runbook in the doc.
+- **P0 seen (not ours):** HP root disk is 96% used (11G free), and `terminal-mcp-fleet-doctor.service` has failed.
