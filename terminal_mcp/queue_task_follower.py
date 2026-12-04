@@ -67,7 +67,8 @@ class StartedTaskFollower:
                  ttl_seconds: float = DEFAULT_TTL_SECONDS,
                  max_concurrent: int = DEFAULT_MAX_CONCURRENT,
                  monotonic: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 on_expired: Callable[[str, str, str | None, float], None] | None = None) -> None:
         self.tick = tick
         self.task_status = task_status
         self.poll_interval_seconds = poll_interval_seconds
@@ -75,6 +76,10 @@ class StartedTaskFollower:
         self.max_concurrent = max_concurrent
         self.monotonic = monotonic
         self.sleep = sleep
+        # Optional, OFF unless wired (config queue.follower_expiry_evidence):
+        # called once as (session, task_id, last_status, ttl_seconds) when the
+        # follower stops at TTL_EXPIRED with the task still active.
+        self.on_expired = on_expired
         self._lock = threading.Lock()
         self._active: dict[str, threading.Thread] = {}
 
@@ -172,6 +177,39 @@ class StartedTaskFollower:
 
     def _body(self, session: str, task_id: str) -> None:
         try:
-            self.run_until_settled(session, task_id)
+            reason = self.run_until_settled(session, task_id)
+            if reason == "TTL_EXPIRED":
+                self._report_expired(session, task_id)
         finally:
             self._release(task_id)
+
+    def _report_expired(self, session: str, task_id: str) -> None:
+        """The follower stopped but the task did not settle. Without a hook
+        this is only a log line (legacy behaviour); with one it becomes
+        durable evidence. Never raises -- the task row stays authoritative."""
+        _LOGGER.warning("follower TTL expired for task %s on %s (task still active)", task_id, session)
+        if self.on_expired is None:
+            return
+        try:
+            self.on_expired(session, task_id, self.status_of(task_id), self.ttl_seconds)
+        except Exception:  # noqa: BLE001 -- evidence is best effort
+            _LOGGER.warning("follower expiry hook failed for task %s", task_id, exc_info=True)
+
+
+#: Event type written by `follower_expiry_recorder`. Not a status: the task
+#: keeps whatever status the queue gave it.
+FOLLOWER_TTL_EXPIRED = "FOLLOWER_TTL_EXPIRED"
+
+
+def follower_expiry_recorder(store: Any) -> Callable[[str, str, str | None, float], None]:
+    """Build the `on_expired` hook that records one durable queue event.
+
+    Evidence only: `record_event` is the store's non-transition entry point,
+    so the task status, lane and claim are untouched and nothing is
+    dispatched. An operator (or a restart's `restore_active_tasks`) decides
+    what happens next; this only makes the stall visible in queue_events."""
+    def record(session: str, task_id: str, status: str | None, ttl_seconds: float) -> None:
+        store.record_event(session=session, task_id=task_id, event_type=FOLLOWER_TTL_EXPIRED,
+                           reason=f"server-side follower stopped after {ttl_seconds:.0f}s; task still {status}",
+                           metadata={"status_at_expiry": status, "ttl_seconds": ttl_seconds})
+    return record

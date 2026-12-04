@@ -1,3 +1,20 @@
+## 2026-12-04: follower TTL expiry evidence canary, flag OFF (branch `agent/claude/orchestration-audit-dt130-20261204`, task dt_130bfb6885624c56)
+
+- **Audit.** The 12-criterion PF+TMCP matrix is in the ProjectFlow companion PR: `docs/audits/ORCHESTRATION_UPGRADE_AUDIT_20261204.md`. The TMCP summary is in `docs/ORCHESTRATION_AUDIT_DT130_20261204.md`.
+- **Gap.** `StartedTaskFollower` (`terminal_mcp/queue_task_follower.py`) dropped its thread at `TTL_EXPIRED` (default 900 s) without a log or a durable trace. The task stayed active with nobody ticking, because QueueLoop is OFF.
+- **Runtime (HP, read-only).** `queue.db` has no task updates since 2026-10-08, so the gap is **latent** and has no live impact today.
+- **Canary.**
+  - `QueueConfig.follower_expiry_evidence` (config `queue.follower_expiry_evidence`, strict bool, **default False**).
+  - When True, `mcp_app` wires `follower_expiry_recorder(queue.store)`, which writes one `FOLLOWER_TTL_EXPIRED` queue event through `record_event`. It is evidence only: no status transition, no dispatch, no claim. The queue drain ignores the event type because it is not in `ACTIONABLE_EVENT_TYPES`.
+  - When False, the only change is a WARNING log line on expiry.
+- **Rollback.** Set the flag to false or leave it unset (the default), or revert the commit. There is no schema change: it uses the existing `queue_events` table.
+- **Tests (Dell, terminal-mcp venv).**
+  - New: `tests/test_follower_expiry_evidence.py`, 7 passed. It covers the flag default/strict parse, the OFF path, a stale follow recorded once with no transition, evidence surviving a reopen plus restore re-follow, settled/cancelled tasks never recorded, dedup (ALREADY_FOLLOWING → one event), and a broken hook not breaking the follower.
+  - Related suites: queue_*, one_call_start, fast_agent_*, mcp_app_wiring, config_nodes: 338 passed, 9 deselected. Config-touching suites (12 files): 271 passed.
+  - One stray live run: an earlier mistyped command overrode addopts and ran `tests/test_adapters_real_cli.py::test_real_codex_short_and_long_and_multiline_prompts`, which made one real codex call and FAILED. Its disposable tmux session was removed by the fixture, and no session was left over.
+- **P0 STATUS_PROBE_TIMEOUT.** Owned by open PR #164 (persist before probe and related changes). Its base #158 is merged. Not duplicated here; the next action is to review and merge #164, then ship it in an HP packet with its 10-cold-start canary. Fencing is open in draft #154.
+- Not deployed. HP was not restarted.
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.

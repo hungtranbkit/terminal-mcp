@@ -53,7 +53,7 @@ from .pm_summary import (
     emergency_resume_all_lanes, emergency_stop_all_lanes, generate_summary,
 )
 from .queue_engine import QueueEngine
-from .queue_task_follower import StartedTaskFollower
+from .queue_task_follower import StartedTaskFollower, follower_expiry_recorder
 from .request_governor import RequestGovernor
 from .queue_event_drain import QueueEventDrain
 from .project_dispatch_bridge import ProjectDispatchBridge
@@ -529,6 +529,8 @@ def build_mcp(service: TerminalService | None = None,
         lambda session: queue_engine.tick(session),
         queue.task_status,
         poll_interval_seconds=terminal.config.queue.poll_interval_seconds,
+        on_expired=(follower_expiry_recorder(queue.store)
+                    if getattr(terminal.config.queue, "follower_expiry_evidence", False) else None),
     )
     queue.started_task_follower = _started_task_follower
     queue.engine = queue.engine or queue_engine
