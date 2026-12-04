@@ -1,3 +1,9 @@
+## 2026-12-05 — task-scoped runtime grants, flag OFF (branch `agent/claude/task-scoped-grants-20261205`)
+- New `terminal_mcp/task_grants.py` + `task_grant_hook.py`. Grants are bound to task/agent/repo/worktree/operations/expiry, revocable and audited. Claude Code `PreToolUse` hook returns allow/ask/deny; a `PermissionRequest` hook only observes and routes provider consent to `work_approvals`. Codex: deny-only. No bypass flags, no prompt answering, no Codex `prefix_rule` allow (it runs commands outside the sandbox).
+- Reuses: the `grants.py` store pattern, `schema.Migration`, `redaction.redact_text`, `WorkService.request_approval` (admin inbox, which Dot #162 reads). Not reused: #112 bypass-flag launch and prompt auto-resolver. #132 launch gate and validator are the integration point for the follow-up launch-wiring PR.
+- Policy, provider matrix, demo, migration, rollback: `docs/TASK_SCOPED_GRANTS.md`. Tests: `tests/test_task_grants.py`.
+- Known pre-existing failure, not from this branch: `tests/test_efficiency_benchmark.py`, 3 tests, because `node_ssh.py` and `node_ssh_agent.py` are not claimed in the knowledge map on main.
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.
