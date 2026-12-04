@@ -1335,6 +1335,14 @@ class CompactTerminalTools:
         observe the target is stored as retryable with input_sent=False; the
         same key may then re-run exactly once at a time (compare-and-swap).
         Anything past PREFLIGHT is never replayed through this entry point.
+
+        OWNERSHIP FENCE. Each call that takes the key gets a fresh random
+        ``generation`` in its PREFLIGHT record. Every later write by that call
+        (the preflight error receipt, the non-Codex delegation marker, the
+        PREFLIGHT -> SEND step and every final receipt) is a compare-and-swap
+        from the exact record this call last wrote. If a newer call reclaimed
+        the key meanwhile (a stale PREFLIGHT), the swap fails and this call
+        returns the CURRENT receipt without sending, delegating or writing.
         """
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or not 0 < timeout <= MAX_SEND_WAIT_SECONDS):
@@ -1359,15 +1367,45 @@ class CompactTerminalTools:
                 "dispatched": False, "client_polling": False}
         pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS",
                    "next_action": "Inspect this request; do not resend with a new key."}
+        generation = uuid.uuid4().hex
         preflight_pending = {**pending, "phase": "PREFLIGHT", "input_sent": False,
-                             "preflight_started_at": time.time()}
+                             "preflight_started_at": time.time(), "generation": generation}
 
         def record(result: dict[str, Any]) -> dict[str, Any]:
             return {"request_digest": digest, "result": result}
 
+        # The stored record this call owns, or None while it owns nothing.
+        held: dict[str, Any] = {"record": None}
+
+        def current_receipt() -> dict[str, Any]:
+            """What a call that lost the key answers: the newer owner's
+            receipt, unchanged. A delegation marker is not a receipt, and the
+            loser must not delegate a second time, so it gets an explicit
+            nothing-sent answer instead."""
+            latest = (audit.get_idempotent_result(cache_key) or {}).get("result")
+            if not latest:
+                return pending
+            if latest.get("status") == DIRECT_START_DELEGATED:
+                return {**base, "status": "FAILED", "error": "DIRECT_START_OWNERSHIP_LOST",
+                        "input_sent": False, "delegated_by": "another call with this key",
+                        "next_action": "Another call with this key owns it. Inspect; do not resend."}
+            return latest
+
+        def owned_write(result: dict[str, Any]) -> bool:
+            """Compare-and-swap from the record this call holds. False means
+            ownership was lost: nothing was written."""
+            if held["record"] is None:
+                return False
+            if not audit.reclaim_idempotent_result(cache_key, held["record"], record(result)):
+                return False
+            held["record"] = record(result)
+            return True
+
         def finish(result: dict[str, Any]) -> dict[str, Any]:
-            audit.store_idempotent_result(cache_key, record(result))
-            return result
+            if held["record"] is None:  # keyless start: the key is unique to this call
+                audit.store_idempotent_result(cache_key, record(result))
+                return result
+            return result if owned_write(result) else current_receipt()
 
         # PERSIST BEFORE PROBE. The key is claimed and a PREFLIGHT record is
         # durable before any status read, so a probe that times out leaves a
@@ -1393,10 +1431,12 @@ class CompactTerminalTools:
                 return prior
             # Nothing was ever sent for this key: exactly one retry may re-run it.
             if not audit.reclaim_idempotent_result(cache_key, saved, record(preflight_pending)):
-                latest = audit.get_idempotent_result(cache_key)
-                return (latest or {}).get("result") or pending
+                return current_receipt()
+            held["record"] = record(preflight_pending)
         elif persist_preflight:
-            finish(preflight_pending)
+            # This call just won the INSERT: the row is ours and still empty.
+            audit.store_idempotent_result(cache_key, record(preflight_pending))
+            held["record"] = record(preflight_pending)
 
         deadline = self.monotonic() + float(timeout)
         # The pre-send probe may retry inside the request, but leaves a reserve
@@ -1433,8 +1473,8 @@ class CompactTerminalTools:
                       "next_action": "Nothing was sent. Retry with the same idempotency key."}
             return finish(failed) if persist_preflight else failed
         if before.get("agent_type") != "codex":
-            if persist_preflight:
-                finish({"status": DIRECT_START_DELEGATED})
+            if persist_preflight and not owned_write({"status": DIRECT_START_DELEGATED}):
+                return current_receipt()  # a newer owner decides; never delegate twice
             return None
         if audit is None:
             return {**base, "status": "FAILED", "error": "DIRECT_AUDIT_UNAVAILABLE"}
@@ -1442,15 +1482,12 @@ class CompactTerminalTools:
         pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS", "phase": "SEND",
                    "next_action": "Inspect this request; do not resend with a new key."}
         if persist_preflight:
+            pending = {**pending, "generation": generation}
             # PREFLIGHT -> SEND is a compare-and-swap from THIS call's own
-            # PREFLIGHT record: if a stalled call was reclaimed as stale in the
-            # meantime, exactly one of the two may go on to send.
-            current = audit.get_idempotent_result(cache_key)
-            if (current is None or (current.get("result") or {}).get("preflight_started_at")
-                    != preflight_pending["preflight_started_at"]
-                    or not audit.reclaim_idempotent_result(cache_key, current, record(pending))):
-                latest = audit.get_idempotent_result(cache_key)
-                return (latest or {}).get("result") or pending
+            # PREFLIGHT record (generation included): if a stalled call was
+            # reclaimed as stale in the meantime, exactly one may go on to send.
+            if not owned_write(pending):
+                return current_receipt()
         elif not audit.claim_idempotency_key(cache_key):
             saved = audit.get_idempotent_result(cache_key)
             if saved is not None and saved.get("request_digest") != digest:
