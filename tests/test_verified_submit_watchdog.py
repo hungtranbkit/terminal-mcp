@@ -380,8 +380,9 @@ def test_execution_starts_after_each_bounded_enter_count(tmp_path: Path, require
             return ACK_RUNNING, "Working/tool execution"
         return "COMPOSER", "draft_still_in_composer"
 
+    # This case checks the attempt cap, with room for durable SQLite I/O on CI.
     result = VerifiedSubmitWatchdog(
-        store, WatchdogConfig(poll_interval_seconds=.01, timeout_seconds=.2,
+        store, WatchdogConfig(poll_interval_seconds=.01, timeout_seconds=2,
                               max_enter_attempts=6, max_total_enters=6),
     ).run(record.submission_id, capture=lambda: ["> long prompt"],
           inject=lambda text: injected.append(text), send_enter=lambda: enters.append(1),

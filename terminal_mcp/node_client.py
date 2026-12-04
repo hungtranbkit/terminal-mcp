@@ -54,6 +54,7 @@ class NodeClient(Protocol):
     def capture(self, session: str, start_line: int | None = None) -> dict[str, Any]: ...
     def send_text(self, session: str, text: str, press_enter: bool = False, dry_run: bool = False, *,
                   prompt_response: bool = False, require_idle: bool = False,
+                  expected_instance: str | None = None,
                   idempotency_key: str | None = None, origin: str | None = None, trace_id: str | None = None,
                   parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]: ...
     def send_keys(self, session: str, keys: list[str], confirm_sensitive: bool = False) -> dict[str, Any]: ...
@@ -145,12 +146,13 @@ class LocalNodeClient:
 
     def send_text(self, session: str, text: str, press_enter: bool = False, dry_run: bool = False, *,
                   prompt_response: bool = False, require_idle: bool = False,
+                  expected_instance: str | None = None,
                   idempotency_key: str | None = None, origin: str | None = None, trace_id: str | None = None,
                   parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]:
         return self._terminal.terminal_send_text(session, text, press_enter, dry_run,
                                                   idempotency_key=idempotency_key,
                                                   prompt_response=prompt_response,
-                                                  require_idle=require_idle,
+                                                  require_idle=require_idle, expected_instance=expected_instance,
                                                   origin=origin, trace_id=trace_id, parent_turn_id=parent_turn_id,
                                                   depth=depth)
 
@@ -560,17 +562,28 @@ class RemoteNodeClient:
 
     def send_text(self, session: str, text: str, press_enter: bool = False, dry_run: bool = False, *,
                   prompt_response: bool = False, require_idle: bool = False,
+                  expected_instance: str | None = None,
                   idempotency_key: str | None = None, origin: str | None = None, trace_id: str | None = None,
                   parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]:
         # Guarded starts use a distinct endpoint so an older worker cannot
         # silently ignore require_idle and turn this into an unguarded send.
         # Its 404 is surfaced as unsupported before any pane input occurs.
         endpoint = "send-guarded" if require_idle else "send"
-        return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session)}/{endpoint}", body={
+        body = {
             "text": text, "press_enter": press_enter, "dry_run": dry_run,
             "prompt_response": prompt_response, "idempotency_key": idempotency_key,
             "origin": origin, "trace_id": trace_id, "parent_turn_id": parent_turn_id, "depth": depth,
-        })
+        }
+        if expected_instance is not None:
+            endpoint = "send-pinned"
+            body.update(expected_instance=expected_instance, require_idle=require_idle)
+        try:
+            return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session)}/{endpoint}", body=body)
+        except NodeClientError as exc:
+            if expected_instance is None or exc.http_status != 404:
+                raise
+            return {"error": "PINNED_SEND_UNSUPPORTED", "sent": False, "enter_sent": False,
+                    "delivery_state": "BLOCKED"}
 
     def send_keys(self, session: str, keys: list[str], confirm_sensitive: bool = False) -> dict[str, Any]:
         return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session)}/send-keys",
