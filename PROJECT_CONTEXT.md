@@ -1,3 +1,15 @@
+## 2026-12-04 (later): FIX_REQUIRED from Codex review dt_bd557c62e4cb498d addressed (task dt_3cb62875007949b8)
+
+- **Race.** The follower's last poll could see an active task, the task could then settle, and the hook still wrote `FOLLOWER_TTL_EXPIRED`.
+- **Fix.** `QueueStore.record_follower_expiry` runs the whole decision in one `BEGIN IMMEDIATE` transaction:
+  - it re-reads `queue_tasks.status` and skips settled tasks;
+  - it dedups when the newest event for the task is already a follower expiry;
+  - otherwise it inserts.
+  - `follower_expiry_recorder` no longer trusts the polled status, and fails closed on a store without the guard.
+- **Tests.** `tests/test_follower_expiry_evidence.py` now has 13 tests. The 6 new ones were all RED on `953edf9`. They cover a deterministic settle-between-poll-and-record race, a stale snapshot, dedup until a new event, 8 concurrent writers producing one row, status/claim untouched, and the fail-closed legacy store.
+- Related queue/fast-agent/config suites: 136 + 140 + 46 passed.
+- Unchanged: the flag `queue.follower_expiry_evidence` is still default OFF, there is no dispatch, and no status changes.
+
 ## 2026-12-04: follower TTL expiry evidence canary, flag OFF (branch `agent/claude/orchestration-audit-dt130-20261204`, task dt_130bfb6885624c56)
 
 - **Audit.** The 12-criterion PF+TMCP matrix is in the ProjectFlow companion PR: `docs/audits/ORCHESTRATION_UPGRADE_AUDIT_20261204.md`. The TMCP summary is in `docs/ORCHESTRATION_AUDIT_DT130_20261204.md`.
