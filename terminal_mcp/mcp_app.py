@@ -44,6 +44,7 @@ from .browser_gateway import BrowserGateway
 from .browser_tools import register_browser_tools
 from .camofox_provider import build_from_env as build_camofox_from_env, register_camofox_tools
 from .chat_checkpoint_tools import register_chat_checkpoint_tools
+from .memanto_adapter import build_from_env as build_memanto_adapter_from_env, register_memanto_tools
 from .planner_service import PlannerService
 from .planner_store import PlannerStore
 from .pm_service import PMService
@@ -5747,6 +5748,12 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     camofox = build_camofox_from_env()
     if camofox is not None:
         register_camofox_tools(server, camofox)
+    # Optional Memanto memory adapter (pilot, docs/memanto-adapter.md).
+    # Registered only when TERMINAL_MCP_MEMANTO_ADAPTER is on AND fully
+    # configured, so the default catalog is unchanged (flag OFF = rollback).
+    memanto = build_memanto_adapter_from_env()
+    if memanto is not None:
+        register_memanto_tools(server, memanto)
 
     # ------------------------------------------------------------------
     # P0.2 Event Bus. Publish/claim/ack only -- NOTHING here starts an
