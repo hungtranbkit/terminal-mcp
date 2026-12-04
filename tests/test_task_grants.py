@@ -111,10 +111,10 @@ def test_lexer_accepts_simple_quoting():
     ("gh api repos/x/y", "gated"), ("gh api -X DELETE repos/x/y", "gated"), ("git push --force origin x", "gated"),
     ("git push origin x --delete", "gated"), ("git push origin :x", "gated"), ("git push origin +x", "gated"),
     ("git reset --hard HEAD~1", "gated"), ("git clean -fdx", "gated"), ("git branch -D x", "gated"),
-    ("git branch newbranch", "gated"), ("git diff --output=/tmp/x", "gated"), ("git diff --no-index /etc/passwd a", "gated"),
-    ("git log --ext-diff", "gated"), ("git commit --no-verify -m x", "gated"), ("git commit --amend", "gated"),
+    ("git branch newbranch", "gated"), ("git diff --output=/tmp/x", "unknown"), ("git diff --no-index /etc/passwd a", "unknown"),
+    ("git log --ext-diff", "unknown"), ("git commit --no-verify -m x", "gated"), ("git commit --amend", "gated"),
     ("git add -f secret", "gated"), ("git fetch origin", "gated"), ("rm -rf build", "gated"),
-    ("systemctl restart terminal-mcp", "gated"), ("curl https://x", "gated"), ("git grep -Ovim x", "gated"),
+    ("systemctl restart terminal-mcp", "gated"), ("curl https://x", "gated"), ("git grep -Ovim x", "unknown"),
     # forbidden: never via this path
     ("sudo git status", "forbidden"), ("git -c core.pager=sh log", "forbidden"), ("gh auth token", "forbidden"),
     ("gh auth status", "forbidden"), ("gh secret list", "forbidden"), ("printenv", "forbidden"), ("env", "forbidden"),
@@ -426,7 +426,7 @@ def test_consent_request_expires(store, repo, clock):
 def test_resume_claim_is_single_use_and_requires_safe_state(store, repo, clock):
     grant = review_grant(store, repo)
     head = _git(repo["wt"], "rev-parse", "HEAD")
-    common = dict(grant_id=grant.grant_id, task_id="T-1", receipt_id="dt_1", expected_head_sha=head)
+    common = dict(grant_id=grant.grant_id, task_id="T-1", receipt_id="dt_1", receipt_task_id="T-1", expected_head_sha=head)
     assert store.claim_resume(**common, receipt_state="WAITING_CI", attempt_key="ci-1")["code"] == "CLAIMED"
     assert store.claim_resume(**common, receipt_state="WAITING_CI", attempt_key="ci-1")["code"] == "DUPLICATE"
     assert store.claim_resume(**common, receipt_state="WAITING_CI", attempt_key="ci-2")["code"] == "ALREADY_RESUMED_AT_HEAD"
@@ -436,6 +436,7 @@ def test_resume_claim_is_single_use_and_requires_safe_state(store, repo, clock):
     assert store.claim_resume(**dict(other, expected_head_sha="0" * 40), receipt_state="WAITING_CI", attempt_key="a")["code"] == "HEAD_MOVED"
     assert store.claim_resume(**dict(other, expected_head_sha=None), receipt_state="WAITING_CI", attempt_key="a")["code"] == "EXPECTED_HEAD_REQUIRED"
     assert store.claim_resume(**dict(other, task_id="T-9"), receipt_state="WAITING_CI", attempt_key="a")["code"] == "GRANT_NOT_FOR_TASK"
+    assert store.claim_resume(**dict(other, receipt_task_id="T-OTHER"), receipt_state="WAITING_CI", attempt_key="a")["code"] == "RECEIPT_NOT_FOR_TASK"
     clock.now += timedelta(hours=3)
     assert store.claim_resume(**other, receipt_state="WAITING_CI", attempt_key="a")["code"] == "GRANT_INACTIVE"
 
@@ -448,7 +449,7 @@ def test_claude_settings_never_widen(store, repo):
     text = json.dumps(settings)
     for forbidden in ("bypassPermissions", "dangerously", "dontAsk", "yolo", "\"allow\""):
         assert forbidden not in text
-    assert settings["sandbox"] == {"enabled": True, "autoAllowBashIfSandboxed": False}
+    assert settings["sandbox"] == {"enabled": True, "autoAllowBashIfSandboxed": False, "allowUnsandboxedCommands": False}
     assert "Bash(sudo:*)" in settings["permissions"]["deny"]
     pre = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     assert pre.endswith(" pretooluse") and grant.grant_id in pre
@@ -513,3 +514,162 @@ def test_gh_read_requires_origin_to_be_the_granted_repo(store, repo):
     with pytest.raises(tg.GrantError) as err:
         review_grant(store, repo)
     assert err.value.code == "ORIGIN_REQUIRED_FOR_GH_READ"
+
+
+
+# ------------------------------------------- adversarial review regressions ----
+# Each case was a confirmed allow-bypass in review of the first revision.
+
+@pytest.mark.parametrize("command", [
+    'git grep "--open-files-in=touch PWN" a',     # unique-prefix abbreviation of --open-files-in-pager
+    "git grep --open-files-in-pager=vi a",
+    "git log --outp=x", "git diff --ext-diff", "git diff --no-index a b", "git log --textconv",
+    "git blame --contents /etc/passwd a.txt", "git blame --ignore-revs-file=/etc/passwd a.txt",
+    "git diff -O/etc/passwd", "git ls-files --exclude-from=/etc/passwd", "git grep -f /etc/passwd",
+    "git log --show-signature",
+])
+def test_git_option_abbreviation_and_file_reading_options_are_not_allowed(store, repo, command):
+    grant = review_grant(store, repo)
+    assert tg.evaluate(store, bash(grant, repo["wt"], command)).decision != "allow", command
+
+
+def test_git_path_arguments_cannot_leave_the_worktree(store, repo, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOPSECRET\n")
+    (repo["wt"] / "out").symlink_to(secret)
+    grant = review_grant(store, repo)
+    for command in (f"git diff {secret} a.txt", "git diff ../secret.txt a.txt", "git diff out a.txt",
+                    "git show :a.txt", "git log -- ../x", "git diff -- :(top)a.txt"):
+        assert tg.evaluate(store, bash(grant, repo["wt"], command)).decision != "allow", command
+    assert tg.evaluate(store, bash(grant, repo["wt"], "git diff -- a.txt")).decision == "allow"
+    assert tg.evaluate(store, bash(grant, repo["wt"], "git log HEAD~1..HEAD")).decision == "allow"
+
+
+def test_symlink_into_git_or_claude_cannot_be_edited(store, repo):
+    grant = impl_grant(store, repo)
+    (repo["wt"] / "gl").symlink_to(repo["root"] / ".git")
+    (repo["wt"] / ".claude").mkdir()
+    (repo["wt"] / "cl").symlink_to(repo["wt"] / ".claude")
+    assert tg.evaluate(store, _edit(grant, repo["wt"], repo["wt"] / "gl" / "config", "Write")).decision == "deny"
+    assert tg.evaluate(store, _edit(grant, repo["wt"], "cl/settings.json", "Write")).decision == "deny"
+    assert tg.evaluate(store, _edit(grant, repo["wt"], ".CLAUDE/settings.json", "Write")).decision == "deny"
+    assert tg.evaluate(store, _edit(grant, repo["wt"], ".GIT/config", "Write")).decision == "deny"
+
+
+def test_embedded_or_nested_repository_is_not_treated_as_the_grant(store, repo):
+    grant = review_grant(store, repo)
+    nested = repo["wt"] / "nested"
+    nested.mkdir()
+    _git(nested, "init", "-q")
+    bare = repo["wt"] / "evil"
+    _git(repo["wt"], "init", "-q", "--bare", str(bare))
+    for cwd, command in ((repo["wt"], "git -C nested status"), (nested, "git status"),
+                         (repo["wt"], "git -C evil log"), (bare, "git log"),
+                         (nested, "gh pr view 1"), (nested, "python -m pytest")):
+        decision = tg.evaluate(store, bash(grant, cwd, command))
+        assert decision.decision == "none", (command, decision)
+
+
+def test_combined_short_flags_and_commit_message_files(store, repo, tmp_path):
+    grant = impl_grant(store, repo)
+    secret = tmp_path / "s.txt"
+    secret.write_text("x")
+    for command in ("git add -Af .env", "git add -fA .env", f"git commit -F {secret}", "git commit -anm x",
+                    "git commit -am x --allow-empt", "git commit --amen", "git commit -C HEAD",
+                    "git commit --template=/etc/passwd", "git add --pathspec-from-file=/etc/passwd"):
+        assert tg.evaluate(store, bash(grant, repo["wt"], command)).decision != "allow", command
+    assert tg.evaluate(store, bash(grant, repo["wt"], "git commit -am msg")).decision == "allow"
+    assert tg.evaluate(store, bash(grant, repo["wt"], f"git add {secret}")).decision != "allow"
+
+
+def test_hooks_path_makes_commit_and_push_gated(store, repo):
+    grant = impl_grant(store, repo)
+    _git(repo["wt"], "config", "core.hooksPath", ".githooks")
+    assert tg.evaluate(store, bash(grant, repo["wt"], "git commit -m x")).decision == "ask"
+    assert tg.evaluate(store, bash(grant, repo["wt"], "git push origin agent/claude/task-1")).decision == "ask"
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr view 1 -Rother/private", "gh pr view 1 -R=other/private", "gh pr view 1 --repo other/private",
+    "gh pr view https://github.com/other/private/pull/1", "gh issue view https://ghe.example.com/o/r/issues/1",
+    "gh pr view other/private#1", "gh pr view 1 -R github.com/hungtranbkit/terminal-mcp",
+    "gh pr view 1 -R hungtranbkit/terminal-mcp -R other/x", "gh pr view 1 --hostname evil",
+])
+def test_gh_cannot_reach_other_repositories(store, repo, command):
+    grant = review_grant(store, repo)
+    assert tg.evaluate(store, bash(grant, repo["wt"], command)).decision != "allow", command
+
+
+def test_gh_without_repo_flag_requires_unambiguous_resolution(store, repo):
+    grant = review_grant(store, repo)
+    assert tg.evaluate(store, bash(grant, repo["wt"], "gh pr view 1")).decision == "allow"
+    assert tg.evaluate(store, bash(grant, repo["wt"], "gh pr view 1 -Rhungtranbkit/terminal-mcp")).decision == "allow"
+    _git(repo["root"], "remote", "add", "upstream", "https://github.com/other/private.git")
+    assert tg.evaluate(store, bash(grant, repo["wt"], "gh pr view 1")).decision == "none"
+    assert tg.evaluate(store, bash(grant, repo["wt"], "gh pr view 1 -R hungtranbkit/terminal-mcp")).decision == "allow"
+    _git(repo["root"], "remote", "remove", "upstream")
+    _git(repo["root"], "config", "remote.origin.gh-resolved", "base")
+    assert tg.evaluate(store, bash(grant, repo["wt"], "gh pr view 1")).decision == "none"
+
+
+def test_unsandboxed_request_is_never_allowed(store, repo):
+    grant = review_grant(store, repo)
+    for command in ("python -m pytest -q", "git status"):
+        ctx = tg.CallContext(grant.grant_id, "T-1", "claude", str(repo["wt"]), "Bash",
+                             {"command": command, "dangerouslyDisableSandbox": True})
+        assert tg.evaluate(store, ctx).decision == "none"
+    settings = tg.claude_settings(grant, python="/usr/bin/python3", db_path=str(store.path))
+    assert settings["sandbox"]["allowUnsandboxedCommands"] is False
+
+
+def test_consent_for_unknown_grant_is_stale_and_claimed_once(store, repo):
+    store.record_consent_request(grant=None, grant_id="tg_0000000000000000", task_id="T-1", agent="claude",
+                                 tool="Bash", operation="gated", command="gh pr merge 1", scope={})
+    assert store.route_pending_consents(lambda r: "x") == []
+    assert store.consent_requests()[0]["state"] == "STALE"
+    grant = review_grant(store, repo)
+    store.record_consent_request(grant=grant, grant_id=grant.grant_id, task_id="T-1", agent="claude",
+                                 tool="Bash", operation="gated", command="gh pr merge 2", scope={})
+    delivered = []
+
+    def reentrant_sink(request):
+        # A second router running while the first is inside its sink finds nothing to deliver.
+        assert store.route_pending_consents(lambda r: delivered.append("dup") or "dup") == []
+        delivered.append(request["request_id"])
+        return "apr_1"
+
+    assert len(store.route_pending_consents(reentrant_sink)) == 1
+    assert delivered == [store.consent_requests(state="ROUTED")[0]["request_id"]]
+
+
+def test_sink_failure_leaves_request_pending_for_retry(store, repo):
+    grant = review_grant(store, repo)
+    store.record_consent_request(grant=grant, grant_id=grant.grant_id, task_id="T-1", agent="claude",
+                                 tool="Bash", operation="gated", command="gh pr merge 3", scope={})
+
+    def broken(_request):
+        raise RuntimeError("inbox down")
+
+    with pytest.raises(RuntimeError):
+        store.route_pending_consents(broken)
+    assert store.consent_requests()[0]["state"] == "PENDING"
+
+
+@pytest.mark.parametrize("key,value", [
+    ("core.fsmonitor", "touch PWN; false"), ("diff.external", "touch PWN"), ("diff.x.textconv", "touch PWN"),
+    ("filter.x.clean", "touch PWN"), ("gpg.program", "touch PWN"), ("core.sshCommand", "touch PWN"),
+])
+def test_planted_repository_config_that_runs_programs_blocks_allow(store, repo, key, value):
+    grant = review_grant(store, repo)
+    assert tg.evaluate(store, bash(grant, repo["wt"], "git status")).decision == "allow"
+    _git(repo["root"], "config", key, value)
+    assert tg.evaluate(store, bash(grant, repo["wt"], "git status")).decision == "none"
+    assert not (repo["wt"] / "PWN").exists()
+
+
+def test_included_config_file_is_followed(store, repo, tmp_path):
+    grant = review_grant(store, repo)
+    inc = tmp_path / "inc.cfg"
+    inc.write_text("[core]\n\tfsmonitor = touch PWN\n")
+    _git(repo["root"], "config", "include.path", str(inc))
+    assert tg.evaluate(store, bash(grant, repo["wt"], "git log -n 1")).decision == "none"

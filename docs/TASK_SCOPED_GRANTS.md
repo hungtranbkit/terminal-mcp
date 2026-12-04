@@ -59,6 +59,27 @@ provider permissions.
    therefore exactly what the shell runs. Build/test prefixes must have at least 2 tokens
    and cannot name a shell, an interpreter with `-c`/`-e`, `npx`/`exec`/`run-script`, git
    or gh.
+7a. **Exact option allowlists.** git accepts any unique prefix of a long option, so
+   `--open-files-in=` means `--open-files-in-pager=`. Every git and gh option is therefore
+   matched exactly against an allowlist for its subcommand, combined short flags are
+   expanded, and anything unlisted is not a read. A git positional may not be absolute,
+   start with `:` or contain `..`. If a positional exists on disk, its real path must be
+   inside the worktree. gh positionals must be numeric (URLs and `OWNER/REPO#N` would
+   override the repo). Attached `-Rowner/repo` is parsed. Without `-R`, `origin` must be
+   the only remote and no `gh-resolved` default may be set.
+7b. **Same repository, not just same directory.** Before any allow for git, gh or
+   build/test, plain git discovery in the target directory must resolve to the grant's
+   own common dir and worktree top level. Nested repos, bare repos committed into the
+   tree, and submodules are refused, because their own config could run code.
+7c. **No planted code-running config.** If the repository-scoped config (local or
+   worktree, following includes) sets `core.fsmonitor`, `diff.external`,
+   `diff.*.command|textconv`, `filter.*`, `merge.*.driver`, `gpg.program` or
+   `core.sshCommand`, nothing is auto-allowed in that repository. If `core.hooksPath` is
+   set, commit and push become `ask`. Edits are checked on the real path, case-insensitively,
+   so a committed symlink cannot reach `.git`, `.claude` or `.codex`.
+7d. **Sandbox cannot be stepped around.** A Bash call that requests
+   `dangerouslyDisableSandbox` is never allowed, and the generated settings set
+   `sandbox.allowUnsandboxedCommands=false`.
 8. **Fail-safe.** If the flag is off, the input is malformed, the store is unreachable
    or anything raises, the hook prints nothing. The provider then prompts a human.
 9. **Resume and continuation.** `claim_resume` allows a paused task (for example
@@ -104,8 +125,39 @@ running session or controller was touched.
 | same command after `revoke` | refused | `none: grant revoked`; the pending consent requests turned `STALE` |
 | same command with the flag OFF | refused (the provider default) | nothing recorded (the hook is inert) |
 
+Re-run on the hardened revision (single session): `git log` ran and `gh pr view 155`
+without `-R` ran, both with no prompt. `gh pr view 1 -R cli/cli` was refused (`none`: not the
+granted repo). `git push --force` was refused (`ask`). `git diff --no-index /etc/hostname`
+was refused (`none`: option not allowlisted). The three refused prompts were recorded as
+PENDING consent requests with their exact scope.
+
 Note: Claude Code auto-allows some read-only commands itself (`ls`, `git status`) whatever
 the grant says. That is the provider's own policy and is not widened here.
+
+## Independent adversarial review
+
+A separate reviewer was given the code, not the conclusions. On the first revision it
+**confirmed** these allow-bypasses by actually running them: git long-option abbreviation
+running code (`--open-files-in=`, `--amen`); reading files outside the worktree (an absolute
+path makes `git diff` switch to no-index mode on its own; `blame --contents`); a committed
+symlink to `.git` or `.claude` (fsmonitor code execution, self-widening); an embedded bare
+repo's config running code; combined short flags (`add -Af`, `commit -anm`, `commit -F
+/outside`); gh reaching other repos (`-Rx`, URL positionals); `dangerouslyDisableSandbox`
+being ignored; and consent routing (unknown grant, double delivery). All of these are fixed
+in 7a–7d and section 10. Each has a regression test, and the reviewer's own reproduction
+scripts now return `none`, `ask` or `deny` for every case.
+
+Residual risks, accepted and documented:
+- `build_test` allows any arguments after the exact prefix (`pytest -p mod`, `make X=...`).
+  That is arbitrary code by nature, so it is acceptable only inside the provider sandbox
+  (7d). Grant it only to tasks that need it.
+- TOCTOU: paths are resolved when the hook runs. A concurrent process inside the sandbox
+  could swap a symlink before bash runs.
+- A case-folding file system (macOS) is covered for `.git`, `.claude` and `.codex`, but not
+  for the CI/deploy prefixes, which give `ask`.
+- `claim_resume` trusts the caller to pass `receipt_task_id` and `receipt_state` from the
+  durable receipt store. The follow-up wiring must read them from `DirectTaskStore`, not
+  from agent output.
 
 ## Migration (staged, each step reversible)
 
