@@ -204,12 +204,17 @@ FOLLOWER_TTL_EXPIRED = "FOLLOWER_TTL_EXPIRED"
 def follower_expiry_recorder(store: Any) -> Callable[[str, str, str | None, float], None]:
     """Build the `on_expired` hook that records one durable queue event.
 
-    Evidence only: `record_event` is the store's non-transition entry point,
-    so the task status, lane and claim are untouched and nothing is
-    dispatched. An operator (or a restart's `restore_active_tasks`) decides
-    what happens next; this only makes the stall visible in queue_events."""
-    def record(session: str, task_id: str, status: str | None, ttl_seconds: float) -> None:
-        store.record_event(session=session, task_id=task_id, event_type=FOLLOWER_TTL_EXPIRED,
-                           reason=f"server-side follower stopped after {ttl_seconds:.0f}s; task still {status}",
-                           metadata={"status_at_expiry": status, "ttl_seconds": ttl_seconds})
+    The status the follower last polled is NOT trusted: the task may have
+    settled since. The decision is delegated to the store's
+    `record_follower_expiry`, which re-reads the row and inserts inside one
+    write transaction. A store without that method records nothing (fail
+    closed) -- this hook never falls back to an unguarded insert."""
+    guarded = getattr(store, "record_follower_expiry", None)
+
+    def record(session: str, task_id: str, _polled_status: str | None, ttl_seconds: float) -> None:
+        if not callable(guarded):
+            _LOGGER.warning("follower expiry not recorded for %s: store has no atomic guard", task_id)
+            return
+        guarded(task_id, session=session, ttl_seconds=ttl_seconds,
+                settled_statuses=FOLLOW_STOP_STATUSES)
     return record

@@ -146,3 +146,95 @@ def test_broken_hook_never_breaks_the_follower(tmp_path):
     follower._body("lane-a", task_id)
     assert follower.active_task_ids() == ()
     assert store.get_task(task_id) is not None
+
+
+# -- Codex review dt_bd557c62e4cb498d FIX_REQUIRED: settle/expiry race -------
+
+def test_race_task_settles_between_last_poll_and_record_writes_nothing(tmp_path):
+    """Deterministic interleaving: the follower's final poll sees RUNNING,
+    then the task completes, then the expiry hook runs. The store's guard
+    re-reads the row inside its write transaction and must record nothing."""
+    store, clock = _store(tmp_path), Clock()
+    task_id = _task(store)
+    store.claim_next_task("lane-a", claimed_by="race-test", lease_seconds=60)
+    real_status = _status(store)
+    calls = {"n": 0}
+
+    def status_then_settle(tid: str) -> dict:
+        snapshot = real_status(tid)  # still active
+        calls["n"] += 1
+        if clock.now >= 5.0:  # the poll that will return TTL_EXPIRED
+            store.transition_task(tid, "CANCELLED", event_type="TASK_CANCELLED", reason="settled in race")
+        return snapshot
+
+    follower = StartedTaskFollower(lambda s: None, status_then_settle, poll_interval_seconds=1.0,
+                                   ttl_seconds=5.0, monotonic=clock.monotonic, sleep=clock.sleep,
+                                   on_expired=follower_expiry_recorder(store))
+    assert follower.run_until_settled("lane-a", task_id) == "TTL_EXPIRED"
+    assert store.get_task(task_id).status == "CANCELLED"
+    follower._report_expired("lane-a", task_id)
+    assert _events(store, "lane-a", FOLLOWER_TTL_EXPIRED) == []
+
+
+def test_guard_ignores_stale_polled_status(tmp_path):
+    store = _store(tmp_path)
+    task_id = _task(store)
+    store.transition_task(task_id, "CANCELLED", event_type="TASK_CANCELLED", reason="done")
+    follower_expiry_recorder(store)("lane-a", task_id, "RUNNING", 900.0)  # stale snapshot
+    assert _events(store, "lane-a", FOLLOWER_TTL_EXPIRED) == []
+
+
+def test_guard_dedups_until_something_new_happens(tmp_path):
+    store = _store(tmp_path)
+    task_id = _task(store)
+    first = store.record_follower_expiry(task_id, session="lane-a", ttl_seconds=900,
+                                         settled_statuses=("COMPLETED", "CANCELLED"))
+    second = store.record_follower_expiry(task_id, session="lane-a", ttl_seconds=900,
+                                          settled_statuses=("COMPLETED", "CANCELLED"))
+    assert first["recorded"] is True and second == {"recorded": False, "reason": "DUPLICATE",
+                                                    "status": first["status"]}
+    store.claim_next_task("lane-a", claimed_by="progress", lease_seconds=60)  # a real new event
+    third = store.record_follower_expiry(task_id, session="lane-a", ttl_seconds=900,
+                                         settled_statuses=("COMPLETED", "CANCELLED"))
+    assert third["recorded"] is True
+    assert len(_events(store, "lane-a", FOLLOWER_TTL_EXPIRED)) == 2
+
+
+def test_guard_concurrent_writers_record_exactly_once(tmp_path):
+    store = _store(tmp_path)
+    task_id = _task(store)
+    barrier = threading.Barrier(8)
+    results: list[dict] = []
+
+    def worker():
+        barrier.wait(5)
+        results.append(_store(tmp_path).record_follower_expiry(
+            task_id, session="lane-a", ttl_seconds=900, settled_statuses=("COMPLETED",)))
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert sum(1 for r in results if r["recorded"]) == 1
+    assert len(_events(store, "lane-a", FOLLOWER_TTL_EXPIRED)) == 1
+
+
+def test_guard_never_changes_status_or_claim(tmp_path):
+    store = _store(tmp_path)
+    task_id = _task(store)
+    store.claim_next_task("lane-a", claimed_by="owner-x", lease_seconds=60)
+    before = store.get_task(task_id).to_dict()
+    assert store.record_follower_expiry(task_id, session="lane-a", ttl_seconds=1,
+                                        settled_statuses=())["recorded"] is True
+    after = store.get_task(task_id).to_dict()
+    for key in ("status", "claimed_by", "claim_token", "lease_expires_at", "attempt_count"):
+        assert after[key] == before[key]
+
+
+def test_store_without_guard_fails_closed(tmp_path):
+    class LegacyStore:
+        def record_event(self, **_kw):
+            raise AssertionError("unguarded insert must never be used")
+
+    follower_expiry_recorder(LegacyStore())("lane-a", "t1", "RUNNING", 900.0)  # no raise, no write

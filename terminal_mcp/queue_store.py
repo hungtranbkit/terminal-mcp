@@ -4277,6 +4277,36 @@ class QueueStore:
             self._record_event_locked(connection, session=session, task_id=task_id, event_type=event_type,
                                       reason=reason, metadata=metadata)
 
+    def record_follower_expiry(self, task_id: str, *, session: str, ttl_seconds: float,
+                               settled_statuses: tuple[str, ...]) -> dict[str, Any]:
+        """Atomically record ONE `FOLLOWER_TTL_EXPIRED` event, or nothing.
+
+        The status check and the insert share one `BEGIN IMMEDIATE`
+        transaction on the task row (the source of truth), so a task that
+        settled between the follower's last poll and this call is never
+        reported as stalled. Dedup: when the task's newest event is already a
+        follower expiry, nothing new happened since, so no second row is
+        written. Evidence only -- no status, claim or lane column is touched.
+        """
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT status FROM queue_tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return {"recorded": False, "reason": "TASK_NOT_FOUND"}
+            status = row["status"]
+            if status in settled_statuses:
+                return {"recorded": False, "reason": "SETTLED", "status": status}
+            last = connection.execute(
+                "SELECT event_type FROM queue_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                (task_id,)).fetchone()
+            if last is not None and last["event_type"] == "FOLLOWER_TTL_EXPIRED":
+                return {"recorded": False, "reason": "DUPLICATE", "status": status}
+            self._record_event_locked(
+                connection, session=session, task_id=task_id, event_type="FOLLOWER_TTL_EXPIRED",
+                reason=f"server-side follower stopped after {ttl_seconds:.0f}s; task still {status}",
+                metadata={"status_at_expiry": status, "ttl_seconds": ttl_seconds})
+            return {"recorded": True, "status": status}
+
     def list_events(self, session: str, limit: int = 50) -> list[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
