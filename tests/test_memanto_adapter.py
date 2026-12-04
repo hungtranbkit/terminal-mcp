@@ -140,3 +140,18 @@ def test_unreachable_is_bounded_fail_open(tmp_path):
     assert a.brief("p")["status"] == "degraded"
     assert a.checkpoint(project="p", task="t", summary="s")["status"] == "spooled"
     assert time.monotonic() - t < 3.0
+
+
+def test_flush_is_bounded_when_gateway_still_down(tmp_path, stub):
+    """QA (memanto-qa-20261204): terminal_memory_checkpoint flushes first; with N spooled
+    items and a dead gateway that used to cost N x (timeout x 2) before the new checkpoint."""
+    stub.status = 500
+    a = ma.build_from_env(_env(tmp_path, stub.url))
+    for i in range(8):
+        assert a.checkpoint(project="p", task="t", summary=f"s{i}", reason="progress")["status"] == "spooled"
+    before = len(stub.requests)
+    assert a.flush_outbox() == {"replayed": 0, "remaining": 8}
+    assert len(stub.requests) - before == 2  # first item only (1 try + 1 retry), then stop
+    stub.status = 200
+    assert a.flush_outbox(max_items=5) == {"replayed": 5, "remaining": 3}
+    assert a.flush_outbox() == {"replayed": 3, "remaining": 0}

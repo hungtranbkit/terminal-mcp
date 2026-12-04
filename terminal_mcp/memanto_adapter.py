@@ -23,6 +23,7 @@ Optional: TERMINAL_MCP_MEMANTO_TIMEOUT (s), TERMINAL_MCP_MEMANTO_OUTBOX (path).
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -119,33 +120,49 @@ class MemantoAdapter:
         if s in (200, 201):
             return {"status": "ok", **out}
         if s >= 500 and self.outbox is not None:
-            self.outbox.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.outbox, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"path": "/v1/checkpoints", "body": body}) + "\n")
+            self._spool(json.dumps({"path": "/v1/checkpoints", "body": body}))
             return {"status": "spooled", "idempotency_key": body["idempotency_key"],
                     "detail": out.get("detail", out.get("error"))}
         return {"status": "error", "http": s, **out}
 
-    def flush_outbox(self) -> dict:
+    def flush_outbox(self, *, max_items: int = 10, budget_s: float | None = None) -> dict:
+        """Replay spooled writes, bounded: stops at the FIRST still-failing item (gateway is
+        down, so the rest would only burn timeouts), after `max_items`, or when `budget_s`
+        (default: one call's timeout) is spent. Lines not attempted are kept in order.
+        The outbox is locked so a concurrent append/flush from another process is not lost."""
         if self.outbox is None or not self.outbox.exists():
             return {"replayed": 0, "remaining": 0}
-        keep, done = [], 0
-        for line in self.outbox.read_text(encoding="utf-8").splitlines():
-            try:
-                item = json.loads(line)
-            except ValueError:
-                continue
-            s, _ = self._post(item["path"], item["body"])
-            if s in (200, 201) or 400 <= s < 500:
-                done += 1
-            else:
-                keep.append(line)
-        tmp = self.outbox.with_suffix(".tmp")
-        tmp.write_text("".join(x + "\n" for x in keep), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(self.outbox)
+        budget = self.timeout if budget_s is None else budget_s
+        started = time.monotonic()
+        with open(self.outbox, "r+", encoding="utf-8") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            lines = fh.read().splitlines()
+            keep, done, stopped = [], 0, False
+            for i, line in enumerate(lines):
+                if stopped or i >= max_items or time.monotonic() - started > budget:
+                    keep.append(line)
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                s, _ = self._post(item["path"], item["body"])
+                if s in (200, 201) or 400 <= s < 500:
+                    done += 1
+                else:
+                    keep.append(line)
+                    stopped = True
+            fh.seek(0)
+            fh.write("".join(x + "\n" for x in keep))
+            fh.truncate()
         return {"replayed": done, "remaining": len(keep)}
+
+    def _spool(self, line: str) -> None:
+        self.outbox.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.outbox, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.write(line + "\n")
 
 
 def build_from_env(env: dict | None = None) -> MemantoAdapter | None:
