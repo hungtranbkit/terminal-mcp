@@ -1,3 +1,30 @@
+## 2026-12-03: start-time STATUS_PROBE_TIMEOUT despite inspect IDLE (branch `fix/direct-start-persist-before-probe-20261203`, stacked on #158, not deployed)
+
+- **Evidence.**
+  - Live HP 591b411 `direct_tasks.db` has no row for any start that returned `STATUS_PROBE_TIMEOUT dispatched=false`. The only matches are reasons quoting it.
+  - `_codex_direct_start` probed before it claimed its idempotency key or wrote anything.
+- **Causes, each reproduced by a test that fails on #158's `e48a325`:**
+  1. **Probe before persist:** a timeout left no durable trace and was returned as final.
+  2. **Own reader refused:** `_bounded_read` refused the SAME request's in-flight reader after its first wait expired. A cold bare-name read (2.9–4.1 s live) therefore could never be observed in one request, while `inspect` (its own key) showed IDLE.
+  3. **Inline owner health probe:** `terminal_status_bounded` and the qualified `resolve_session` ran the owner node's due health probe inline (`/v1/health` plus the execution probe, multi-second HTTP timeouts) regardless of budget. Before the fix this produced exactly `STATUS_PROBE_TIMEOUT`.
+- **Fix:**
+  - `compact_tools.py`: the key is claimed and a `phase=PREFLIGHT, input_sent=false` record stored before the first probe.
+  - The pre-send probe retries `STATUS_PROBE_TIMEOUT` and `NODE_UNREACHABLE` inside `timeout - min(6 s, timeout/2)` and waits on its own reader (`_bounded_read(owner=...)`).
+  - A failed preflight is stored `retryable=true`. A same-key retry re-claims it by compare-and-swap (`AuditStore.reclaim_idempotent_result`), as does a crashed PREFLIGHT older than 60 s. A SEND-phase receipt is never reclaimed.
+  - Non-Codex delegation is recorded, and the receipt carries `preflight.{attempts,elapsed_ms}`.
+  - `controller.py` `node_status_bounded`: the owner health check waits at most `min(1 s, 25 %)`, then uses last-known state while the probe finishes in the background.
+- **Verified on Dell:**
+  - `tests/test_codex_direct_dispatch.py` 29/29, of which 7 new tests are RED on `e48a325`.
+  - New controller tests are RED pre-fix.
+  - 36 related suites: 1155 passed, 0 failed.
+- **Review fixes (`724b8af`):** PREFLIGHT→SEND is a compare-and-swap from the call's own record; keyless starts write no pre-probe rows. The independent review found nothing else important.
+- **Staging canary** (Dell loopback, dedicated tmux socket `tmcp-canary-pb`, 3 s cold-read and NODE_UNREACHABLE injection; scripts in `~/.cache/terminal-mcp/staging-probe164-20261203/`):
+  - main: 2/10 started on the first try, and the same-key retry also failed;
+  - #158: 8/10;
+  - this PR: 10/10, 0 duplicate submits.
+- **Final regression:** 1157 passed across 36 suites.
+- **Next:** merge #158, then this. Release it with the next HP packet revision; HP is still on 591b411, and #152 also awaits release. After release, run the five-node canary described in the PR #164 comment.
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.

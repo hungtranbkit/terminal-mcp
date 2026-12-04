@@ -28,6 +28,12 @@ MAX_REASON_CHARS = 500
 # 2.0 s wait turned every first start into STATUS_PROBE_TIMEOUT dispatched=false. The same
 # value is handed to the status read itself so its own deadline matches the wait.
 DIRECT_START_PREFLIGHT_SECONDS = 6.0
+# Errors a pre-send probe may retry inside its own budget: nothing was sent,
+# and a node that missed one health beat is not a failed start.
+DIRECT_START_TRANSIENT_ERRORS = frozenset({"STATUS_PROBE_TIMEOUT", "NODE_UNREACHABLE"})
+# A PREFLIGHT record older than this belongs to a crashed call (nothing sent).
+DIRECT_START_PREFLIGHT_STALE_SECONDS = 60.0
+DIRECT_START_DELEGATED = "DELEGATED_TO_LEGACY"
 SYNC_WAIT_BUDGET_SECONDS = min(15, max(1, int(os.environ.get("MCP_LONG_CALL_MAX_SEC", "10"))))
 DEFAULT_WAIT_SECONDS = 20
 MAX_SEND_WAIT_SECONDS = 20
@@ -474,26 +480,35 @@ class CompactTerminalTools:
         self._read_lock = threading.Lock()
         self._reads: dict[tuple, Future] = {}
 
-    def _bounded_read(self, key: tuple, read: Callable, seconds: float) -> dict[str, Any]:
+    def _bounded_read(self, key: tuple, read: Callable, seconds: float, *,
+                      owner: object = None) -> dict[str, Any]:
         """Bound read-only I/O without cancelling or duplicating an in-flight probe.
 
         A stalled node may ignore its transport timeout. Keep at most 32 daemon
         readers and one per operation/target; never run a mutation here. A result
         left over from an earlier timed-out call is discarded before a fresh
         probe, since a stale IDLE observation must not complete new work.
+
+        `owner` identifies the request that started a reader. The SAME request
+        may wait on its own in-flight reader again (it began inside this
+        request, so its answer is not stale); any other caller is still refused.
+        Without this, a request whose first wait expired could never observe
+        the target again until that reader finished -- the "inspect says IDLE
+        but start says STATUS_PROBE_TIMEOUT" symptom.
         """
         if seconds <= 0:
             return {"error": "STATUS_PROBE_TIMEOUT"}
         with self._read_lock:
             self._reads = {k: f for k, f in self._reads.items() if not f.done()}
             future = self._reads.get(key)
-            if future is not None:
+            if future is not None and (owner is None or getattr(future, "tmcp_owner", None) is not owner):
                 # Do not reuse an observation begun before this request.
                 return {"error": "STATUS_PROBE_TIMEOUT"}
             if future is None:
                 if len(self._reads) >= 32:
                     return {"error": "STATUS_PROBE_TIMEOUT"}
                 future = Future()
+                future.tmcp_owner = owner  # type: ignore[attr-defined]
                 self._reads[key] = future
                 def run():
                     try:
@@ -1315,9 +1330,19 @@ class CompactTerminalTools:
                             request_key: str | None) -> dict[str, Any] | None:
         """Immediate Codex startup; None preserves non-Codex legacy behavior.
 
-        The audit reservation is written before input. Its pending result is
-        durable too: a crash or concurrent retry can inspect/recover the same
-        submission, but can never replay the text through this entry point.
+        The audit reservation is written before the first status probe (phase
+        PREFLIGHT) and again before input (phase SEND). A probe that cannot
+        observe the target is stored as retryable with input_sent=False; the
+        same key may then re-run exactly once at a time (compare-and-swap).
+        Anything past PREFLIGHT is never replayed through this entry point.
+
+        OWNERSHIP FENCE. Each call that takes the key gets a fresh random
+        ``generation`` in its PREFLIGHT record. Every later write by that call
+        (the preflight error receipt, the non-Codex delegation marker, the
+        PREFLIGHT -> SEND step and every final receipt) is a compare-and-swap
+        from the exact record this call last wrote. If a newer call reclaimed
+        the key meanwhile (a stale PREFLIGHT), the swap fails and this call
+        returns the CURRENT receipt without sending, delegating or writing.
         """
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or not 0 < timeout <= MAX_SEND_WAIT_SECONDS):
@@ -1329,43 +1354,147 @@ class CompactTerminalTools:
         cache_key = "codex-direct-start:" + hashlib.sha256(key.encode()).hexdigest()
         digest = hashlib.sha256(json.dumps([target, text], ensure_ascii=False).encode()).hexdigest()
         audit = getattr(self.terminal, "audit", None)
-        if audit is not None:
-            saved = audit.get_idempotent_result(cache_key)
-            if saved is not None:
-                if saved.get("request_digest") != digest:
-                    return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
-                return saved["result"]
         if not hasattr(self.controller, "terminal_status"):
-            return None
-        deadline = self.monotonic() + float(timeout)
-        def observe() -> dict[str, Any]:
-            budget = min(max(0.0, deadline - self.monotonic()), DIRECT_START_PREFLIGHT_SECONDS)
-            return self._bounded_read(("direct-start", target),
-                lambda: self._status(target, timeout_seconds=budget), budget)
-        try:
-            before = observe()
-        except Exception:
-            return {"status": "FAILED", "error": "DIRECT_STATUS_UNAVAILABLE", "dispatched": False}
-        if before.get("error"):
-            return {"status": "FAILED", "error": before["error"], "dispatched": False}
-        if before.get("agent_type") != "codex":
-            return None
+            saved = audit.get_idempotent_result(cache_key) if audit is not None else None
+            if saved is None:
+                return None
+            if saved.get("request_digest") != digest:
+                return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+            prior = saved.get("result") or {}
+            return None if prior.get("status") == DIRECT_START_DELEGATED else prior
         base = {"action": "start", "mode": "direct", "session": target,
                 "request_key": key, "idempotency_key": cache_key,
                 "dispatched": False, "client_polling": False}
-        if audit is None:
-            return {**base, "status": "FAILED", "error": "DIRECT_AUDIT_UNAVAILABLE"}
         pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS",
                    "next_action": "Inspect this request; do not resend with a new key."}
-        if not audit.claim_idempotency_key(cache_key):
+        generation = uuid.uuid4().hex
+        preflight_pending = {**pending, "phase": "PREFLIGHT", "input_sent": False,
+                             "preflight_started_at": time.time(), "generation": generation}
+
+        def record(result: dict[str, Any]) -> dict[str, Any]:
+            return {"request_digest": digest, "result": result}
+
+        # The stored record this call owns, or None while it owns nothing.
+        held: dict[str, Any] = {"record": None}
+
+        def current_receipt() -> dict[str, Any]:
+            """What a call that lost the key answers: the newer owner's
+            receipt, unchanged. A delegation marker is not a receipt, and the
+            loser must not delegate a second time, so it gets an explicit
+            nothing-sent answer instead."""
+            latest = (audit.get_idempotent_result(cache_key) or {}).get("result")
+            if not latest:
+                return pending
+            if latest.get("status") == DIRECT_START_DELEGATED:
+                return {**base, "status": "FAILED", "error": "DIRECT_START_OWNERSHIP_LOST",
+                        "input_sent": False, "delegated_by": "another call with this key",
+                        "next_action": "Another call with this key owns it. Inspect; do not resend."}
+            return latest
+
+        def owned_write(result: dict[str, Any]) -> bool:
+            """Compare-and-swap from the record this call holds. False means
+            ownership was lost: nothing was written."""
+            if held["record"] is None:
+                return False
+            if not audit.reclaim_idempotent_result(cache_key, held["record"], record(result)):
+                return False
+            held["record"] = record(result)
+            return True
+
+        def finish(result: dict[str, Any]) -> dict[str, Any]:
+            if held["record"] is None:  # keyless start: the key is unique to this call
+                audit.store_idempotent_result(cache_key, record(result))
+                return result
+            return result if owned_write(result) else current_receipt()
+
+        # PERSIST BEFORE PROBE. The key is claimed and a PREFLIGHT record is
+        # durable before any status read, so a probe that times out leaves a
+        # recoverable, inspectable "nothing was sent" receipt instead of no
+        # trace at all (the live HP failures had no row anywhere).
+        # A keyless start cannot be retried, so it gets no pre-probe row.
+        persist_preflight = audit is not None and request_key is not None
+        if persist_preflight and not audit.claim_idempotency_key(cache_key):
+            saved = audit.get_idempotent_result(cache_key)
+            if saved is None:
+                return pending  # claimed by a concurrent call that has not stored yet
+            if saved.get("request_digest") != digest:
+                return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+            prior = saved.get("result") or {}
+            if prior.get("status") == DIRECT_START_DELEGATED:
+                return None  # first call decided: not Codex, legacy path owns it
+            stale_preflight = (prior.get("phase") == "PREFLIGHT"
+                               and prior.get("error") == "DIRECT_DISPATCH_IN_PROGRESS"
+                               and time.time() - float(prior.get("preflight_started_at") or 0)
+                               > DIRECT_START_PREFLIGHT_STALE_SECONDS)
+            retryable = prior.get("retryable") is True and prior.get("input_sent") is False
+            if not (retryable or stale_preflight):
+                return prior
+            # Nothing was ever sent for this key: exactly one retry may re-run it.
+            if not audit.reclaim_idempotent_result(cache_key, saved, record(preflight_pending)):
+                return current_receipt()
+            held["record"] = record(preflight_pending)
+        elif persist_preflight:
+            # This call just won the INSERT: the row is ours and still empty.
+            audit.store_idempotent_result(cache_key, record(preflight_pending))
+            held["record"] = record(preflight_pending)
+
+        deadline = self.monotonic() + float(timeout)
+        # The pre-send probe may retry inside the request, but leaves a reserve
+        # for the post-send RUNNING confirmation.
+        preflight_deadline = deadline - min(DIRECT_START_PREFLIGHT_SECONDS, float(timeout) / 2)
+        owner = object()
+        probe = {"attempts": 0, "started": self.monotonic()}
+
+        def observe(until: float, *, retry: bool = False) -> dict[str, Any]:
+            while True:
+                budget = min(max(0.0, until - self.monotonic()), DIRECT_START_PREFLIGHT_SECONDS)
+                probe["attempts"] += 1
+                result = self._bounded_read(
+                    ("direct-start", target),
+                    lambda budget=budget: self._status(target, timeout_seconds=budget),
+                    budget, owner=owner)
+                if (not retry or result.get("error") not in DIRECT_START_TRANSIENT_ERRORS
+                        or until - self.monotonic() <= 0.05):
+                    return result
+                self.sleep(min(.25, max(0.0, until - self.monotonic())))
+
+        def preflight_view(error: str | None) -> dict[str, Any]:
+            return {"attempts": probe["attempts"], "error": error,
+                    "elapsed_ms": int(1000 * max(0.0, self.monotonic() - probe["started"]))}
+
+        try:
+            before = observe(max(preflight_deadline, self.monotonic() + 0.001), retry=True)
+        except Exception:
+            before = {"error": "DIRECT_STATUS_UNAVAILABLE"}
+        if before.get("error"):
+            failed = {**base, "status": "FAILED", "error": before["error"], "dispatched": False,
+                      "input_sent": False, "retryable": True, "phase": "PREFLIGHT",
+                      "preflight": preflight_view(before["error"]),
+                      "next_action": "Nothing was sent. Retry with the same idempotency key."}
+            return finish(failed) if persist_preflight else failed
+        if before.get("agent_type") != "codex":
+            if persist_preflight and not owned_write({"status": DIRECT_START_DELEGATED}):
+                return current_receipt()  # a newer owner decides; never delegate twice
+            return None
+        if audit is None:
+            return {**base, "status": "FAILED", "error": "DIRECT_AUDIT_UNAVAILABLE"}
+        base = {**base, "preflight": preflight_view(None)}
+        pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS", "phase": "SEND",
+                   "next_action": "Inspect this request; do not resend with a new key."}
+        if persist_preflight:
+            pending = {**pending, "generation": generation}
+            # PREFLIGHT -> SEND is a compare-and-swap from THIS call's own
+            # PREFLIGHT record (generation included): if a stalled call was
+            # reclaimed as stale in the meantime, exactly one may go on to send.
+            if not owned_write(pending):
+                return current_receipt()
+        elif not audit.claim_idempotency_key(cache_key):
             saved = audit.get_idempotent_result(cache_key)
             if saved is not None and saved.get("request_digest") != digest:
                 return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
             return saved["result"] if saved else pending
-        def finish(result: dict[str, Any]) -> dict[str, Any]:
-            audit.store_idempotent_result(cache_key, {"request_digest": digest, "result": result})
-            return result
-        finish(pending)
+        else:
+            finish(pending)
         try:
             legacy_lookup = self.handlers.get("legacy_task_by_request_key")
             legacy = legacy_lookup(key) if legacy_lookup is not None else None
@@ -1385,7 +1514,7 @@ class CompactTerminalTools:
                                "next_action": "Inspect submission evidence; do not retype the prompt."})
             state = "UNKNOWN"
             while self.monotonic() < deadline:
-                after = observe()
+                after = observe(deadline)
                 state = after.get("state", "UNKNOWN")
                 if after.get("error") or after.get("input_required") or state == "WAITING_INPUT":
                     break
