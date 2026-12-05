@@ -32,7 +32,11 @@
 
 **6. Send deadline (F4).** Every timed send carries `deadline = not_after - skew`. It is checked:
 - in the supervisor right before the send call, which returns `SEND_DEADLINE_PASSED` and `receipt NOT_SENT`;
-- in core, immediately before the **first** pane write of that send, whatever write path comes first (text, keys, or the Codex watchdog), on the writing host's clock. That gives `SEND_DEADLINE_PASSED` with `sent=false` and `enter_sent=false`. The Enter after text that is already typed is not withheld, because withholding it would strand the text;
+- in core, inside the fenced tmux write itself (`TmuxClient.send_text_pinned` / `send_keys_pinned` call it after `load-buffer`, immediately before the fenced paste or key), for the **first actual** pane write of that send, whatever write path comes first (text, keys, or the Codex watchdog's injection), on the writing host's clock. That gives `SEND_DEADLINE_PASSED` with `sent=false` and `enter_sent=false`:
+  - a write that writes nothing (the empty text of an Enter-only recovery) does not consume the check, so the recovery Enter is checked;
+  - on the Codex watchdog path the check runs after the durable submission record, immediately before the injection;
+  - a timed send without a pin is refused (`SEND_DEADLINE_REQUIRES_PIN`), never sent ungated;
+  - the Enter after text that is already typed is not withheld, because withholding it would strand the text;
 - on remote nodes, through the **new** endpoint `/send-pinned-deadline`. An old node answers 404, which becomes `PINNED_DEADLINE_UNSUPPORTED`, and the client never falls back to `/send-pinned`. A deadline without a pin is refused (`SEND_DEADLINE_REQUIRES_PIN`) and never silently dropped;
 - for a timed recovery Enter, through the same deadline-carrying pinned path. The unpinned `activate` path is not used.
 
@@ -63,6 +67,7 @@ These are constructor parameters of `DirectTaskSupervisor`.
 - **Clock skew must be bounded.** With an unbounded skew, a time bound cannot fence. That would need a per-write round trip to the authority.
 - **The node HTTP timeout must be ≤ `send_budget`.**
 - **The node's check runs on the node's clock.** That clock counts toward `skew`.
+- **Gate-to-write pause must be ≤ `send_budget` (typed residual `F4_RESIDUAL_WRITE_PAUSE`).** The deadline is checked in the writing process right before it asks the tmux server for the fenced write; tmux cannot evaluate the time itself (`if-shell -F` does not expand time formats, verified on tmux 3.6). A write that starts at the deadline still lands before the successor can exist as long as the pause between the check and tmux executing the write is at most `send_budget`, because `G >= 2*skew + send_budget`. An unbounded pause (a process stopped for longer than `send_budget`) is not covered by a time-bound fence; closing it needs a write-time round trip to the authority, which is out of scope here.
 - **v1 superseded parking is unchanged.** It still moves the state to `WAITING_INPUT/FENCE_SUPERSEDED`; v2's expiry parking keeps the state instead.
 
 ## Rollback
