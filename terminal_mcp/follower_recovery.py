@@ -13,7 +13,13 @@ Rules:
   dispatched task (RUNNING/VERIFYING), which only observes and completes. A task
   that is not confirmed dispatched (QUEUED/PRECHECK/READY/DISPATCHING/
   WAITING_SESSION) is never re-followed automatically. A DISPATCH_UNCERTAIN task
-  is never retried: it is a typed blocker that needs a human.
+  is never retried: it is a typed blocker that needs a human. A re-follow window
+  steps through `QueueEngine.observe_task(session, task_id)`, never the lane-wide
+  `tick`: it acts only while that task is the lane's current RUNNING/VERIFYING
+  task, never claims/reviews/dispatches, and never sends (#169 Codex P1).
+- **Equivalent diagnoses only are deduplicated.** A changed cause, status, node,
+  error code or auth pattern records a new typed blocker carrying
+  `blocker_changed_from` (#169 Codex P2).
 - **Typed causes.** STATUS_PROBE_TIMEOUT, CONNECTION_LOST, SESSION_LOST,
   AUTH_EXPIRED (including a Claude pane that reads IDLE while asking for
   /login), DISPATCH_UNCERTAIN, WAITING_INPUT, IDLE_NO_COMPLETION, STILL_RUNNING,

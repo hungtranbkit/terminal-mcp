@@ -73,9 +73,10 @@ def _diag(observed, tail=""):
 
 
 def _follower(store, clock, ticks, recorder):
+    # Re-follow windows step through the task-scoped observation (#169 P1).
     return StartedTaskFollower(lambda s: ticks.append(s), _status(store), poll_interval_seconds=1.0,
                                ttl_seconds=5.0, monotonic=clock.monotonic, sleep=clock.sleep,
-                               on_expired=recorder)
+                               on_expired=recorder, observe=lambda s, _task_id: ticks.append(s))
 
 
 # -- classification ----------------------------------------------------------
@@ -213,7 +214,8 @@ def test_task_settling_during_refollow_stops_without_blocker(tmp_path):
 
     recorder = follower_expiry_recorder(store, diagnose=_diag({"state": "RUNNING"}), max_refollows=2)
     StartedTaskFollower(tick, _status(store), ttl_seconds=5.0, monotonic=clock.monotonic,
-                        sleep=clock.sleep, on_expired=recorder)._body("lane-a", task_id)
+                        sleep=clock.sleep, on_expired=recorder,
+                        observe=lambda s, _task_id: tick(s))._body("lane-a", task_id)
     assert len(_events(store, REFOLLOW)) == 1
     assert _events(store, FOLLOWER_TTL_EXPIRED) == []
 

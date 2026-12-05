@@ -366,6 +366,18 @@ class HarnessRunOwnsTask(RuntimeError):
             f"same run, or harness_cancel first if the attempt really should end.")
 
 
+def _follower_diagnosis_key(status: Any, cause: Any, checkpoint: Any) -> str:
+    """Equivalence key for follower-expiry diagnoses (terminal-mcp#169, Codex P2).
+
+    Two diagnoses are equivalent when the task status, typed cause, observed
+    state, error code, node and auth pattern all match. The tail hash and the
+    TTL are left out: scrollback moves on every probe without changing what an
+    operator has to do."""
+    cp = checkpoint if isinstance(checkpoint, dict) else {}
+    return json.dumps([status, cause or None, cp.get("observed_state"), cp.get("observed_error"),
+                       cp.get("node_id"), cp.get("auth_pattern")], separators=(",", ":"))
+
+
 class InvalidTransitionError(ValueError):
     """Raised by transition_task when (from_status -> to_status) is not
     in VALID_TRANSITIONS -- e.g. COMPLETED -> RUNNING, or QUEUED ->
@@ -4322,23 +4334,36 @@ class QueueStore:
                               "checkpoint": diagnosis.get("checkpoint")})
                 return {"recorded": True, "refollow": True, "attempt": used + 1, "status": status,
                         "cause": cause}
-            last = connection.execute(
-                "SELECT event_type FROM queue_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-                (task_id,)).fetchone()
-            if last is not None and last["event_type"] == "FOLLOWER_TTL_EXPIRED":
-                return {"recorded": False, "reason": "DUPLICATE", "status": status}
             action, guidance = ADMIN_ACTIONS.get(cause, (None, None))
+            key = _follower_diagnosis_key(status, diagnosis and cause, diagnosis.get("checkpoint"))
+            last = connection.execute(
+                "SELECT event_type, metadata FROM queue_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                (task_id,)).fetchone()
+            changed_from = None
+            if last is not None and last["event_type"] == "FOLLOWER_TTL_EXPIRED":
+                # Codex #169 P2: only an EQUIVALENT diagnosis is a duplicate. A
+                # changed cause, status, node, error code or auth pattern is new
+                # evidence and becomes the task's newest typed blocker.
+                previous = _parse_json_object(last["metadata"])
+                if previous.get("diagnosis_key", _follower_diagnosis_key(
+                        previous.get("status_at_expiry"), previous.get("blocker"),
+                        previous.get("checkpoint"))) == key:
+                    return {"recorded": False, "reason": "DUPLICATE", "status": status}
+                changed_from = previous.get("blocker")
             self._record_event_locked(
                 connection, session=session, task_id=task_id, event_type="FOLLOWER_TTL_EXPIRED",
                 reason=(f"server-side follower stopped after {ttl_seconds:.0f}s; task still {status}"
                         + (f"; blocker {cause}" if diagnosis else "")),
-                metadata={"status_at_expiry": status, "ttl_seconds": ttl_seconds,
+                metadata={"status_at_expiry": status, "ttl_seconds": ttl_seconds, "diagnosis_key": key,
+                          **({"blocker_changed_from": changed_from} if last is not None
+                             and last["event_type"] == "FOLLOWER_TTL_EXPIRED" else {}),
                           **({"blocker": cause, "admin_action": action, "guidance": guidance,
                               "approval_required": True, "auto_retry": False,
                               "refollows_used": used, "max_refollows": limit,
                               "checkpoint": diagnosis.get("checkpoint")} if diagnosis else {})})
             return {"recorded": True, "status": status,
-                    **({"refollow": False, "blocker": cause, "admin_action": action} if diagnosis else {})}
+                    **({"refollow": False, "blocker": cause, "admin_action": action,
+                        "changed_from": changed_from} if diagnosis else {})}
 
     def list_events(self, session: str, limit: int = 50) -> list[dict[str, Any]]:
         with self._connection() as connection:

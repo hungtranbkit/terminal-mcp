@@ -68,8 +68,15 @@ class StartedTaskFollower:
                  max_concurrent: int = DEFAULT_MAX_CONCURRENT,
                  monotonic: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep,
-                 on_expired: Callable[[str, str, str | None, float], None] | None = None) -> None:
+                 on_expired: Callable[[str, str, str | None, float], None] | None = None,
+                 observe: Callable[[str, str], Any] | None = None) -> None:
         self.tick = tick
+        # The re-follow step (terminal-mcp#169, Codex P1): task-scoped and
+        # observation-only, e.g. `QueueEngine.observe_task`. A re-follow window
+        # NEVER calls the lane-wide `tick`, which could claim the lane's next
+        # task once the followed one settles. Without it, a re-follow window
+        # only polls the task row (fail closed).
+        self.observe = observe
         self.task_status = task_status
         self.poll_interval_seconds = poll_interval_seconds
         self.ttl_seconds = ttl_seconds
@@ -112,10 +119,14 @@ class StartedTaskFollower:
             return task.get("status")
         return result.get("status")
 
-    def run_until_settled(self, session: str, task_id: str) -> str:
+    def run_until_settled(self, session: str, task_id: str, *, observe_only: bool = False) -> str:
         """Tick `session` until `task_id` settles, the TTL expires, or the
         task becomes unreadable. Returns the reason it stopped -- used
-        directly by the tests, and by the thread body below."""
+        directly by the tests, and by the thread body below.
+
+        With `observe_only` (every re-follow window) the step is
+        `observe(session, task_id)` instead of the lane-wide tick, or nothing
+        at all when no observation step is wired."""
         deadline = self.monotonic() + self.ttl_seconds
         while True:
             status = self.status_of(task_id)
@@ -126,7 +137,10 @@ class StartedTaskFollower:
             if self.monotonic() >= deadline:
                 return "TTL_EXPIRED"
             try:
-                self.tick(session)
+                if not observe_only:
+                    self.tick(session)
+                elif self.observe is not None:
+                    self.observe(session, task_id)
             except Exception:  # noqa: BLE001 -- one bad tick must not end the follow
                 _LOGGER.warning("follower tick failed for session %s", session, exc_info=True)
             self.sleep(self.poll_interval_seconds)
@@ -190,7 +204,7 @@ class StartedTaskFollower:
                 refollows += 1
                 _LOGGER.warning("follower re-following task %s on %s (%s/%s, cause %s)", task_id, session,
                                 decision.get("attempt"), self.MAX_LOCAL_REFOLLOWS, decision.get("cause"))
-                reason = self.run_until_settled(session, task_id)
+                reason = self.run_until_settled(session, task_id, observe_only=True)
         finally:
             self._release(task_id)
 
