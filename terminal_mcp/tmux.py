@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from .models import SessionIdentity, SessionInfo
@@ -221,7 +222,11 @@ class TmuxClient:
         if response != "TMCP_INSTANCE_WRITE":
             raise TmuxError("tmux did not confirm the fenced write outcome")
 
-    def send_text_pinned(self, identity: SessionIdentity, text: str) -> None:
+    def send_text_pinned(self, identity: SessionIdentity, text: str, *,
+                         before_write: Callable[[], None] | None = None) -> None:
+        """`before_write` (pf-fence-v2 F4) runs immediately before the fenced
+        paste, after the buffer is loaded; it is NOT called when nothing is
+        written (empty text), so a caller's first-write gate stays armed."""
         if not text:
             return
         # Text is data on stdin, never interpolated into a tmux command list.
@@ -234,14 +239,19 @@ class TmuxClient:
             if result.returncode != 0:
                 raise TmuxError(result.stderr.strip() or "tmux load-buffer failed")
             bracket = "-p " if len(text.encode("utf-8")) >= PASTE_BUFFER_THRESHOLD else ""
+            if before_write is not None:
+                before_write()
             self._instance_write(identity, f"paste-buffer {bracket}-r -b {buffer_name} -t {identity.pane_id}")
         finally:
             self._run(["delete-buffer", "-b", buffer_name], check=False)
 
-    def send_keys_pinned(self, identity: SessionIdentity, keys: list[str]) -> None:
+    def send_keys_pinned(self, identity: SessionIdentity, keys: list[str], *,
+                         before_write: Callable[[], None] | None = None) -> None:
         for key in keys:
             if key not in {"Enter", "Escape", "Tab"}:
                 raise TmuxError("Unsupported pinned input key")
+            if before_write is not None:
+                before_write()
             self._instance_write(identity, f"send-keys -t {identity.pane_id} {key}")
 
     def send_text(self, session: str, text: str, press_enter: bool) -> None:

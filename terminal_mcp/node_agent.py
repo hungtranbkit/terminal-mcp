@@ -26,6 +26,8 @@ never blocks any session operation on the heartbeat loop's own success).
 """
 from __future__ import annotations
 
+import math
+
 import argparse
 from contextlib import asynccontextmanager
 import hashlib
@@ -844,6 +846,31 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         ))
         return JSONResponse(result)
 
+    async def session_send_pinned_deadline(request: Request) -> JSONResponse:
+        """pf-fence-v2 (F4): /send-pinned plus an absolute send_deadline that
+        is checked on THIS node immediately before the first pane write."""
+        if (blocked := require_auth(request)) is not None:
+            return blocked
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        instance = body.get("expected_instance") if isinstance(body, dict) else None
+        if not isinstance(instance, str) or len(instance) != 64 or any(c not in "0123456789abcdef" for c in instance):
+            return JSONResponse({"error": "INVALID_SESSION_INSTANCE"}, status_code=400)
+        deadline = body.get("send_deadline")
+        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
+            return JSONResponse({"error": "INVALID_SEND_DEADLINE"}, status_code=400)
+        result = await anyio.to_thread.run_sync(lambda: client.send_text(
+            request.path_params["name"], body.get("text", ""), bool(body.get("press_enter")),
+            bool(body.get("dry_run")), idempotency_key=body.get("idempotency_key"),
+            expected_instance=instance, require_idle=bool(body.get("require_idle")),
+            prompt_response=bool(body.get("prompt_response", False)), origin=body.get("origin"),
+            trace_id=body.get("trace_id"), parent_turn_id=body.get("parent_turn_id"),
+            depth=int(body.get("depth") or 0), send_deadline=float(deadline),
+        ))
+        return JSONResponse(result)
+
     async def session_send_keys(request: Request) -> JSONResponse:
         if (blocked := require_auth(request)) is not None:
             return blocked
@@ -1264,6 +1291,7 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         Route("/v1/sessions/{name}/send", session_send, methods=["POST"]),
         Route("/v1/sessions/{name}/send-guarded", session_send_guarded, methods=["POST"]),
         Route("/v1/sessions/{name}/send-pinned", session_send_pinned, methods=["POST"]),
+        Route("/v1/sessions/{name}/send-pinned-deadline", session_send_pinned_deadline, methods=["POST"]),
         Route("/v1/sessions/{name}/send-keys", session_send_keys, methods=["POST"]),
         Route("/v1/input-context", input_context, methods=["GET"]),
         Route("/v1/sessions/{name}/detach", detach_session, methods=["POST"]),
