@@ -448,13 +448,19 @@ class DirectTaskStore:
         return result
 
     @staticmethod
-    def _fence_admit(connection: sqlite3.Connection, fence: dict[str, Any]) -> int | None:
+    def _fence_admit(connection: sqlite3.Connection, fence: dict[str, Any]) -> tuple[str, int] | None:
         """Inside the caller's transaction: None if admitted (high-water mark
-        raised to this generation), else the higher stored generation."""
-        row = connection.execute("SELECT generation FROM direct_task_fences WHERE authority = ?",
+        raised to this generation), else ``(error, stored generation)``.
+
+        D1 mints every generation for exactly one holder, so the same
+        generation presented by a different holder is a forgery or a replay
+        (review F2): FENCE_HOLDER_MISMATCH, nothing stored or sent."""
+        row = connection.execute("SELECT generation, holder FROM direct_task_fences WHERE authority = ?",
                                  (fence["authority"],)).fetchone()
         if row is not None and fence["generation"] < row["generation"]:
-            return int(row["generation"])
+            return "FENCE_STALE", int(row["generation"])
+        if row is not None and fence["generation"] == row["generation"] and fence["holder"] != row["holder"]:
+            return "FENCE_HOLDER_MISMATCH", int(row["generation"])
         connection.execute(
             "INSERT INTO direct_task_fences (authority, generation, holder, updated_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(authority) DO UPDATE SET generation = excluded.generation, holder = excluded.holder, "
@@ -484,9 +490,9 @@ class DirectTaskStore:
             if fence is not None:
                 # FIRST, in the same transaction as the insert: a stale holder
                 # gets nothing -- no row, no dedup view, no send.
-                current = self._fence_admit(connection, fence)
-                if current is not None:
-                    return {"fence_stale": True, "current_generation": current}
+                refused = self._fence_admit(connection, fence)
+                if refused is not None:
+                    return {"fence_refused": refused[0], "current_generation": refused[1]}
             if task.get("idempotency_key"):
                 existing = connection.execute(
                     "SELECT * FROM direct_tasks WHERE idempotency_key = ?",
@@ -494,7 +500,10 @@ class DirectTaskStore:
                 if existing is not None:
                     if (fence is not None and existing["completed_at"] is None
                             and existing["target"] == task["target"]
-                            and existing["request_digest"] in (None, task.get("request_digest"))):
+                            # Review F7: a legacy row without a digest cannot
+                            # prove it is the same request; never adopt it.
+                            and existing["request_digest"] is not None
+                            and existing["request_digest"] == task.get("request_digest")):
                         # The admitted (current) holder adopts the task, so
                         # its continuations are fenced by this generation.
                         connection.execute(
@@ -606,6 +615,28 @@ class DirectTaskStore:
                 "AND (fence_authority IS NULL OR fence_generation >= COALESCE((SELECT f.generation "
                 "FROM direct_task_fences f WHERE f.authority = direct_tasks.fence_authority), 0))",
                 (*fields.values(), task_id, expected_dispatches, expected_receipt))
+            if cursor.rowcount != 1:
+                return None
+            return self._row(connection.execute(
+                "SELECT * FROM direct_tasks WHERE task_id = ?", (task_id,)).fetchone())
+
+    def claim_recovery(self, task_id: str, expected_attempts: int, **fields: Any) -> dict[str, Any] | None:
+        """Compare-and-swap the Enter-only recovery claim (review F5).
+
+        The fence predicate is evaluated in the SAME statement as the
+        recovery_attempts increment, exactly as in claim_dispatch, so a
+        takeover between "check" and "claim" cannot let a deposed holder's
+        composer text be submitted. None when not claimed."""
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                f"UPDATE direct_tasks SET {assignments}, recovery_attempts = ? WHERE task_id = ? "
+                "AND completed_at IS NULL AND COALESCE(recovery_attempts, 0) = ? "
+                "AND (fence_authority IS NULL OR fence_generation >= COALESCE((SELECT f.generation "
+                "FROM direct_task_fences f WHERE f.authority = direct_tasks.fence_authority), 0))",
+                (*fields.values(), expected_attempts + 1, task_id, expected_attempts))
             if cursor.rowcount != 1:
                 return None
             return self._row(connection.execute(
@@ -812,8 +843,8 @@ class DirectTaskSupervisor:
             "dispatch_channel": principal.channel, "dispatch_service": principal.service,
             "verified_requester": principal.requester,
         }, exclusive_target=True, fence=fence)
-        if task.get("fence_stale"):
-            return {"status": "FAILED", "error": "FENCE_STALE",
+        if task.get("fence_refused"):
+            return {"status": "FAILED", "error": task["fence_refused"],
                     "fence": {"authority": fence["authority"], "current": task["current_generation"]}}
         echo = {"fence": {"authority": fence["authority"], "accepted": fence["generation"]}} if fence else {}
         if task.get("conflict"):
@@ -821,6 +852,11 @@ class DirectTaskSupervisor:
                     "task": self._view(task), **echo,
                     "next_action": "complete or cancel that task first (supervise_complete / supervise_cancel)"}
         if task.get("deduplicated"):
+            if fence is not None and task.get("request_digest") is None:
+                # Review F7: a fenced caller is never handed an unadoptable
+                # legacy row as if it were its own (the fence stays unchanged).
+                return {"status": "FAILED", "error": "FENCE_ADOPT_UNVERIFIABLE", "task_id": task["task_id"],
+                        "next_action": "legacy task without a request digest: cancel it or let it finish"}
             return {**self._deduplicated(task, request_digest, target), **echo}
         with self._lock:
             task = self._tick_task(task)
@@ -1350,10 +1386,15 @@ class DirectTaskSupervisor:
                          else ""))
             return self.store.update(task["task_id"], **fields, reason=reason)
         key = f"direct-task:{task['task_id']}:recover:{task['dispatches']}:{attempts + 1}"
-        if task.get("fence_authority") and self.store.fence_superseded(task["task_id"]):
-            return self._park_superseded(task)
-        task = self.store.update(task["task_id"], **fields, recovery_attempts=attempts + 1,
-                                 last_recovery_at=now)
+        claimed = self.store.claim_recovery(task["task_id"], attempts, **fields, last_recovery_at=now)
+        if claimed is None:
+            # Not claimed: deposed by a takeover (park, no Enter) or another
+            # writer already took this attempt. Never press Enter.
+            current = self.store.get(task["task_id"]) or task
+            if current.get("fence_authority") and self.store.fence_superseded(task["task_id"]):
+                return self._park_superseded(current)
+            return current
+        task = claimed
         try:
             if task.get("session_instance") or self._require_instance:
                 result = self._send_to_instance(task, "", key)

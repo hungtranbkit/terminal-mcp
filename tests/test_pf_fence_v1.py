@@ -395,3 +395,131 @@ def test_concurrent_takeover_by_authorized_holders_leaves_one_current_generation
         else:  # ordered before or after the generation-3 admits
             assert reply.get("error") == "FENCE_STALE" or reply["fence"]["accepted"] == 2
     assert [s[1] for s in receiver.sends].count("one") == 1
+
+
+# -- review 7431722466: F2 (equal generation, other holder), F5 (recovery CAS), F7 (legacy adopt) --
+
+def test_equal_generation_with_a_different_holder_is_refused_before_persist(tmp_path):
+    receiver = Receiver()
+    sup = make(tmp_path, receiver)
+    sup.start("session:n1/agent-a", text="a", mode="shell", idempotency_key="pf:1:1:1", fence=fence(5, "holder-a"))
+    before, sends = rows(tmp_path), len(receiver.sends)
+    forged = sup.start("session:n1/agent-b", text="b", mode="shell", idempotency_key="pf:2:1:1",
+                       fence=fence(5, "holder-b"))
+    assert forged == {"status": "FAILED", "error": "FENCE_HOLDER_MISMATCH",
+                      "fence": {"authority": AUTH, "current": 5}}
+    assert rows(tmp_path) == before and len(receiver.sends) == sends
+    with sqlite3.connect(tmp_path / "direct.db") as db:
+        assert db.execute("SELECT generation, holder FROM direct_task_fences").fetchone() == (5, "holder-a")
+    # The legitimate holder of generation 5 is still admitted, and a higher generation takes over.
+    assert sup.start("session:n1/agent-c", text="c", mode="shell", idempotency_key="pf:3:1:1",
+                     fence=fence(5, "holder-a"))["fence"]["accepted"] == 5
+    assert sup.start("session:n1/agent-d", text="d", mode="shell", idempotency_key="pf:4:1:1",
+                     fence=fence(6, "holder-b"))["fence"]["accepted"] == 6
+
+
+def test_equal_generation_other_holder_cannot_adopt_an_existing_key(tmp_path):
+    receiver = Receiver()
+    sup = make(tmp_path, receiver)
+    first = sup.start("session:n1/agent-a", text="a", mode="shell", idempotency_key="pf:1:1:1",
+                      fence=fence(5, "holder-a"))
+    again = sup.start("session:n1/agent-a", text="a", mode="shell", idempotency_key="pf:1:1:1",
+                      fence=fence(5, "holder-b"))
+    assert again["error"] == "FENCE_HOLDER_MISMATCH"
+    assert sup.store.get(first["task"]["task_id"])["fence_holder"] == "holder-a"
+
+
+def _stuck_fenced_task(tmp_path, receiver, activations):
+    sup = make(tmp_path, receiver)
+    sup._activate = lambda target, key: activations.append(key) or {"status": "SUBMIT_CONFIRMED"}
+    reply = sup.start("session:n1/agent-a", text="go", mode="shell", idempotency_key="pf:1:1:1",
+                      fence=fence(3, "holder-a"))
+    task = sup.store.update(reply["task"]["task_id"], state="STUCK_COMPOSER", recovery_attempts=0,
+                            last_recovery_at=None)
+    return sup, task
+
+
+def _takeover(sup, generation=4, holder="holder-b"):
+    """The successor reaches this receiver: its admitted fence raises the mark."""
+    with sup.store._connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        assert sup.store._fence_admit(connection, fence(generation, holder)) is None
+
+
+def _depose_on_first_touch(sup, *names):
+    """A takeover lands right after the first of `names` is entered, i.e. after
+    any pre-check and before the recovery claim commits (old code: after
+    fence_superseded() returned False; new code: just before claim_recovery)."""
+    done = []
+    for name in names:
+        original = getattr(sup.store, name, None)
+        if original is None:
+            continue
+
+        def wrapped(*args, _original=original, _name=name, **kwargs):
+            if _name == "claim_recovery" and not done:
+                done.append(True)
+                _takeover(sup)
+                return _original(*args, **kwargs)
+            result = _original(*args, **kwargs)
+            if not done:
+                done.append(True)
+                _takeover(sup)
+            return result
+        setattr(sup.store, name, wrapped)
+
+
+def test_enter_only_recovery_is_fenced_atomically_against_a_takeover(tmp_path):
+    receiver, activations = Receiver(), []
+    sup, task = _stuck_fenced_task(tmp_path, receiver, activations)
+    sends = len(receiver.sends)
+    _depose_on_first_touch(sup, "fence_superseded", "claim_recovery")
+    out = sup._recover_stuck(task, {"last_turn_state": "IDLE"}, sup.clock())
+    assert len(receiver.sends) == sends and activations == [], "a deposed holder's composer must not be submitted"
+    assert (out["state"], out["wait_reason"]) == ("WAITING_INPUT", "FENCE_SUPERSEDED")
+    assert (sup.store.get(task["task_id"])["recovery_attempts"] or 0) == 0
+
+
+def test_enter_only_recovery_still_runs_for_the_current_holder(tmp_path):
+    receiver, activations = Receiver(), []
+    sup, task = _stuck_fenced_task(tmp_path, receiver, activations)
+    sends = len(receiver.sends)
+    sup._recover_stuck(task, {"last_turn_state": "IDLE"}, sup.clock())
+    assert len(receiver.sends) == sends + 1 and receiver.sends[-1][1] == ""  # Enter only, never the text
+    assert sup.store.get(task["task_id"])["recovery_attempts"] == 1
+
+
+def test_concurrent_recovery_claims_press_enter_once(tmp_path):
+    receiver, activations = Receiver(), []
+    sup, task = _stuck_fenced_task(tmp_path, receiver, activations)
+    sends = len(receiver.sends)
+    barrier = threading.Barrier(4)
+
+    def run():
+        barrier.wait()
+        sup._recover_stuck(dict(task), {"last_turn_state": "IDLE"}, sup.clock())
+
+    workers = [threading.Thread(target=run) for _ in range(4)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(10)
+    assert len(receiver.sends) == sends + 1
+    assert sup.store.get(task["task_id"])["recovery_attempts"] == 1
+
+
+def test_legacy_row_without_digest_is_never_adopted_by_a_fenced_caller(tmp_path):
+    receiver = Receiver()
+    sup = make(tmp_path, receiver)
+    legacy = sup.start("session:n1/agent-a", text="old", mode="shell", idempotency_key="pf:1:1:1",
+                       fence=fence(2, "holder-a"))
+    with sqlite3.connect(tmp_path / "direct.db") as db:
+        db.execute("UPDATE direct_tasks SET request_digest = NULL WHERE task_id = ?", (legacy["task"]["task_id"],))
+    sends = len(receiver.sends)
+    out = sup.start("session:n1/agent-a", text="old", mode="shell", idempotency_key="pf:1:1:1",
+                    fence=fence(3, "holder-b"))
+    assert out["status"] == "FAILED" and out["error"] == "FENCE_ADOPT_UNVERIFIABLE"
+    assert "fence" not in out  # never echoed as accepted for that task
+    task = sup.store.get(legacy["task"]["task_id"])
+    assert (task["fence_generation"], task["fence_holder"]) == (2, "holder-a")
+    assert len(receiver.sends) == sends
