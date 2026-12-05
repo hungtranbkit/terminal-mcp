@@ -363,6 +363,9 @@ class DirectTaskStore:
         ("title", "TEXT"), ("session_instance", "TEXT"), ("request_digest", "TEXT"),
         ("dispatch_channel", "TEXT"), ("dispatch_service", "TEXT"), ("verified_requester", "TEXT"),
         ("dispatch_target", "TEXT"),
+        # pf-fence-v1 (docs/PF_FENCE_V1.md): the fence the task was accepted
+        # (or last adopted) under. NULL for every unfenced caller.
+        ("fence_authority", "TEXT"), ("fence_generation", "INTEGER"), ("fence_holder", "TEXT"),
     )
 
     def __init__(self, path: str | Path | None = None) -> None:
@@ -402,6 +405,12 @@ class DirectTaskStore:
                 "ON direct_tasks(completed_at, target)")
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS direct_task_meta (key TEXT PRIMARY KEY, value TEXT)")
+            # pf-fence-v1 high-water mark per fence authority. Same file as
+            # direct_tasks so the stale check and the dt_* insert share ONE
+            # transaction; durable across restart.
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS direct_task_fences (authority TEXT PRIMARY KEY, "
+                "generation INTEGER NOT NULL, holder TEXT NOT NULL, updated_at REAL NOT NULL)")
         with self._connection() as connection:
             # Serialized: two servers (stdio + HTTP) may open the store at once.
             connection.execute("BEGIN IMMEDIATE")
@@ -438,14 +447,62 @@ class DirectTaskStore:
         result["steps"] = json.loads(result["steps"])
         return result
 
-    def insert(self, task: dict[str, Any], *, exclusive_target: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _fence_admit(connection: sqlite3.Connection, fence: dict[str, Any]) -> int | None:
+        """Inside the caller's transaction: None if admitted (high-water mark
+        raised to this generation), else the higher stored generation."""
+        row = connection.execute("SELECT generation FROM direct_task_fences WHERE authority = ?",
+                                 (fence["authority"],)).fetchone()
+        if row is not None and fence["generation"] < row["generation"]:
+            return int(row["generation"])
+        connection.execute(
+            "INSERT INTO direct_task_fences (authority, generation, holder, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(authority) DO UPDATE SET generation = excluded.generation, holder = excluded.holder, "
+            "updated_at = excluded.updated_at WHERE excluded.generation >= direct_task_fences.generation",
+            (fence["authority"], fence["generation"], fence["holder"], _now()))
+        return None
+
+    def fence_generation(self, authority: str) -> int | None:
+        with self._connection() as connection:
+            row = connection.execute("SELECT generation FROM direct_task_fences WHERE authority = ?",
+                                     (authority,)).fetchone()
+        return None if row is None else int(row["generation"])
+
+    def fence_superseded(self, task_id: str) -> bool:
+        """True when the task's fence authority has moved past the generation
+        the task was accepted or adopted under (a deposed holder's task)."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM direct_tasks t JOIN direct_task_fences f ON f.authority = t.fence_authority "
+                "WHERE t.task_id = ? AND t.fence_generation < f.generation", (task_id,)).fetchone()
+        return row is not None
+
+    def insert(self, task: dict[str, Any], *, exclusive_target: bool = False,
+               fence: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if fence is not None:
+                # FIRST, in the same transaction as the insert: a stale holder
+                # gets nothing -- no row, no dedup view, no send.
+                current = self._fence_admit(connection, fence)
+                if current is not None:
+                    return {"fence_stale": True, "current_generation": current}
             if task.get("idempotency_key"):
                 existing = connection.execute(
                     "SELECT * FROM direct_tasks WHERE idempotency_key = ?",
                     (task["idempotency_key"],)).fetchone()
                 if existing is not None:
+                    if (fence is not None and existing["completed_at"] is None
+                            and existing["target"] == task["target"]
+                            and existing["request_digest"] in (None, task.get("request_digest"))):
+                        # The admitted (current) holder adopts the task, so
+                        # its continuations are fenced by this generation.
+                        connection.execute(
+                            "UPDATE direct_tasks SET fence_authority = ?, fence_generation = ?, "
+                            "fence_holder = ? WHERE task_id = ?",
+                            (fence["authority"], fence["generation"], fence["holder"], existing["task_id"]))
+                        existing = connection.execute("SELECT * FROM direct_tasks WHERE task_id = ?",
+                                                      (existing["task_id"],)).fetchone()
                     return {**self._row(existing), "deduplicated": True}
             if exclusive_target:
                 bare = task["target"].split("/", 1)[-1]
@@ -456,6 +513,9 @@ class DirectTaskStore:
                 if active is not None:
                     return {**self._row(active), "conflict": True}
             values = {**task, "steps": json.dumps(task["steps"])}
+            if fence is not None:
+                values.update(fence_authority=fence["authority"], fence_generation=fence["generation"],
+                              fence_holder=fence["holder"])
             columns = ", ".join(values)
             marks = ", ".join("?" for _ in values)
             connection.execute(f"INSERT INTO direct_tasks ({columns}) VALUES ({marks})",
@@ -541,7 +601,10 @@ class DirectTaskStore:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 f"UPDATE direct_tasks SET {assignments} WHERE task_id = ? AND completed_at IS NULL "
-                "AND dispatches = ? AND receipt IS ? AND receipt IS NOT 'INPUT_SENT'",
+                "AND dispatches = ? AND receipt IS ? AND receipt IS NOT 'INPUT_SENT' "
+                # pf-fence-v1: a deposed holder's task never claims a send.
+                "AND (fence_authority IS NULL OR fence_generation >= COALESCE((SELECT f.generation "
+                "FROM direct_task_fences f WHERE f.authority = direct_tasks.fence_authority), 0))",
                 (*fields.values(), task_id, expected_dispatches, expected_receipt))
             if cursor.rowcount != 1:
                 return None
@@ -582,6 +645,27 @@ _NEXT_ACTIONS = {
 }
 
 
+FENCE_CAPABILITY = "pf-fence-v1"
+PIN_CAPABILITY = "session-pin-v1"
+DEFAULT_FENCE_AUTHORITIES = frozenset({"projectflow-supervisor"})
+_FENCE_AUTHORITY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_FENCE_HOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}")
+
+
+def validate_fence(fence: Any, allowed: frozenset[str]) -> dict[str, Any] | None:
+    """A pf-fence-v1 fence, or None when it is malformed or not allowed."""
+    if not isinstance(fence, dict) or set(fence) != {"authority", "generation", "holder"}:
+        return None
+    authority, generation, holder = fence["authority"], fence["generation"], fence["holder"]
+    if not (isinstance(authority, str) and _FENCE_AUTHORITY.fullmatch(authority) and authority in allowed):
+        return None
+    if isinstance(generation, bool) or not isinstance(generation, int) or not 0 < generation < 2 ** 63:
+        return None
+    if not (isinstance(holder, str) and _FENCE_HOLDER.fullmatch(holder)):
+        return None
+    return {"authority": authority, "generation": generation, "holder": holder}
+
+
 class DirectTaskSupervisor:
     """Drives supervised tasks. All I/O goes through injected, guarded callables.
 
@@ -605,6 +689,8 @@ class DirectTaskSupervisor:
                  activate: Callable[[str, str], dict] | None = None,
                  pinned_send: Callable[[str, str, str, str], dict] | None = None,
                  require_instance: bool = False,
+                 fence_enabled: bool = False,
+                 fence_authorities: frozenset[str] = DEFAULT_FENCE_AUTHORITIES,
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
@@ -616,6 +702,8 @@ class DirectTaskSupervisor:
         self._activate = activate
         self._pinned_send = pinned_send
         self._require_instance = require_instance
+        self._fence_enabled = bool(fence_enabled)
+        self._fence_authorities = frozenset(fence_authorities)
         self.clock = clock
         self.settle_seconds = float(settle_seconds)
         self.accept_wait_seconds = float(accept_wait_seconds)
@@ -627,7 +715,15 @@ class DirectTaskSupervisor:
     def start(self, target: str, *, text: str | None = None, steps: list[str] | None = None,
               max_continuations: int | None = None, continue_text: str | None = None,
               mode: str = "auto", idempotency_key: str | None = None,
-              title: str | None = None, principal: DispatchPrincipal | None = None) -> dict[str, Any]:
+              title: str | None = None, principal: DispatchPrincipal | None = None,
+              fence: Any = None) -> dict[str, Any]:
+        if fence is not None:
+            # pf-fence-v1: refused before anything is persisted or sent.
+            if not self._fence_enabled:
+                return {"status": "FAILED", "error": "FENCE_UNSUPPORTED"}
+            fence = validate_fence(fence, self._fence_authorities)
+            if fence is None:
+                return {"status": "FAILED", "error": "INVALID_FENCE"}
         items = [item for item in ([text] if text else []) + list(steps or [])]
         if not items:
             return {"status": "FAILED", "error": "TEXT_OR_STEPS_REQUIRED"}
@@ -656,14 +752,16 @@ class DirectTaskSupervisor:
              principal.channel, principal.service, principal.requester],
             ensure_ascii=True, separators=(",", ":"),
         ).encode()).hexdigest()
-        if idempotency_key:
+        if idempotency_key and fence is None:
             # Idempotency first: a retried supervise (lost response, new
             # client, sidecar timeout) returns the SAME task, whatever state
-            # it reached, and never sends anything again.
+            # it reached, and never sends anything again. A fenced call skips
+            # these unfenced reads: its stale check must come first, inside
+            # the insert transaction below.
             existing = self.store.by_idempotency_key(idempotency_key)
             if existing is not None:
                 return self._deduplicated(existing, request_digest, target)
-        active = self.store.active(target)
+        active = self.store.active(target) if fence is None else []
         if active:
             return {"status": "FAILED", "error": "TARGET_HAS_ACTIVE_SUPERVISED_TASK",
                     "task": self._view(active[0]),
@@ -683,13 +781,17 @@ class DirectTaskSupervisor:
             "created_at": now, "updated_at": now, "title": title, "request_digest": request_digest,
             "dispatch_channel": principal.channel, "dispatch_service": principal.service,
             "verified_requester": principal.requester,
-        }, exclusive_target=True)
+        }, exclusive_target=True, fence=fence)
+        if task.get("fence_stale"):
+            return {"status": "FAILED", "error": "FENCE_STALE",
+                    "fence": {"authority": fence["authority"], "current": task["current_generation"]}}
+        echo = {"fence": {"authority": fence["authority"], "accepted": fence["generation"]}} if fence else {}
         if task.get("conflict"):
             return {"status": "FAILED", "error": "TARGET_HAS_ACTIVE_SUPERVISED_TASK",
-                    "task": self._view(task),
+                    "task": self._view(task), **echo,
                     "next_action": "complete or cancel that task first (supervise_complete / supervise_cancel)"}
         if task.get("deduplicated"):
-            return self._deduplicated(task, request_digest, target)
+            return {**self._deduplicated(task, request_digest, target), **echo}
         with self._lock:
             task = self._tick_task(task)
         task = self._await_acceptance(task)
@@ -697,7 +799,23 @@ class DirectTaskSupervisor:
                                 or task.get("receipt") == RECEIPT_UNCERTAIN) else (
             "OK" if task["state"] in ACTIVE_STATES or task["state"] == "DONE" else "FAILED")
         return {"status": status,
-                "task": self._view(task)}
+                "task": self._view(task), **echo}
+
+    def capabilities(self) -> list[str]:
+        """Read-only receiver capability surface (no task is read or ticked)."""
+        caps = []
+        if self._require_instance and self._pinned_send is not None:
+            caps.append(PIN_CAPABILITY)
+        if self._fence_enabled:
+            caps.append(FENCE_CAPABILITY)
+        return caps
+
+    def _park_superseded(self, task: dict[str, Any]) -> dict[str, Any]:
+        return self.store.update(
+            task["task_id"], state="WAITING_INPUT", wait_reason="FENCE_SUPERSEDED",
+            reason=("FENCE_SUPERSEDED: the fence authority moved past this task's generation; "
+                    "no input is sent until the current holder adopts it (supervise with the "
+                    "same idempotency_key and its fence)"))
 
     def _deduplicated(self, task, request_digest, target):
         prior = task.get("request_digest")
@@ -793,7 +911,15 @@ class DirectTaskSupervisor:
         if state == "STUCK_COMPOSER" and (task.get("recovery_attempts") or 0) >= MAX_RECOVERY_ATTEMPTS:
             next_action = ("bounded Enter-only recovery is exhausted: press Enter in the session "
                            "or supervise_cancel. Never resend the text.")
+        fence_view = {}
+        if task.get("fence_authority"):
+            # Computed live, never stored: a newer generation for the same
+            # authority deposes this task's holder (its input is refused).
+            fence_view = {"fence": {
+                "authority": task["fence_authority"], "generation": task.get("fence_generation"),
+                "superseded": self.store.fence_superseded(task["task_id"])}}
         return {
+            **fence_view,
             "task_id": task["task_id"], "target": task["target"], "mode": task["mode"],
             "agent": task.get("agent"),
             "state": state, "wait_reason": task.get("wait_reason"),
@@ -930,7 +1056,10 @@ class DirectTaskSupervisor:
             recovery_attempts=0, last_recovery_at=None, state="DISPATCHING", wait_reason=None,
             idle_since=None)
         if task is None:
-            # Another process claimed this dispatch first: never send twice.
+            # Another process claimed this dispatch first, or (pf-fence-v1)
+            # the claim was refused for a deposed holder: never send.
+            if self.store.fence_superseded(task_id):
+                return self._park_superseded(self.store.get(task_id))
             return self.store.get(task_id)
         try:
             sent = self._send_to_instance(task, text, key)
@@ -1003,6 +1132,14 @@ class DirectTaskSupervisor:
         task = self.store.get(task["task_id"]) or task
         if task["completed_at"] is not None:
             return task
+        if task.get("fence_authority") and self.store.fence_superseded(task["task_id"]):
+            # pf-fence-v1: a deposed holder's task is frozen (no observation
+            # driven transition, no input) until the current holder adopts it.
+            # The claim_dispatch CAS below is the atomic guarantee; this keeps
+            # the typed reason stable.
+            if task.get("wait_reason") == "FENCE_SUPERSEDED":
+                return task
+            return self._park_superseded(task)
         now = self.clock()
         if task.get("next_observe_at") and now < task["next_observe_at"]:
             return task
@@ -1183,6 +1320,8 @@ class DirectTaskSupervisor:
                          else ""))
             return self.store.update(task["task_id"], **fields, reason=reason)
         key = f"direct-task:{task['task_id']}:recover:{task['dispatches']}:{attempts + 1}"
+        if task.get("fence_authority") and self.store.fence_superseded(task["task_id"]):
+            return self._park_superseded(task)
         task = self.store.update(task["task_id"], **fields, recovery_attempts=attempts + 1,
                                  last_recovery_at=now)
         try:

@@ -365,6 +365,14 @@ def build_mcp(service: TerminalService | None = None,
             DirectTaskStore(),
             send=lambda target, text, key: compact_tools.send_task(target, text, idempotency_key=key),
             require_instance=True,
+            # pf-fence-v1 receiver contract: default OFF. When OFF a fenced
+            # supervise is refused (FENCE_UNSUPPORTED) before anything is
+            # persisted, and the capability is not advertised.
+            fence_enabled=os.environ.get("TERMINAL_MCP_PF_FENCE") == "1",
+            fence_authorities=frozenset(
+                name.strip() for name in os.environ.get(
+                    "TERMINAL_MCP_PF_FENCE_AUTHORITIES", "projectflow-supervisor").split(",")
+                if name.strip()),
             pinned_send=lambda target, text, key, instance: compact_tools.send_task(
                 target, text, idempotency_key=key, expected_instance=instance),
             status=lambda target: compact_tools._bounded_read(
