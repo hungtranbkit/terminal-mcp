@@ -382,3 +382,39 @@ def test_a_deadline_without_a_pin_is_refused_not_dropped():
 
     out = Node().send_text("agent-a", "x", True, idempotency_key="k", send_deadline=time.time() + 30)
     assert out["error"] == "SEND_DEADLINE_REQUIRES_PIN" and out["sent"] is False
+
+
+# -- Codex review of #173 at 6f2e3e8 (P1): v1 dedup must not erase a timed bound --
+
+def _bound(tmp_path):
+    with sqlite3.connect(tmp_path / "direct.db") as db:
+        return db.execute("SELECT fence_generation, fence_not_after FROM direct_tasks").fetchall()
+
+
+def test_same_generation_untimed_v1_dedup_keeps_the_timed_bound(tmp_path):
+    """Rollback / mixed versions: v2 OFF, the same holder re-sends the same key
+    without not_after. The persisted bound must survive, so turning v2 back on
+    cannot dispatch the task past the original lease."""
+    sup, rx, clock = v2(tmp_path)
+    bound = clock() + 120
+    out = sup.start("session:n1/agent-a", steps=["one", "two"], mode="shell", idempotency_key="pf:1:1:1",
+                    fence=f(1, bound))
+    assert out.get("error") is None, out
+    v1_sup, _, _ = v2(tmp_path, clock, v2_on=False, receiver=rx)
+    again = v1_sup.start("session:n1/agent-a", steps=["one", "two"], mode="shell", idempotency_key="pf:1:1:1",
+                         fence={"authority": AUTH, "generation": 1, "holder": "holder-a"})
+    assert again.get("error") is None, again
+    assert _bound(tmp_path) == [(1, bound)]
+
+
+def test_same_generation_timed_renew_still_raises_and_never_lowers(tmp_path):
+    sup, rx, clock = v2(tmp_path)
+    bound = clock() + 120
+    sup.start("session:n1/agent-a", steps=["one", "two"], mode="shell", idempotency_key="pf:1:1:1",
+              fence=f(1, bound))
+    sup.start("session:n1/agent-a", steps=["one", "two"], mode="shell", idempotency_key="pf:1:1:1",
+              fence=f(1, bound - 60))
+    assert _bound(tmp_path) == [(1, bound)]
+    sup.start("session:n1/agent-a", steps=["one", "two"], mode="shell", idempotency_key="pf:1:1:1",
+              fence=f(1, bound + 60))
+    assert _bound(tmp_path) == [(1, bound + 60)]

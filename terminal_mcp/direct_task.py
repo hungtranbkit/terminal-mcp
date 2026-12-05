@@ -510,13 +510,17 @@ class DirectTaskStore:
                         # its continuations are fenced by this generation.
                         # pf-fence-v2: the same generation RENEWS not_after
                         # (never lowers it); a higher generation replaces it.
+                        # An untimed (v1) request at the SAME generation keeps
+                        # the persisted bound: a rollback or mixed-version
+                        # receiver must never erase it (Codex review of #173).
                         not_after = fence.get("not_after")
                         connection.execute(
                             "UPDATE direct_tasks SET fence_not_after = CASE "
-                            "WHEN fence_generation = ? AND fence_not_after IS NOT NULL AND ? IS NOT NULL "
+                            "WHEN fence_generation = ? AND ? IS NULL THEN fence_not_after "
+                            "WHEN fence_generation = ? AND fence_not_after IS NOT NULL "
                             "THEN MAX(fence_not_after, ?) ELSE ? END, "
                             "fence_authority = ?, fence_generation = ?, fence_holder = ? WHERE task_id = ?",
-                            (fence["generation"], not_after, not_after, not_after,
+                            (fence["generation"], not_after, fence["generation"], not_after, not_after,
                              fence["authority"], fence["generation"], fence["holder"], existing["task_id"]))
                         existing = connection.execute("SELECT * FROM direct_tasks WHERE task_id = ?",
                                                       (existing["task_id"],)).fetchone()

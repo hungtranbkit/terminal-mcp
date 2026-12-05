@@ -2136,9 +2136,12 @@ class TerminalService:
         # Windows ConPTY both implement capture_lines/send_text/send_keys.
         if (press_enter and not prompt_response and adapter.name == "codex"
                 and self.config.submit_watchdog.enabled):
-            deadline_gate()
+            # The gate runs INSIDE the watchdog path, immediately before its
+            # first pane write: the durable submission record and watchdog
+            # bookkeeping come first and can stall (Codex review of #173).
             verified = self._verified_codex_submit_locked(
                 session, text, correlation_id, identity_before, command_before, adapter, pinned=pinned,
+                before_first_write=deadline_gate,
             )
             # That path builds its receipt from the watchdog record rather
             # than from the dict below, so it would otherwise be the ONE
@@ -2658,14 +2661,22 @@ class TerminalService:
 
     def _verified_codex_submit_locked(self, session: str, text: str, correlation_id: str,
                                       identity_before: SessionIdentity, command_before: str,
-                                      adapter: Any, *, pinned: SessionIdentity | None = None) -> dict[str, Any]:
-        """Codex-only durable submit path; never types the prompt twice."""
+                                      adapter: Any, *, pinned: SessionIdentity | None = None,
+                                      before_first_write: Any = None) -> dict[str, Any]:
+        """Codex-only durable submit path; never types the prompt twice.
+
+        `before_first_write` (pf-fence-v2 F4) is called immediately before each
+        pane write of this path; the caller's gate checks the send deadline on
+        the first one only. It raises SendDeadlinePassed, which leaves the
+        submission record STUCK and nothing typed."""
+        gate = before_first_write or (lambda: None)
         namespace = "codex-pinned" if pinned else "codex"
         key = f"{namespace}:{session}:{correlation_id}"
         injection_refused = False
         input_uncertain = False
 
         def send_keys(keys):
+            gate()
             if pinned:
                 self.tmux.send_keys_pinned(pinned, keys)
             else:
@@ -2694,6 +2705,7 @@ class TerminalService:
 
         def inject(prompt: str) -> None:
             nonlocal settle_pending, injection_refused
+            gate()
             if pinned:
                 try:
                     self.tmux.send_text_pinned(pinned, prompt)
@@ -2821,6 +2833,10 @@ class TerminalService:
             result = direct_watchdog.run(record.submission_id, capture=capture,
                                          send_enter=send_enter, evidence=evidence,
                                          inject=inject)
+        except SendDeadlinePassed:
+            # Nothing was typed by this call: definitive, never retried here.
+            self.submissions.update(record.submission_id, ack_state=ACK_STUCK, evidence="SEND_DEADLINE_PASSED")
+            raise
         except (TmuxError, ValueError) as exc:
             input_uncertain = pinned is not None
             self.submissions.update(record.submission_id, ack_state=ACK_STUCK, evidence=str(exc))
