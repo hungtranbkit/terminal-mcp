@@ -175,25 +175,37 @@ class StartedTaskFollower:
                 restored.append(str(task["id"]))
         return {"restored": restored, "count": len(restored)}
 
+    #: Local backstop on top of the store's durable count (follower_recovery).
+    MAX_LOCAL_REFOLLOWS = 5
+
     def _body(self, session: str, task_id: str) -> None:
         try:
             reason = self.run_until_settled(session, task_id)
-            if reason == "TTL_EXPIRED":
-                self._report_expired(session, task_id)
+            refollows = 0
+            while reason == "TTL_EXPIRED":
+                decision = self._report_expired(session, task_id)
+                if not (isinstance(decision, dict) and decision.get("refollow") is True
+                        and refollows < self.MAX_LOCAL_REFOLLOWS):
+                    break
+                refollows += 1
+                _LOGGER.warning("follower re-following task %s on %s (%s/%s, cause %s)", task_id, session,
+                                decision.get("attempt"), self.MAX_LOCAL_REFOLLOWS, decision.get("cause"))
+                reason = self.run_until_settled(session, task_id)
         finally:
             self._release(task_id)
 
-    def _report_expired(self, session: str, task_id: str) -> None:
+    def _report_expired(self, session: str, task_id: str) -> Any:
         """The follower stopped but the task did not settle. Without a hook
         this is only a log line (legacy behaviour); with one it becomes
         durable evidence. Never raises -- the task row stays authoritative."""
         _LOGGER.warning("follower TTL expired for task %s on %s (task still active)", task_id, session)
         if self.on_expired is None:
-            return
+            return None
         try:
-            self.on_expired(session, task_id, self.status_of(task_id), self.ttl_seconds)
-        except Exception:  # noqa: BLE001 -- evidence is best effort
+            return self.on_expired(session, task_id, self.status_of(task_id), self.ttl_seconds)
+        except Exception:  # noqa: BLE001 -- evidence is best effort; never re-follow on error
             _LOGGER.warning("follower expiry hook failed for task %s", task_id, exc_info=True)
+            return None
 
 
 #: Event type written by `follower_expiry_recorder`. Not a status: the task
@@ -201,7 +213,8 @@ class StartedTaskFollower:
 FOLLOWER_TTL_EXPIRED = "FOLLOWER_TTL_EXPIRED"
 
 
-def follower_expiry_recorder(store: Any) -> Callable[[str, str, str | None, float], None]:
+def follower_expiry_recorder(store: Any, *, diagnose: Callable[[str], tuple[dict[str, Any], str]] | None = None,
+                             max_refollows: int = 0) -> Callable[[str, str, str | None, float], Any]:
     """Build the `on_expired` hook that records one durable queue event.
 
     The status the follower last polled is NOT trusted: the task may have
@@ -211,10 +224,20 @@ def follower_expiry_recorder(store: Any) -> Callable[[str, str, str | None, floa
     closed) -- this hook never falls back to an unguarded insert."""
     guarded = getattr(store, "record_follower_expiry", None)
 
-    def record(session: str, task_id: str, _polled_status: str | None, ttl_seconds: float) -> None:
+    def record(session: str, task_id: str, polled_status: str | None, ttl_seconds: float) -> Any:
         if not callable(guarded):
             _LOGGER.warning("follower expiry not recorded for %s: store has no atomic guard", task_id)
-            return
-        guarded(task_id, session=session, ttl_seconds=ttl_seconds,
-                settled_statuses=FOLLOW_STOP_STATUSES)
+            return None
+        if diagnose is None:
+            return guarded(task_id, session=session, ttl_seconds=ttl_seconds,
+                           settled_statuses=FOLLOW_STOP_STATUSES)
+        from .follower_recovery import classify_expiry
+        try:
+            observed, tail_text = diagnose(session)
+        except Exception:  # noqa: BLE001 -- an unreadable session is a typed cause, not a crash
+            observed, tail_text = {"error": "STATUS_PROBE_TIMEOUT"}, ""
+        diagnosis = classify_expiry(polled_status, observed, tail_text)
+        return guarded(task_id, session=session, ttl_seconds=ttl_seconds,
+                       settled_statuses=FOLLOW_STOP_STATUSES, diagnosis=diagnosis,
+                       max_refollows=max_refollows)
     return record

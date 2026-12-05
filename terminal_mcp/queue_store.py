@@ -4278,16 +4278,25 @@ class QueueStore:
                                       reason=reason, metadata=metadata)
 
     def record_follower_expiry(self, task_id: str, *, session: str, ttl_seconds: float,
-                               settled_statuses: tuple[str, ...]) -> dict[str, Any]:
-        """Atomically record ONE `FOLLOWER_TTL_EXPIRED` event, or nothing.
+                               settled_statuses: tuple[str, ...],
+                               diagnosis: dict[str, Any] | None = None,
+                               max_refollows: int = 0) -> dict[str, Any]:
+        """Atomically record the follower-expiry outcome for ONE task, or nothing.
 
-        The status check and the insert share one `BEGIN IMMEDIATE`
-        transaction on the task row (the source of truth), so a task that
-        settled between the follower's last poll and this call is never
-        reported as stalled. Dedup: when the task's newest event is already a
-        follower expiry, nothing new happened since, so no second row is
-        written. Evidence only -- no status, claim or lane column is touched.
+        The status check, the durable re-follow count and the insert share one
+        `BEGIN IMMEDIATE` transaction on the task row (the source of truth):
+        - settled since the last poll: nothing is written;
+        - (follower_recovery) a confirmed-dispatched task (RUNNING/VERIFYING)
+          whose typed cause can clear by waiting, with fewer than
+          `max_refollows` prior re-follows: one `FOLLOWER_RECOVERY_REFOLLOW`
+          event, and the caller may tick it again (observation only);
+        - otherwise one `FOLLOWER_TTL_EXPIRED` typed blocker carrying the cause,
+          checkpoint and required admin action (deduplicated while it is the
+          task's newest event).
+        Evidence only -- no status, claim or lane column is touched.
         """
+        from .follower_recovery import ADMIN_ACTIONS, REFOLLOW_CAUSES, REFOLLOW_STATUSES
+
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT status FROM queue_tasks WHERE id = ?", (task_id,)).fetchone()
@@ -4296,16 +4305,40 @@ class QueueStore:
             status = row["status"]
             if status in settled_statuses:
                 return {"recorded": False, "reason": "SETTLED", "status": status}
+            diagnosis = dict(diagnosis or {})
+            cause = diagnosis.get("cause") or "UNDIAGNOSED"
+            if status == "DISPATCH_UNCERTAIN":
+                cause = "DISPATCH_UNCERTAIN"  # the row wins over a stale observation
+            used = connection.execute(
+                "SELECT COUNT(*) AS n FROM queue_events WHERE task_id = ? AND event_type = ?",
+                (task_id, "FOLLOWER_RECOVERY_REFOLLOW")).fetchone()["n"]
+            limit = max(0, int(max_refollows))
+            if cause in REFOLLOW_CAUSES and status in REFOLLOW_STATUSES and used < limit:
+                self._record_event_locked(
+                    connection, session=session, task_id=task_id, event_type="FOLLOWER_RECOVERY_REFOLLOW",
+                    reason=f"bounded re-follow {used + 1}/{limit} after {ttl_seconds:.0f}s: {cause}",
+                    metadata={"cause": cause, "attempt": used + 1, "max_refollows": limit,
+                              "status_at_expiry": status, "ttl_seconds": ttl_seconds,
+                              "checkpoint": diagnosis.get("checkpoint")})
+                return {"recorded": True, "refollow": True, "attempt": used + 1, "status": status,
+                        "cause": cause}
             last = connection.execute(
                 "SELECT event_type FROM queue_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
                 (task_id,)).fetchone()
             if last is not None and last["event_type"] == "FOLLOWER_TTL_EXPIRED":
                 return {"recorded": False, "reason": "DUPLICATE", "status": status}
+            action, guidance = ADMIN_ACTIONS.get(cause, (None, None))
             self._record_event_locked(
                 connection, session=session, task_id=task_id, event_type="FOLLOWER_TTL_EXPIRED",
-                reason=f"server-side follower stopped after {ttl_seconds:.0f}s; task still {status}",
-                metadata={"status_at_expiry": status, "ttl_seconds": ttl_seconds})
-            return {"recorded": True, "status": status}
+                reason=(f"server-side follower stopped after {ttl_seconds:.0f}s; task still {status}"
+                        + (f"; blocker {cause}" if diagnosis else "")),
+                metadata={"status_at_expiry": status, "ttl_seconds": ttl_seconds,
+                          **({"blocker": cause, "admin_action": action, "guidance": guidance,
+                              "approval_required": True, "auto_retry": False,
+                              "refollows_used": used, "max_refollows": limit,
+                              "checkpoint": diagnosis.get("checkpoint")} if diagnosis else {})})
+            return {"recorded": True, "status": status,
+                    **({"refollow": False, "blocker": cause, "admin_action": action} if diagnosis else {})}
 
     def list_events(self, session: str, limit: int = 50) -> list[dict[str, Any]]:
         with self._connection() as connection:
