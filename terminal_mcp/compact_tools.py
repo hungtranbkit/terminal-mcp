@@ -51,7 +51,7 @@ TURN_PANE_ACTIONS = ("inspect", "send", "send_wait", "wait", "resume", "start",
                      # Supervised direct tasks (direct_task.py): an agent turn
                      # ending (IDLE) is not the task ending.
                      "supervise", "supervise_status", "supervise_complete",
-                     "supervise_cancel")
+                     "supervise_cancel", "supervise_capabilities")
 # How many QueueEngine ticks one `start` call may spend driving the lane from
 # QUEUED to actually dispatched. The engine makes at most ONE transition per
 # tick on purpose (claim -> coordinator gate -> dispatch), so a handful is the
@@ -1301,7 +1301,8 @@ class CompactTerminalTools:
                 max_continuations=args.get("max_continuations"),
                 continue_text=args.get("continue_text"),
                 mode=str(args.get("mode") or "auto"),
-                idempotency_key=idempotency_key, title=title or None, principal=principal)
+                idempotency_key=idempotency_key, title=title or None, principal=principal,
+                fence=args.get("fence"))
             if (self.task_labels is not None and isinstance(result, dict)
                     and not result.get("deduplicated") and not result.get("error")
                     and result.get("status") != "FAILED"):
@@ -1328,6 +1329,9 @@ class CompactTerminalTools:
             else:
                 return {"status": "FAILED", "error": "TASK_ID_REQUIRED", "action": action,
                         "accepted": ["task_id", "idempotency_key", "target"]}
+        elif action == "supervise_capabilities":
+            # Read-only: no task is read, ticked or created.
+            result = {"status": "OK", "capabilities": self.direct_tasks.capabilities()}
         elif action == "supervise_complete":
             result = self.direct_tasks.complete(task_id or "", outcome=str(args.get("outcome") or "DONE"),
                                                 reason=args.get("reason"))
