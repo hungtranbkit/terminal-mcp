@@ -1363,6 +1363,11 @@ class QueueEngine:
             # execution identity; the fleet stale-active sweep handles a
             # genuinely prolonged outage using its bounded timeout.
             return TickResult(session, "OBSERVATION_UNAVAILABLE", task_id=task_id, detail=error)
+        if error and observe_only:
+            # A re-follow observes; it never decides failure. A transient or
+            # unclassified probe error leaves the dispatched task as it is
+            # (Codex re-review of #169 at a40a1ed).
+            return TickResult(session, "OBSERVATION_UNAVAILABLE", task_id=task_id, detail=str(error))
         if error:
             self.store.transition_task(task_id, FAILED, event_type="FAILED",
                                        reason=f"could not read session status: {error}")

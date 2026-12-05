@@ -255,3 +255,29 @@ def test_legacy_undiagnosed_event_followed_by_a_diagnosis_is_recorded(tmp_path):
     typed = _expire(store, task_id, {"error": "STATUS_PROBE_TIMEOUT"})
     assert typed["recorded"] is True and typed["blocker"] == "STATUS_PROBE_TIMEOUT"
     assert typed["changed_from"] is None
+
+
+# -- Codex re-review at a40a1ed: an observation never decides failure ---------
+
+def test_observe_task_keeps_a_running_task_on_an_unclassified_status_error(tmp_path):
+    store, ops, engine, t1, t2 = _engine_with_t1_running(tmp_path)
+    ops.set_status(LANE, {"error": "STATUS_UNREADABLE"})
+    result = engine.observe_task(LANE, t1)
+    assert result.action == "OBSERVATION_UNAVAILABLE", result
+    assert store.get_task(t1).status == RUNNING
+    assert store.get_task(t2).status == QUEUED and len(ops.sent) == 1
+
+
+def test_refollow_window_with_failing_probe_leaves_the_task_running_and_typed(tmp_path):
+    store, ops, engine, t1, t2 = _engine_with_t1_running(tmp_path)
+    clock = Clock()
+
+    def observe(session, task_id):
+        ops.set_status(LANE, {"error": "BACKEND_TIMEOUT"})  # transient, outside SESSION_UNREACHABLE_ERRORS
+        return engine.observe_task(session, task_id)
+
+    _follower(engine, store, clock, tick=lambda s: None, observe=observe, max_refollows=1)._body(LANE, t1)
+    assert store.get_task(t1).status == RUNNING, "a re-follow must not fail a dispatched task"
+    assert len(_events(store, REFOLLOW, LANE)) == 1
+    assert len(_events(store, FOLLOWER_TTL_EXPIRED, LANE)) == 1
+    assert store.get_task(t2).status == QUEUED and len(ops.sent) == 1
