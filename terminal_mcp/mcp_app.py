@@ -359,7 +359,7 @@ def build_mcp(service: TerminalService | None = None,
     compact_tools.node_ssh = NodeSSHService(controller, default_connection_store_path().parent / "node-ssh", audit=terminal.audit)
     # Supervised direct tasks (direct_task.py). Every dispatch/observation
     # goes through compact_tools' own guarded, bounded send/status/tail.
-    from .direct_task import DirectTaskStore, DirectTaskSupervisor
+    from .direct_task import DirectTaskStore, DirectTaskSupervisor, parse_fence_authorities
     try:
         direct_tasks = DirectTaskSupervisor(
             DirectTaskStore(),
@@ -369,10 +369,10 @@ def build_mcp(service: TerminalService | None = None,
             # supervise is refused (FENCE_UNSUPPORTED) before anything is
             # persisted, and the capability is not advertised.
             fence_enabled=os.environ.get("TERMINAL_MCP_PF_FENCE") == "1",
-            fence_authorities=frozenset(
-                name.strip() for name in os.environ.get(
-                    "TERMINAL_MCP_PF_FENCE_AUTHORITIES", "projectflow-supervisor").split(",")
-                if name.strip()),
+            # "authority=<authenticated client_id>[|...]". Without a bound
+            # service every fenced supervise is refused (fail closed).
+            fence_authorities=parse_fence_authorities(os.environ.get(
+                "TERMINAL_MCP_PF_FENCE_AUTHORITIES", "projectflow-supervisor")),
             pinned_send=lambda target, text, key, instance: compact_tools.send_task(
                 target, text, idempotency_key=key, expected_instance=instance),
             status=lambda target: compact_tools._bounded_read(

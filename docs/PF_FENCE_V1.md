@@ -42,13 +42,24 @@ that gap. #154 pins the tmux *instance*; it does not fence the *caller*. This co
   `IDEMPOTENCY_CONFLICT` and does not adopt.
 - **Unfenced callers** are unchanged, whatever the flag says.
 
+## Authority bound to the authenticated service
+
+- `TERMINAL_MCP_PF_FENCE_AUTHORITIES="projectflow-supervisor=<client_id>[|<client_id>...]"`.
+- A fenced `supervise` is accepted only when the server-built `DispatchPrincipal` has:
+  - `channel == "mcp"`;
+  - a `service` (the SDK-validated OAuth `client_id`) that is bound to that authority.
+- Caller arguments (`args.principal`, `args.service`, …) are ignored.
+- These are refused **before** the high-water mark is read or raised, so an unauthorized caller cannot
+  advance the generation and depose PF:
+  - no trusted identity on the transport (stdio, no token, a token without `client_id`):
+    `FENCE_PRINCIPAL_REQUIRED`;
+  - a service that is not bound: `FENCE_PRINCIPAL_NOT_AUTHORIZED`;
+  - an authority listed without a service: every fenced call is refused.
+
 ## Known limits
 
-- The authority name is an allowlist, not bound to an authenticated principal. Any caller who may
-  already `supervise` could raise the mark and park PF tasks: a denial of service, not an input
-  injection. Follow-up: bind the authority to the PF service principal (`DispatchPrincipal.service`).
-- ProjectFlow D1 (`orchestration_leases.fence_generation`) does not exist yet. The bridge stays
-  blocked with `FENCE_AUTHORITY_UNAVAILABLE` until it does.
+- ProjectFlow must call TMCP with an OAuth client whose `client_id` the admin binds here. Configuring it
+  is an admin action. Until then every fenced call fails closed.
 
 ## Rollback
 

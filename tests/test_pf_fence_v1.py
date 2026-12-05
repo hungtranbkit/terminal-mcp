@@ -15,10 +15,22 @@ import threading
 import pytest
 
 from terminal_mcp.compact_tools import CompactTerminalTools
-from terminal_mcp.direct_task import DirectTaskStore, DirectTaskSupervisor
+from terminal_mcp.direct_task import DirectTaskStore, DirectTaskSupervisor, parse_fence_authorities
+from terminal_mcp.dispatch_principal import DispatchPrincipal
 from terminal_mcp.run_journal import RunJournalStore
 
 AUTH = "projectflow-supervisor"
+PF_SERVICE = "pf-supervisor-client"
+PF = DispatchPrincipal("mcp", PF_SERVICE)
+
+
+class Sup(DirectTaskSupervisor):
+    """Test helper: a fenced call defaults to the authenticated PF service."""
+
+    def start(self, *args, **kwargs):
+        if kwargs.get("fence") is not None:
+            kwargs.setdefault("principal", PF)
+        return super().start(*args, **kwargs)
 INSTANCE = "d" * 64
 
 
@@ -56,11 +68,12 @@ class Receiver:
                 "target_type": "session", "node_id": "n1", "session": target.split("/")[-1]}
 
 
-def make(tmp_path, receiver, clock=None, *, enabled=True, db="direct.db"):
-    return DirectTaskSupervisor(
+def make(tmp_path, receiver, clock=None, *, enabled=True, db="direct.db", authorities=None):
+    return Sup(
         DirectTaskStore(tmp_path / db),
         send=lambda *a: pytest.fail("unpinned send must never be used"),
         pinned_send=receiver.pinned_send, require_instance=True, fence_enabled=enabled,
+        fence_authorities={AUTH: frozenset({PF_SERVICE})} if authorities is None else authorities,
         status=receiver.status, tail=receiver.tail, clock=clock or Clock(), settle_seconds=1)
 
 
@@ -285,8 +298,100 @@ def test_turn_surface_capabilities_and_fence_passthrough(tmp_path):
     assert caps["status"] == "OK" and set(caps["capabilities"]) == {"pf-fence-v1", "session-pin-v1"}
     assert rows(tmp_path) == []
     ok = tools.turn(action="supervise", target="session:n1/agent-a", text="go",
-                    idempotency_key="pf:1:1:1", args={"mode": "shell", "fence": fence(2)})
+                    idempotency_key="pf:1:1:1", args={"mode": "shell", "fence": fence(2)},
+                    principal=PF)
     assert ok["fence"] == {"authority": AUTH, "accepted": 2}
     stale = tools.turn(action="supervise", target="session:n1/agent-b", text="go",
-                       idempotency_key="pf:2:1:1", args={"mode": "shell", "fence": fence(1)})
+                       idempotency_key="pf:2:1:1", args={"mode": "shell", "fence": fence(1)},
+                       principal=PF)
     assert stale["error"] == "FENCE_STALE"
+
+
+# -- authority bound to the authenticated service (DispatchPrincipal.service) --
+
+@pytest.mark.parametrize("principal,error", [
+    (None, "FENCE_PRINCIPAL_REQUIRED"),                                   # no trusted identity on transport
+    (DispatchPrincipal("mcp"), "FENCE_PRINCIPAL_REQUIRED"),               # token without client_id
+    (DispatchPrincipal("internal", PF_SERVICE), "FENCE_PRINCIPAL_REQUIRED"),  # not the MCP auth channel
+    (DispatchPrincipal("mcp", "some-other-client"), "FENCE_PRINCIPAL_NOT_AUTHORIZED"),
+])
+def test_unauthorized_principal_cannot_advance_the_generation(tmp_path, principal, error):
+    receiver = Receiver()
+    sup = make(tmp_path, receiver)
+    sup.start("session:n1/agent-a", text="go", mode="shell", idempotency_key="pf:1:1:1", fence=fence(3))
+    before = rows(tmp_path)
+    reply = DirectTaskSupervisor.start(sup, "session:n1/agent-b", text="hijack", mode="shell",
+                                       idempotency_key="evil:1", fence=fence(10 ** 12), principal=principal)
+    assert reply == {"status": "FAILED", "error": error}
+    assert sup.store.fence_generation(AUTH) == 3, "watermark moved by an unauthorized caller"
+    assert rows(tmp_path) == before and len(receiver.sends) == 1
+    # The legitimate holder at generation 3 is not deposed.
+    assert sup.start("session:n1/agent-c", text="ok", mode="shell", idempotency_key="pf:2:1:1",
+                     fence=fence(3))["fence"]["accepted"] == 3
+
+
+def test_caller_supplied_identity_in_args_is_ignored(tmp_path):
+    receiver = Receiver()
+    tools = CompactTerminalTools(_Terminal(), object(), run_journal=RunJournalStore(tmp_path / "j.db"),
+                                 sleep=lambda _s: None)
+    tools.direct_tasks = make(tmp_path, receiver)
+    reply = tools.turn(action="supervise", target="session:n1/agent-a", text="go", idempotency_key="k",
+                       args={"mode": "shell", "fence": fence(5), "principal": PF_SERVICE,
+                             "service": PF_SERVICE, "client_id": PF_SERVICE})
+    assert reply["error"] == "FENCE_PRINCIPAL_REQUIRED"
+    assert tools.direct_tasks.store.fence_generation(AUTH) is None and receiver.sends == []
+
+
+def test_authority_without_bound_service_fails_closed(tmp_path):
+    receiver = Receiver()
+    sup = make(tmp_path, receiver, authorities=parse_fence_authorities("projectflow-supervisor"))
+    reply = sup.start("session:n1/agent-a", text="go", mode="shell", idempotency_key="k", fence=fence(1))
+    assert reply["error"] == "FENCE_PRINCIPAL_NOT_AUTHORIZED" and rows(tmp_path) == []
+
+
+def test_authority_config_parsing():
+    assert parse_fence_authorities("projectflow-supervisor=a|b, other=c,bare,BAD NAME=x") == {
+        "projectflow-supervisor": frozenset({"a", "b"}), "other": frozenset({"c"}), "bare": frozenset()}
+    assert parse_fence_authorities("") == {}
+
+
+def test_legitimate_second_service_can_take_over(tmp_path):
+    receiver = Receiver()
+    sup = make(tmp_path, receiver, authorities={AUTH: frozenset({PF_SERVICE, "pf-standby"})})
+    sup.start("session:n1/agent-a", text="go", mode="shell", idempotency_key="pf:1:1:1", fence=fence(1))
+    standby = DispatchPrincipal("mcp", "pf-standby")
+    took = sup.start("session:n1/agent-b", text="go", mode="shell", idempotency_key="pf:2:1:1",
+                     fence=fence(2, "pf-host-b:1"), principal=standby)
+    assert took["fence"]["accepted"] == 2
+    stale = sup.start("session:n1/agent-c", text="go", mode="shell", idempotency_key="pf:3:1:1", fence=fence(1))
+    assert stale["error"] == "FENCE_STALE"
+
+
+def test_concurrent_takeover_by_authorized_holders_leaves_one_current_generation(tmp_path):
+    receiver = Receiver()
+    sup = make(tmp_path, receiver)
+    first = sup.start("session:n1/agent-a", steps=["one", "two"], mode="shell",
+                      idempotency_key="pf:1:1:1", fence=fence(1))
+    barrier = threading.Barrier(4)
+    replies = []
+
+    def adopt(generation):
+        barrier.wait(5)
+        replies.append((generation, sup.start("session:n1/agent-a", steps=["one", "two"], mode="shell",
+                                              idempotency_key="pf:1:1:1",
+                                              fence=fence(generation, f"pf-host-{generation}:1"))))
+
+    threads = [threading.Thread(target=adopt, args=(g,)) for g in (2, 3, 3, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert sup.store.fence_generation(AUTH) == 3
+    task = sup.store.get(first["task"]["task_id"])
+    assert task["fence_generation"] == 3, "a stale adopter overwrote the current holder"
+    for generation, reply in replies:
+        if generation == 3:
+            assert reply["fence"] == {"authority": AUTH, "accepted": 3}
+        else:  # ordered before or after the generation-3 admits
+            assert reply.get("error") == "FENCE_STALE" or reply["fence"]["accepted"] == 2
+    assert [s[1] for s in receiver.sends].count("one") == 1

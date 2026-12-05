@@ -645,14 +645,32 @@ _NEXT_ACTIONS = {
 }
 
 
-FENCE_CAPABILITY = "pf-fence-v1"
-PIN_CAPABILITY = "session-pin-v1"
-DEFAULT_FENCE_AUTHORITIES = frozenset({"projectflow-supervisor"})
 _FENCE_AUTHORITY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _FENCE_HOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}")
+FENCE_CAPABILITY = "pf-fence-v1"
+PIN_CAPABILITY = "session-pin-v1"
+# authority -> SDK-authenticated service ids (DispatchPrincipal.service) allowed
+# to present a fence for it. An authority with no service fails closed.
+DEFAULT_FENCE_AUTHORITIES: dict[str, frozenset[str]] = {"projectflow-supervisor": frozenset()}
 
 
-def validate_fence(fence: Any, allowed: frozenset[str]) -> dict[str, Any] | None:
+def parse_fence_authorities(raw: str) -> dict[str, frozenset[str]]:
+    """``"authority=svc1|svc2,other=svc3"``. A bare ``authority`` binds no service
+    (every fenced call for it is refused until a service is configured)."""
+    result: dict[str, frozenset[str]] = {}
+    for entry in (raw or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        name, _, services = entry.partition("=")
+        name = name.strip()
+        if not _FENCE_AUTHORITY.fullmatch(name):
+            continue
+        result[name] = frozenset(svc.strip() for svc in services.split("|") if svc.strip())
+    return result
+
+
+def validate_fence(fence: Any, allowed: Any) -> dict[str, Any] | None:
     """A pf-fence-v1 fence, or None when it is malformed or not allowed."""
     if not isinstance(fence, dict) or set(fence) != {"authority", "generation", "holder"}:
         return None
@@ -690,7 +708,7 @@ class DirectTaskSupervisor:
                  pinned_send: Callable[[str, str, str, str], dict] | None = None,
                  require_instance: bool = False,
                  fence_enabled: bool = False,
-                 fence_authorities: frozenset[str] = DEFAULT_FENCE_AUTHORITIES,
+                 fence_authorities: Any = None,
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
@@ -703,7 +721,10 @@ class DirectTaskSupervisor:
         self._pinned_send = pinned_send
         self._require_instance = require_instance
         self._fence_enabled = bool(fence_enabled)
-        self._fence_authorities = frozenset(fence_authorities)
+        authorities = DEFAULT_FENCE_AUTHORITIES if fence_authorities is None else fence_authorities
+        if not isinstance(authorities, dict):  # legacy: a set of names binds no service
+            authorities = {name: frozenset() for name in authorities}
+        self._fence_authorities = {name: frozenset(services) for name, services in authorities.items()}
         self.clock = clock
         self.settle_seconds = float(settle_seconds)
         self.accept_wait_seconds = float(accept_wait_seconds)
@@ -724,6 +745,15 @@ class DirectTaskSupervisor:
             fence = validate_fence(fence, self._fence_authorities)
             if fence is None:
                 return {"status": "FAILED", "error": "INVALID_FENCE"}
+            # The authority is bound to an SDK-authenticated service identity
+            # (DispatchPrincipal.service, built server-side from the validated
+            # token, never from caller arguments). No trusted identity on this
+            # transport -> fail closed before the high-water mark is touched.
+            service = principal.service if isinstance(principal, DispatchPrincipal) else None
+            if not service or principal.channel != "mcp":
+                return {"status": "FAILED", "error": "FENCE_PRINCIPAL_REQUIRED"}
+            if service not in self._fence_authorities.get(fence["authority"], frozenset()):
+                return {"status": "FAILED", "error": "FENCE_PRINCIPAL_NOT_AUTHORIZED"}
         items = [item for item in ([text] if text else []) + list(steps or [])]
         if not items:
             return {"status": "FAILED", "error": "TEXT_OR_STEPS_REQUIRED"}
