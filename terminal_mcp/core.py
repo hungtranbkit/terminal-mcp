@@ -2007,24 +2007,33 @@ class TerminalService:
             return {"sent": False, "enter_sent": False, "session": session,
                     "error": "PINNED_SEND_UNSUPPORTED", "delivery_state": DELIVERY_BLOCKED}
         pinned = identity_before if expected_instance is not None else None
+        if send_deadline is not None and pinned is None:
+            # A deadline is only defined for pinned sends: the gate lives in the
+            # fenced tmux write itself. Never drop it silently (fail closed).
+            return {"sent": False, "enter_sent": False, "session": session,
+                    "correlation_id": correlation_id, "error": "SEND_DEADLINE_REQUIRES_PIN",
+                    "delivery_state": DELIVERY_BLOCKED,
+                    "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
         first_write = [True]
 
         def deadline_gate():
-            # pf-fence-v2 (F4): checked immediately before the FIRST pane
-            # write of this send, on this host's clock, whichever write path
-            # (text, keys, Codex watchdog) comes first. Later writes of the
-            # same send (Enter after the text) are not withheld: the text is
-            # already in the pane and withholding Enter would strand it.
+            # pf-fence-v2 (F4): checked immediately before the FIRST actual
+            # pane write of this send, on this host's clock, whichever write
+            # path (text paste, keys, Codex watchdog) comes first. It runs
+            # inside the fenced tmux write (after load-buffer), and a write that
+            # writes nothing (empty text) does not consume it. Later writes of
+            # the same send (Enter after the text) are not withheld: the text
+            # is already in the pane and withholding Enter would strand it.
             if first_write[0]:
                 first_write[0] = False
                 if send_deadline is not None and time.time() >= send_deadline:
                     raise SendDeadlinePassed("send deadline passed before the first write")
 
         def send_keys(keys):
-            deadline_gate()
             if pinned:
-                self.tmux.send_keys_pinned(pinned, keys)
+                self.tmux.send_keys_pinned(pinned, keys, before_write=deadline_gate)
             else:
+                deadline_gate()
                 self.tmux.send_keys(session, keys)
 
         command_before = info_before.pane_current_command or ""
@@ -2152,11 +2161,11 @@ class TerminalService:
             verified.setdefault("_submit_started_monotonic", submit_started)
             return verified
 
-        deadline_gate()
         try:
             if pinned:
-                self.tmux.send_text_pinned(pinned, text)
+                self.tmux.send_text_pinned(pinned, text, before_write=deadline_gate)
             else:
+                deadline_gate()
                 self.tmux.send_text(session, text, press_enter=False)
         except TmuxInstanceChanged:
             return {"sent": False, "enter_sent": False, "session": session,
@@ -2676,10 +2685,10 @@ class TerminalService:
         input_uncertain = False
 
         def send_keys(keys):
-            gate()
             if pinned:
-                self.tmux.send_keys_pinned(pinned, keys)
+                self.tmux.send_keys_pinned(pinned, keys, before_write=gate)
             else:
+                gate()
                 self.tmux.send_keys(session, keys)
         record, _ = self.submissions.create(idempotency_key=key, session=session,
                                             agent_type=adapter.name, prompt=text)
@@ -2705,14 +2714,14 @@ class TerminalService:
 
         def inject(prompt: str) -> None:
             nonlocal settle_pending, injection_refused
-            gate()
             if pinned:
                 try:
-                    self.tmux.send_text_pinned(pinned, prompt)
+                    self.tmux.send_text_pinned(pinned, prompt, before_write=gate)
                 except TmuxInstanceChanged:
                     injection_refused = True
                     raise
             else:
+                gate()
                 self.tmux.send_text(session, prompt, press_enter=False)
             # Text-only injection bypasses the transport's settle. Restore
             # that bounded delay before observing the draft or sending Enter.
