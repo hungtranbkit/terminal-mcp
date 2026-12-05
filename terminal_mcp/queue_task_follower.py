@@ -67,14 +67,26 @@ class StartedTaskFollower:
                  ttl_seconds: float = DEFAULT_TTL_SECONDS,
                  max_concurrent: int = DEFAULT_MAX_CONCURRENT,
                  monotonic: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 on_expired: Callable[[str, str, str | None, float], None] | None = None,
+                 observe: Callable[[str, str], Any] | None = None) -> None:
         self.tick = tick
+        # The re-follow step (terminal-mcp#169, Codex P1): task-scoped and
+        # observation-only, e.g. `QueueEngine.observe_task`. A re-follow window
+        # NEVER calls the lane-wide `tick`, which could claim the lane's next
+        # task once the followed one settles. Without it, a re-follow window
+        # only polls the task row (fail closed).
+        self.observe = observe
         self.task_status = task_status
         self.poll_interval_seconds = poll_interval_seconds
         self.ttl_seconds = ttl_seconds
         self.max_concurrent = max_concurrent
         self.monotonic = monotonic
         self.sleep = sleep
+        # Optional, OFF unless wired (config queue.follower_expiry_evidence):
+        # called once as (session, task_id, last_status, ttl_seconds) when the
+        # follower stops at TTL_EXPIRED with the task still active.
+        self.on_expired = on_expired
         self._lock = threading.Lock()
         self._active: dict[str, threading.Thread] = {}
 
@@ -107,10 +119,14 @@ class StartedTaskFollower:
             return task.get("status")
         return result.get("status")
 
-    def run_until_settled(self, session: str, task_id: str) -> str:
+    def run_until_settled(self, session: str, task_id: str, *, observe_only: bool = False) -> str:
         """Tick `session` until `task_id` settles, the TTL expires, or the
         task becomes unreadable. Returns the reason it stopped -- used
-        directly by the tests, and by the thread body below."""
+        directly by the tests, and by the thread body below.
+
+        With `observe_only` (every re-follow window) the step is
+        `observe(session, task_id)` instead of the lane-wide tick, or nothing
+        at all when no observation step is wired."""
         deadline = self.monotonic() + self.ttl_seconds
         while True:
             status = self.status_of(task_id)
@@ -121,7 +137,10 @@ class StartedTaskFollower:
             if self.monotonic() >= deadline:
                 return "TTL_EXPIRED"
             try:
-                self.tick(session)
+                if not observe_only:
+                    self.tick(session)
+                elif self.observe is not None:
+                    self.observe(session, task_id)
             except Exception:  # noqa: BLE001 -- one bad tick must not end the follow
                 _LOGGER.warning("follower tick failed for session %s", session, exc_info=True)
             self.sleep(self.poll_interval_seconds)
@@ -170,8 +189,69 @@ class StartedTaskFollower:
                 restored.append(str(task["id"]))
         return {"restored": restored, "count": len(restored)}
 
+    #: Local backstop on top of the store's durable count (follower_recovery).
+    MAX_LOCAL_REFOLLOWS = 5
+
     def _body(self, session: str, task_id: str) -> None:
         try:
-            self.run_until_settled(session, task_id)
+            reason = self.run_until_settled(session, task_id)
+            refollows = 0
+            while reason == "TTL_EXPIRED":
+                decision = self._report_expired(session, task_id)
+                if not (isinstance(decision, dict) and decision.get("refollow") is True
+                        and refollows < self.MAX_LOCAL_REFOLLOWS):
+                    break
+                refollows += 1
+                _LOGGER.warning("follower re-following task %s on %s (%s/%s, cause %s)", task_id, session,
+                                decision.get("attempt"), self.MAX_LOCAL_REFOLLOWS, decision.get("cause"))
+                reason = self.run_until_settled(session, task_id, observe_only=True)
         finally:
             self._release(task_id)
+
+    def _report_expired(self, session: str, task_id: str) -> Any:
+        """The follower stopped but the task did not settle. Without a hook
+        this is only a log line (legacy behaviour); with one it becomes
+        durable evidence. Never raises -- the task row stays authoritative."""
+        _LOGGER.warning("follower TTL expired for task %s on %s (task still active)", task_id, session)
+        if self.on_expired is None:
+            return None
+        try:
+            return self.on_expired(session, task_id, self.status_of(task_id), self.ttl_seconds)
+        except Exception:  # noqa: BLE001 -- evidence is best effort; never re-follow on error
+            _LOGGER.warning("follower expiry hook failed for task %s", task_id, exc_info=True)
+            return None
+
+
+#: Event type written by `follower_expiry_recorder`. Not a status: the task
+#: keeps whatever status the queue gave it.
+FOLLOWER_TTL_EXPIRED = "FOLLOWER_TTL_EXPIRED"
+
+
+def follower_expiry_recorder(store: Any, *, diagnose: Callable[[str], tuple[dict[str, Any], str]] | None = None,
+                             max_refollows: int = 0) -> Callable[[str, str, str | None, float], Any]:
+    """Build the `on_expired` hook that records one durable queue event.
+
+    The status the follower last polled is NOT trusted: the task may have
+    settled since. The decision is delegated to the store's
+    `record_follower_expiry`, which re-reads the row and inserts inside one
+    write transaction. A store without that method records nothing (fail
+    closed) -- this hook never falls back to an unguarded insert."""
+    guarded = getattr(store, "record_follower_expiry", None)
+
+    def record(session: str, task_id: str, polled_status: str | None, ttl_seconds: float) -> Any:
+        if not callable(guarded):
+            _LOGGER.warning("follower expiry not recorded for %s: store has no atomic guard", task_id)
+            return None
+        if diagnose is None:
+            return guarded(task_id, session=session, ttl_seconds=ttl_seconds,
+                           settled_statuses=FOLLOW_STOP_STATUSES)
+        from .follower_recovery import classify_expiry
+        try:
+            observed, tail_text = diagnose(session)
+        except Exception:  # noqa: BLE001 -- an unreadable session is a typed cause, not a crash
+            observed, tail_text = {"error": "STATUS_PROBE_TIMEOUT"}, ""
+        diagnosis = classify_expiry(polled_status, observed, tail_text)
+        return guarded(task_id, session=session, ttl_seconds=ttl_seconds,
+                       settled_statuses=FOLLOW_STOP_STATUSES, diagnosis=diagnosis,
+                       max_refollows=max_refollows)
+    return record

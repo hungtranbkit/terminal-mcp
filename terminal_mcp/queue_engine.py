@@ -61,7 +61,8 @@ from .coordinator import CoordinatorGate, OtherLaneSnapshot, SessionSnapshot, PL
 from . import delivery_gate, retry_recovery
 from .queue_store import (
     BLOCKED, CANCELLED, COMPLETED, DISPATCH_UNCERTAIN, DISPATCHING, FAILED, PRECHECK, QUEUED, READY, RUNNING, VERIFYING,
-    WAITING_SESSION, CompletionEvidenceError, QueueStore, QueueTask, RequirementsNotCoveredError, iso_now,
+    WAITING_SESSION, CompletionEvidenceError, InvalidTransitionError, QueueStore, QueueTask, RequirementsNotCoveredError,
+    iso_now,
 )
 from .status import (COMPLETION_MARKER_RE, detect_agent_ui_state, parse_completion_marker,
                      verify_completion_marker)
@@ -670,6 +671,34 @@ class QueueEngine:
         if status == WAITING_SESSION:
             return self._recheck_waiting_session(session, task_id)
         return TickResult(session, "NO_OP", task_id=task_id, detail=f"status={status}")
+
+    #: Statuses `observe_task` may act on: confirmed-dispatched work only.
+    OBSERVABLE_STATUSES = (RUNNING, VERIFYING)
+
+    def observe_task(self, session: str, task_id: str) -> TickResult:
+        """One observation step for exactly ONE already-dispatched task.
+
+        This is the follower's re-follow step (terminal-mcp#169, Codex P1). Unlike
+        `tick`, it is task-scoped and observation-only:
+        - it never claims, reviews or dispatches, so it can never start the
+          lane's next task, whatever happened since the caller last looked;
+        - it acts only while `task_id` is the lane's current task and is
+          RUNNING/VERIFYING; otherwise it answers NOT_OBSERVABLE and writes nothing;
+        - it never sends input (the long-task auto-resume is withheld);
+        - a status change that races it is refused by the store's transition
+          check and reported as NOT_OBSERVABLE.
+        """
+        lane = self.store.lane_status(session)
+        active = lane.get("current_task")
+        if not isinstance(active, dict) or active.get("id") != task_id:
+            return TickResult(session, "NOT_OBSERVABLE", task_id=task_id, detail="not the lane's current task")
+        status = active.get("status")
+        if status not in self.OBSERVABLE_STATUSES:
+            return TickResult(session, "NOT_OBSERVABLE", task_id=task_id, detail=f"status={status}")
+        try:
+            return self._check_completion(session, task_id, status, observe_only=True)
+        except InvalidTransitionError as exc:
+            return TickResult(session, "NOT_OBSERVABLE", task_id=task_id, detail=f"raced: {exc}")
 
     # -- coordinator review ------------------------------------------------
 
@@ -1322,7 +1351,8 @@ class QueueEngine:
 
     # -- completion detection -----------------------------------------------
 
-    def _check_completion(self, session: str, task_id: str, current_status: str) -> TickResult:
+    def _check_completion(self, session: str, task_id: str, current_status: str, *,
+                          observe_only: bool = False) -> TickResult:
         task = self.store.get_task(task_id)
         status_response = self.ops.terminal_status(session)
         error = status_response.get("error")
@@ -1333,6 +1363,11 @@ class QueueEngine:
             # execution identity; the fleet stale-active sweep handles a
             # genuinely prolonged outage using its bounded timeout.
             return TickResult(session, "OBSERVATION_UNAVAILABLE", task_id=task_id, detail=error)
+        if error and observe_only:
+            # A re-follow observes; it never decides failure. A transient or
+            # unclassified probe error leaves the dispatched task as it is
+            # (Codex re-review of #169 at a40a1ed).
+            return TickResult(session, "OBSERVATION_UNAVAILABLE", task_id=task_id, detail=str(error))
         if error:
             self.store.transition_task(task_id, FAILED, event_type="FAILED",
                                        reason=f"could not read session status: {error}")
@@ -1371,6 +1406,12 @@ class QueueEngine:
             if state not in {"IDLE", "WAITING_INPUT", "WAITING_APPROVAL", "PAGER"}:
                 return TickResult(session, "RUNNING", task_id=task_id,
                                   detail=f"execution observed; state={state} is not completion evidence")
+            if (watch and watch.get("state") == "WATCHING" and not watch.get("first_checkpoint_at")
+                    and observe_only):
+                # observe_task never sends: the one bounded continuation is left
+                # to an ordinary tick (or a human), never to a re-follow window.
+                return TickResult(session, "RUNNING", task_id=task_id,
+                                  detail="observation only; long-task auto-resume withheld")
             if watch and watch.get("state") == "WATCHING" and not watch.get("first_checkpoint_at"):
                 # A long task that fell back to an idle prompt before its
                 # first checkpoint gets one bounded continuation.  This is
