@@ -4,6 +4,7 @@ import logging
 import base64
 import binascii
 import hashlib
+import math
 import re
 import os
 import threading
@@ -47,6 +48,17 @@ from .tmux import SEND_TEXT_ENTER_SETTLE_SECONDS, TmuxClient, TmuxError, TmuxIns
 
 _log = logging.getLogger(__name__)
 
+
+
+def _pf_send_budget_seconds() -> float:
+    """The pf-fence-v2 send budget this receiver honours (#173 default 25 s);
+    an invalid override is 0, which refuses every timed send (fail closed)."""
+    raw = os.environ.get("TERMINAL_MCP_PF_FENCE_SEND_BUDGET", "25")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return value if math.isfinite(value) and value > 0 else 0.0
 
 
 class SendDeadlinePassed(TmuxError):
@@ -594,6 +606,30 @@ class TerminalService:
             interval_seconds=config.submit_watchdog.sweeper_interval_seconds,
             ttl_seconds=config.submit_watchdog.ttl_seconds,
         )
+
+    def post_gate_write_window_seconds(self, agent_type: str) -> float:
+        """Upper bound on how long after the gated FIRST write this process may
+        still write for the same send (pf-fence-v2 F4): the Codex verified
+        path's per-run Enter attempts x (watchdog timeout + poll); otherwise the
+        profile's Enter attempts x enter interval plus the settle gap.
+        Unreadable config -> inf (refused)."""
+        try:
+            profile = _submit_profile_for(self.config, agent_type)
+            attempts = int(getattr(profile, "max_enter_attempts", 1) or 1)
+            fixed = int(getattr(profile, "fixed_enter_count", 0) or 0)
+            watchdog = getattr(self, "submit_watchdog", None)
+            wd = getattr(watchdog, "config", None)
+            if wd is not None and agent_type in tuple(getattr(wd, "retry_agent_types", ()) or ()):
+                per_run = min(max(attempts, int(wd.max_enter_attempts)), int(wd.max_total_enters))
+                window = per_run * (float(wd.timeout_seconds) + float(wd.poll_interval_seconds))
+            else:
+                interval = float(getattr(profile, "enter_interval_ms", 0) or 0) / 1000.0
+                settle = float(getattr(profile, "settle_ms", 0) or 0) / 1000.0
+                verify = float(getattr(profile, "composer_grace_ms", 0) or 0) / 1000.0
+                window = settle + max(attempts, fixed, 1) * (interval + verify)
+            return window if math.isfinite(window) and window >= 0 else float("inf")
+        except (TypeError, ValueError, AttributeError):
+            return float("inf")
 
     def start_submission_sweeper(self) -> None:
         self.submission_sweeper.start()
@@ -2038,6 +2074,18 @@ class TerminalService:
 
         command_before = info_before.pane_current_command or ""
         adapter = select_adapter(command_before)
+        if send_deadline is not None:
+            # pf-fence-v2 F4: only the FIRST write is gated; the same send's
+            # later Enters follow within this agent's post-gate write window.
+            # The takeover grace covers that window only up to send_budget, so
+            # a config whose window is longer is refused before any write.
+            window, budget = self.post_gate_write_window_seconds(adapter.name), _pf_send_budget_seconds()
+            if not window <= budget:
+                return {"sent": False, "enter_sent": False, "session": session,
+                        "correlation_id": correlation_id, "error": "SEND_WINDOW_EXCEEDS_BUDGET",
+                        "post_gate_window_seconds": round(window, 3), "send_budget_seconds": budget,
+                        "delivery_state": DELIVERY_BLOCKED,
+                        "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
 
         # URGENT bugfix, live-reproduced 2026-09-19 on a fresh generic bash
         # session (tmcp-surface-shell): a multiline payload came back BLOCKED /
