@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import time
 import logging
+import asyncio
 import os
 import secrets
 import socket
@@ -361,7 +362,47 @@ async def _serve(server) -> None:
     starlette_app.add_middleware(RequestIdMiddleware)
     sockets = network_bind.build_listen_sockets(HTTP_PORT, lan_bind_ips)
     config = uvicorn.Config(starlette_app, log_level="info", log_config=None)
-    await uvicorn.Server(config).serve(sockets=sockets)
+    servers = [uvicorn.Server(config).serve(sockets=sockets)]
+    # PF service surface (/pf/mcp): opt-in, default OFF, its own sockets and
+    # allowlist; it reuses this server's supervisor. A bad setting disables
+    # only this surface -- /mcp is never affected.
+    pf = _pf_surface(server)
+    if pf is not None:
+        pf_app, pf_port, pf_binds = pf
+        pf_app.add_middleware(SecurityHeadersMiddleware)
+        pf_app.add_middleware(RequestIdMiddleware)
+        try:
+            pf_sockets = network_bind.build_listen_sockets(pf_port, pf_binds)
+        except OSError as exc:  # port in use, address not on this host, ...
+            _log.error("pf surface: disabled, cannot listen on port %d: %s", pf_port, exc)
+        else:
+            servers.append(_isolated_serve(uvicorn.Server(uvicorn.Config(
+                pf_app, log_level="info", log_config=None)), pf_sockets))
+    await asyncio.gather(*servers)
+
+
+async def _isolated_serve(pf_server, sockets) -> None:
+    """Run the PF surface so that its failure never stops /mcp."""
+    try:
+        await pf_server.serve(sockets=sockets)
+    except Exception:  # noqa: BLE001
+        _log.exception("pf surface: stopped after an error (/mcp unaffected)")
+
+
+def _pf_surface(server):
+    from . import pf_service_surface
+    try:
+        built = pf_service_surface.build_from_env(server.compact_tools)
+    except pf_service_surface.SurfaceConfigError as exc:
+        _log.error("pf surface: disabled, invalid configuration: %s", exc)
+        return None
+    except Exception as exc:  # noqa: BLE001 -- e.g. an unwritable credential store
+        _log.error("pf surface: disabled, cannot initialise (%s); /mcp unaffected", type(exc).__name__)
+        return None
+    if built is not None:
+        _log.warning("pf surface: %s enabled on port %d (loopback + %s)",
+                     pf_service_surface.PATH, built[1], list(built[2]) or "no extra binds")
+    return built
 
 
 def main() -> None:
