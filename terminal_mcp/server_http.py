@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import time
 import logging
+import asyncio
 import os
 import secrets
 import socket
@@ -361,7 +362,32 @@ async def _serve(server) -> None:
     starlette_app.add_middleware(RequestIdMiddleware)
     sockets = network_bind.build_listen_sockets(HTTP_PORT, lan_bind_ips)
     config = uvicorn.Config(starlette_app, log_level="info", log_config=None)
-    await uvicorn.Server(config).serve(sockets=sockets)
+    servers = [uvicorn.Server(config).serve(sockets=sockets)]
+    # PF service surface (/pf/mcp): opt-in, default OFF, its own sockets and
+    # allowlist; it reuses this server's supervisor. A bad setting disables
+    # only this surface -- /mcp is never affected.
+    pf = _pf_surface(server)
+    if pf is not None:
+        pf_app, pf_port, pf_binds = pf
+        pf_app.add_middleware(SecurityHeadersMiddleware)
+        pf_app.add_middleware(RequestIdMiddleware)
+        pf_config = uvicorn.Config(pf_app, log_level="info", log_config=None)
+        servers.append(uvicorn.Server(pf_config).serve(
+            sockets=network_bind.build_listen_sockets(pf_port, pf_binds)))
+    await asyncio.gather(*servers)
+
+
+def _pf_surface(server):
+    from . import pf_service_surface
+    try:
+        built = pf_service_surface.build_from_env(server.compact_tools)
+    except pf_service_surface.SurfaceConfigError as exc:
+        _log.error("pf surface: disabled, invalid configuration: %s", exc)
+        return None
+    if built is not None:
+        _log.warning("pf surface: %s enabled on port %d (loopback + %s)",
+                     pf_service_surface.PATH, built[1], list(built[2]) or "no extra binds")
+    return built
 
 
 def main() -> None:
