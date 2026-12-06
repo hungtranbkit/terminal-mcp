@@ -541,6 +541,8 @@ def build_mcp(service: TerminalService | None = None,
                     if getattr(terminal.config.queue, "follower_expiry_evidence", False) else None),
         # Re-follow windows observe ONE task and never tick the lane (#169 P1).
         observe=lambda session, task_id: queue_engine.observe_task(session, task_id),
+        # The first window ticks ONE task, never the lane (#169 residual).
+        tick_task=lambda session, task_id: queue_engine.tick_task(session, task_id),
     )
     queue.started_task_follower = _started_task_follower
     queue.engine = queue.engine or queue_engine

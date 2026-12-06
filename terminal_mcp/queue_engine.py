@@ -607,12 +607,36 @@ class QueueEngine:
         review, dispatch, or completion check) -- never more than one
         state transition per call, so a test (or an operator watching
         terminal_queue_events) can observe each step individually."""
+        return self._tick(session, None)
+
+    def tick_task(self, session: str, task_id: str) -> TickResult:
+        """`tick`, scoped to exactly ONE task (terminal-mcp#169 residual).
+
+        The follower's FIRST window used the lane-wide `tick`: if the followed
+        task settled between the follower's status check and its tick, that
+        tick claimed and dispatched the lane's NEXT task. This step acts only
+        on `task_id`:
+        - it claims only if `task_id` is the next claimable task, decided under
+          the store's write lock (`claim_next_task(only_task_id=...)`) and,
+          with a governor, inside its admission lock (quota flow unchanged);
+        - it reviews/dispatches/checks only while `task_id` is the lane's
+          current task; a race with another actor is NOT_THIS_TASK;
+        - otherwise it answers NOT_THIS_TASK and changes nothing for others.
+        Same reconciliation preamble as `tick` (restart safety)."""
+        try:
+            return self._tick(session, task_id)
+        except InvalidTransitionError as exc:
+            return TickResult(session, "NOT_THIS_TASK", task_id=task_id, detail=f"raced: {exc}")
+
+    def _tick(self, session: str, only_task_id: str | None) -> TickResult:
         self.store.reconcile_persisted_refusals(session)
         self.store.reconcile_stale_claims(session)
         self.store.reconcile_uncertain_and_waiting(session)
         lane = self.store.lane_status(session)
         for row in lane.get("tasks", ()):
             if row.get("status") not in (QUEUED, DISPATCHING):
+                continue
+            if only_task_id is not None and row.get("id") != only_task_id:
                 continue
             candidate = self.store.get_task(row["id"])
             if not candidate or not candidate.verification_nonce or not candidate.attempt_count:
@@ -645,20 +669,27 @@ class QueueEngine:
             return TickResult(session, "PAUSED", detail=lane.get("paused_reason") or "")
 
         active = lane["current_task"]
+        only = {"only_task_id": only_task_id} if only_task_id is not None else {}
         if active is None:
             if self.governor is not None:
                 claimed, queued_reason = self.governor.try_admit_and_claim(
-                    session, claimed_by=self.claimed_by, lease_seconds=self.lease_seconds)
+                    session, claimed_by=self.claimed_by, lease_seconds=self.lease_seconds, **only)
                 if claimed is None and queued_reason:
-                    return TickResult(session, "QUEUED", detail=queued_reason)
+                    return TickResult(session, "QUEUED", task_id=only_task_id, detail=queued_reason)
             else:
                 claimed = self.store.claim_next_task(session, claimed_by=self.claimed_by,
-                                                      lease_seconds=self.lease_seconds)
+                                                      lease_seconds=self.lease_seconds, **only)
             if claimed is None:
+                if only_task_id is not None:
+                    return TickResult(session, "NOT_THIS_TASK", task_id=only_task_id,
+                                      detail="not the lane's next claimable task")
                 return TickResult(session, "IDLE")
             return TickResult(session, "CLAIMED", task_id=claimed.id)
 
         task_id = active["id"]
+        if only_task_id is not None and task_id != only_task_id:
+            return TickResult(session, "NOT_THIS_TASK", task_id=only_task_id,
+                              detail="another task is the lane's current task")
         status = active["status"]
         if status == PRECHECK:
             return self._review(session, task_id)

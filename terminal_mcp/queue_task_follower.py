@@ -69,8 +69,14 @@ class StartedTaskFollower:
                  monotonic: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep,
                  on_expired: Callable[[str, str, str | None, float], None] | None = None,
-                 observe: Callable[[str, str], Any] | None = None) -> None:
+                 observe: Callable[[str, str], Any] | None = None,
+                 tick_task: Callable[[str, str], Any] | None = None) -> None:
         self.tick = tick
+        # The first window's step (terminal-mcp#169 residual): task-scoped,
+        # e.g. `QueueEngine.tick_task`, so a settle between the status check
+        # and the step can never claim/dispatch the lane's next task. The
+        # lane-wide `tick` is used only when none is wired (legacy callers).
+        self.tick_task = tick_task
         # The re-follow step (terminal-mcp#169, Codex P1): task-scoped and
         # observation-only, e.g. `QueueEngine.observe_task`. A re-follow window
         # NEVER calls the lane-wide `tick`, which could claim the lane's next
@@ -138,7 +144,10 @@ class StartedTaskFollower:
                 return "TTL_EXPIRED"
             try:
                 if not observe_only:
-                    self.tick(session)
+                    if self.tick_task is not None:
+                        self.tick_task(session, task_id)
+                    else:
+                        self.tick(session)
                 elif self.observe is not None:
                     self.observe(session, task_id)
             except Exception:  # noqa: BLE001 -- one bad tick must not end the follow
