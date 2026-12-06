@@ -64,6 +64,12 @@ def _pf_send_budget_seconds() -> float:
 class SendDeadlinePassed(TmuxError):
     """pf-fence-v2 (F4): the absolute send deadline passed before the first pane write."""
 
+
+class SendWindowExpired(TmuxError):
+    """pf-fence-v2 (F4): a LATER write of a timed send (an Enter after the
+    text) would land at/after send_deadline + send_budget, past what the
+    takeover grace covers. Withheld: the text may sit unsent in the pane."""
+
 class PaneLockRegistry:
     """P0-3: one lock per canonical pane identity (falling back to session
     name if identity can't be resolved), shared by every send path -- plain
@@ -610,23 +616,30 @@ class TerminalService:
     def post_gate_write_window_seconds(self, agent_type: str) -> float:
         """Upper bound on how long after the gated FIRST write this process may
         still write for the same send (pf-fence-v2 F4): the Codex verified
-        path's per-run Enter attempts x (watchdog timeout + poll); otherwise the
-        profile's Enter attempts x enter interval plus the settle gap.
-        Unreadable config -> inf (refused)."""
+        path's per-run Enter attempts x (watchdog timeout + poll) when that path
+        is the one used; otherwise the legacy path's settle, verify polls and
+        Enter intervals. Unreadable config -> inf (refused). ADVISORY: it lets
+        a config that cannot fit fail before any write. The guarantee is the
+        per-write fence in the send's deadline gate (SEND_WINDOW_EXPIRED)."""
         try:
             profile = _submit_profile_for(self.config, agent_type)
             attempts = int(getattr(profile, "max_enter_attempts", 1) or 1)
             fixed = int(getattr(profile, "fixed_enter_count", 0) or 0)
             watchdog = getattr(self, "submit_watchdog", None)
             wd = getattr(watchdog, "config", None)
-            if wd is not None and agent_type in tuple(getattr(wd, "retry_agent_types", ()) or ()):
+            if (wd is not None and agent_type == "codex"
+                    and getattr(getattr(self.config, "submit_watchdog", None), "enabled", False)
+                    and agent_type in tuple(getattr(wd, "retry_agent_types", ()) or ())):
                 per_run = min(max(attempts, int(wd.max_enter_attempts)), int(wd.max_total_enters))
                 window = per_run * (float(wd.timeout_seconds) + float(wd.poll_interval_seconds))
             else:
+                # Legacy path: settle + first verify, then per retry an ack
+                # poll and an interval sleep, then one Escape+Enter recovery
+                # verify (all bounded by these values).
                 interval = float(getattr(profile, "enter_interval_ms", 0) or 0) / 1000.0
                 settle = float(getattr(profile, "settle_ms", 0) or 0) / 1000.0
-                verify = float(getattr(profile, "composer_grace_ms", 0) or 0) / 1000.0
-                window = settle + max(attempts, fixed, 1) * (interval + verify)
+                verify = _verify_timeout_seconds(self.config, agent_type)
+                window = settle + 2 * verify + max(attempts, fixed, 1) * (2 * interval + verify)
             return window if math.isfinite(window) and window >= 0 else float("inf")
         except (TypeError, ValueError, AttributeError):
             return float("inf")
@@ -1922,6 +1935,13 @@ class TerminalService:
             result = {"session": session, "correlation_id": correlation_id, "error": "SEND_DEADLINE_PASSED",
                       "sent": False, "enter_sent": False, "delivery_state": DELIVERY_BLOCKED,
                       "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
+        except SendWindowExpired:
+            # pf-fence-v2 (F4): the text went out, a later Enter was withheld
+            # because it would land past deadline + budget. Unknown, never
+            # retried under this key; the supervisor's fenced recovery decides.
+            result = {"session": session, "correlation_id": correlation_id, "error": "SEND_WINDOW_EXPIRED",
+                      "sent": True, "enter_sent": None, "delivery_state": DELIVERY_UNKNOWN,
+                      "submit_status": to_legacy_submit_status(DELIVERY_UNKNOWN)}
         except TmuxError as exc:
             if expected_instance is None:
                 raise
@@ -2064,6 +2084,12 @@ class TerminalService:
                 first_write[0] = False
                 if send_deadline is not None and time.time() >= send_deadline:
                     raise SendDeadlinePassed("send deadline passed before the first write")
+            elif send_deadline is not None and time.time() >= send_deadline + _pf_send_budget_seconds():
+                # Fencing at the point of every later write (Codex review of
+                # #173 at 463281e): whatever path and timing produced it, no
+                # write of this send lands past deadline + budget, the window
+                # the successor's grace G >= 2*skew + budget covers.
+                raise SendWindowExpired("later write past send deadline + send budget")
 
         def send_keys(keys):
             if pinned:
@@ -2893,6 +2919,9 @@ class TerminalService:
         except SendDeadlinePassed:
             # Nothing was typed by this call: definitive, never retried here.
             self.submissions.update(record.submission_id, ack_state=ACK_STUCK, evidence="SEND_DEADLINE_PASSED")
+            raise
+        except SendWindowExpired:
+            self.submissions.update(record.submission_id, ack_state=ACK_STUCK, evidence="SEND_WINDOW_EXPIRED")
             raise
         except (TmuxError, ValueError) as exc:
             input_uncertain = pinned is not None

@@ -83,7 +83,8 @@ These are constructor parameters of `DirectTaskSupervisor`.
 | Write | How it is bounded |
 |---|---|
 | The first write (paste or keys) | Gated inside the fenced tmux write |
-| Enters in the same send (Codex verified path) | At most `per_run_attempts * (watchdog timeout + poll)`. **Checked before any write:** if this agent's window exceeds `TERMINAL_MCP_PF_FENCE_SEND_BUDGET` (default 25), the timed send is refused with `SEND_WINDOW_EXCEEDS_BUDGET` |
+| Every later write of the same send (Enter, retry Enter, Escape+Enter), on any path | **Fenced at the point of write:** a write at or after `send_deadline + send_budget` on the node clock is withheld (`SEND_WINDOW_EXPIRED`, delivery UNKNOWN, never retried under the key). This is the guarantee, whatever the path or its timing. |
+| Predicted window (advisory) | Codex verified path: `per_run_attempts * (watchdog timeout + poll)`; legacy path: settle + verify polls + Enter intervals. If it exceeds `TERMINAL_MCP_PF_FENCE_SEND_BUDGET` (default 25), the timed send is refused before any write (`SEND_WINDOW_EXCEEDS_BUDGET`), so a config that cannot fit strands no text |
 | Background SubmissionSweeper Enters | **None** for supervised sends: `codex-pinned:` submissions are skipped, and recovery is the supervisor's fenced `claim_recovery`, which goes through the gate again |
 | Supervisor recovery Enter (empty text + Enter) | Gated: the empty write does not consume the gate |
 
@@ -95,7 +96,7 @@ These are constructor parameters of `DirectTaskSupervisor`.
 
 Either way it is an admin config decision. No default was changed.
 
-**Residual that remains (not claimed safe).** A whole-process pause (SIGSTOP, VM freeze or swap storm) that falls *between the gate and a write* and lasts longer than `send_budget` is not covered. tmux cannot evaluate time at the write: `if-shell -F` has no clock, as checked on tmux 3.6. Closing that gap needs a per-write round trip to the authority, for example a lease check over the PF surface, which is a design change and out of scope here.
+**Residual that remains (not claimed safe).** A whole-process pause (SIGSTOP, VM freeze or swap storm) that falls *between a write's own clock check and the tmux write itself* and lasts longer than the remaining window is not covered. That interval is microseconds of code, but an unbounded pause is still possible there. tmux cannot evaluate time at the write: `if-shell -F` has no clock, as checked on tmux 3.6. Closing that gap needs a per-write round trip to the authority, for example a lease check over the PF surface, which is a design change and out of scope here.
 
 **Assumptions.**
 - |clock skew| <= `skew` between PF and every node.
