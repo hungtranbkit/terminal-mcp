@@ -265,8 +265,21 @@ def build_pf_mcp(compact_tools, verifier: PfServiceTokenVerifier, *, resource_ur
         principal, refused = authorize("supervise_status")
         if refused:
             return refused
-        return compact_tools._supervise_turn("supervise_status", target=target, text=None, task_id=task_id,
-                                             args=None, idempotency_key=idempotency_key, principal=principal)
+        # A pure read (Codex review of #174 at 69f2f35, P1): the shared status
+        # path refreshes (ticks) the task, which can send a continuation, and
+        # pf.status must never cause a pane write. The DirectTaskLoop keeps
+        # advancing tasks; this surface only reads the durable state.
+        supervisor = compact_tools.direct_tasks
+        if task_id:
+            result = supervisor.get(task_id, refresh=False)
+        elif idempotency_key:
+            result = supervisor.get_by_key(idempotency_key, refresh=False)
+        elif target:
+            result = {"status": "OK", "tasks": supervisor.active_for(str(target).strip())}
+        else:
+            result = {"status": "FAILED", "error": "TASK_ID_REQUIRED",
+                      "accepted": ["task_id", "idempotency_key", "target"]}
+        return {**result, "action": "supervise_status"}
 
     @server.tool()
     def supervise_capabilities() -> dict:

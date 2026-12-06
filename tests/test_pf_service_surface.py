@@ -432,3 +432,25 @@ def test_p1_every_supervise_needs_a_fence_and_a_key(stack, drop):
     out = stack.call(stack.token, "supervise", body)
     assert out["error"] in ("PF_FENCE_REQUIRED", "PF_IDEMPOTENCY_KEY_REQUIRED"), out
     assert stack.rows() == [] and stack.receiver.sends == []
+
+
+# -- Codex review of #174 at 69f2f35 --------------------------------------------------------
+
+def test_p1_status_only_reads_never_advance_a_task(stack):
+    """A two-step task whose next step is due: a pf.status read (by id or key)
+    must not send it -- only the supervisor's own loop/tick may."""
+    status_token = mint(stack.store, STATUS_ONLY, stack.tmp)
+    body = {"target": "session:n1/agent-a", "idempotency_key": "pf:31:1:0",
+            "args": {"mode": "shell", "steps": ["step one", "step two"], "fence": fence(2, "pf-host-a:1")}}
+    started = stack.call(stack.token, "supervise", body)
+    task_id = started["task"]["task_id"]
+    assert [s[1] for s in stack.receiver.sends] == ["step one"]
+    for _ in range(4):  # what advances it in test_control_same_generation_continuation_proceeds
+        stack.clock.now += 60
+        assert stack.call(status_token, "supervise_status", {"task_id": task_id})["status"] == "OK"
+        assert stack.call(status_token, "supervise_status", {"idempotency_key": "pf:31:1:0"})["status"] == "OK"
+    assert [s[1] for s in stack.receiver.sends] == ["step one"], "a status read sent a continuation"
+    for _ in range(4):  # the supervisor itself still advances it
+        stack.clock.now += 60
+        stack.tools.direct_tasks.tick()
+    assert [s[1] for s in stack.receiver.sends] == ["step one", "step two"]
