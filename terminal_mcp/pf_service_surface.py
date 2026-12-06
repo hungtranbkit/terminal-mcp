@@ -270,10 +270,21 @@ def build_pf_mcp(compact_tools, verifier: PfServiceTokenVerifier, *, resource_ur
         # pf.status must never cause a pane write. The DirectTaskLoop keeps
         # advancing tasks; this surface only reads the durable state.
         supervisor = compact_tools.direct_tasks
+
+        def read(task):
+            # A FINISHED task still gets late-completion detection (Codex review
+            # of #174 at 0e60ec4, P2): for a completed task, refresh only reads
+            # the pane tail/status and records the marker -- it never writes to
+            # the pane. An active task is never refreshed (no tick, no send).
+            finished = task is not None and task.get("completed_at") is not None
+            return supervisor.get(task["task_id"], refresh=finished) if task is not None else None
+
         if task_id:
-            result = supervisor.get(task_id, refresh=False)
+            stored = supervisor.store.get(task_id) if isinstance(task_id, str) else None
+            result = read(stored) if stored is not None else supervisor.get(task_id, refresh=False)
         elif idempotency_key:
-            result = supervisor.get_by_key(idempotency_key, refresh=False)
+            stored = supervisor.store.by_idempotency_key(idempotency_key)
+            result = read(stored) if stored is not None else supervisor.get_by_key(idempotency_key, refresh=False)
         elif target:
             result = {"status": "OK", "tasks": supervisor.active_for(str(target).strip())}
         else:

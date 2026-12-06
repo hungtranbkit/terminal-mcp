@@ -454,3 +454,22 @@ def test_p1_status_only_reads_never_advance_a_task(stack):
         stack.clock.now += 60
         stack.tools.direct_tasks.tick()
     assert [s[1] for s in stack.receiver.sends] == ["step one", "step two"]
+
+
+# -- Codex review of #174 at 0e60ec4 --------------------------------------------------------
+
+def test_p2_status_still_records_a_late_completion_without_any_send(stack):
+    status_token = mint(stack.store, STATUS_ONLY, stack.tmp)
+    started = stack.call(stack.token, "supervise", {"target": "session:n1/agent-a", "text": "work",
+                                                    "idempotency_key": "pf:32:1:0",
+                                                    "args": {"mode": "shell", "fence": fence(2, "pf-host-a:1")}})
+    task_id = started["task"]["task_id"]
+    with sqlite3.connect(stack.tmp / "direct.db") as conn:  # failed by a limit/outage
+        conn.execute("UPDATE direct_tasks SET state = 'FAILED', accepted_at = ?, completed_at = ? "
+                     "WHERE task_id = ?", (stack.clock.now, stack.clock.now, task_id))
+    sends = len(stack.receiver.sends)
+    stack.receiver.sends.append(("session:n1/agent-a", f"TMCP-DONE:{task_id}", "pane-output"))
+    for args in ({"task_id": task_id}, {"idempotency_key": "pf:32:1:0"}):
+        out = stack.call(status_token, "supervise_status", args)
+        assert out["task"]["state"] == "DONE", out
+    assert len(stack.receiver.sends) == sends + 1, "a status read wrote to the pane"
