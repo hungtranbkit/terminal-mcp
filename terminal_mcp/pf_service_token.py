@@ -28,9 +28,15 @@ DEFAULT_ROTATION_GRACE_SECONDS = 86400
 
 
 def _write_secret(path: Path, token: str) -> None:
+    """Create `path` (never an existing file) and write the secret; on any
+    failure after creating it, remove what this call created."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(token)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(token)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def main(argv=None) -> int:

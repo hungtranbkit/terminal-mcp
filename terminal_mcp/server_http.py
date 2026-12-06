@@ -396,6 +396,9 @@ def _pf_surface(server):
     except pf_service_surface.SurfaceConfigError as exc:
         _log.error("pf surface: disabled, invalid configuration: %s", exc)
         return None
+    except Exception as exc:  # noqa: BLE001 -- e.g. an unwritable credential store
+        _log.error("pf surface: disabled, cannot initialise (%s); /mcp unaffected", type(exc).__name__)
+        return None
     if built is not None:
         _log.warning("pf surface: %s enabled on port %d (loopback + %s)",
                      pf_service_surface.PATH, built[1], list(built[2]) or "no extra binds")

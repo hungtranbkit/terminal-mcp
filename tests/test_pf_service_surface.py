@@ -371,3 +371,48 @@ def test_p1_pf_listener_failure_never_stops_mcp(monkeypatch):
         run(server_http._isolated_serve(Boom(), []))  # swallowed and logged, never raised
     finally:
         taken.close()
+
+
+# -- Codex review of #174 at 7751026 --------------------------------------------------------
+
+def test_p1_unwritable_credential_store_disables_only_the_pf_surface(tmp_path, monkeypatch):
+    from terminal_mcp import server_http
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv(surface.ENV_ENABLED, "1")
+    monkeypatch.setenv(surface.ENV_CREDENTIALS_DB, str(blocker / "svc.db"))
+    assert server_http._pf_surface(SimpleNamespace(compact_tools=object())) is None
+
+
+def test_p2_partial_secret_write_leaves_no_file(store, tmp_path, monkeypatch):
+    out = tmp_path / "partial.secret"
+    real_fdopen = os.fdopen
+
+    class Full:
+        def __init__(self, fd):
+            self.inner = real_fdopen(fd, "w")
+
+        def __enter__(self):
+            return self
+
+        def write(self, data):
+            self.inner.write(data[:5])
+            raise OSError("No space left on device")
+
+        def __exit__(self, *exc):
+            self.inner.close()
+            return False
+
+    monkeypatch.setattr(pf_service_token.os, "fdopen", lambda fd, mode: Full(fd))
+    assert pf_service_token.main(["mint", PRINCIPAL, "--out", str(out), "--db", str(store.path)]) == 1
+    assert not out.exists() and store.list_for(PRINCIPAL) == []
+    monkeypatch.undo()
+    assert pf_service_token.main(["mint", PRINCIPAL, "--out", str(out), "--db", str(store.path)]) == 0
+
+
+def test_p2_an_existing_file_is_never_removed(store, tmp_path):
+    out = tmp_path / "keep.secret"
+    out.write_text("someone else's")
+    with pytest.raises(SystemExit):
+        pf_service_token.main(["mint", PRINCIPAL, "--out", str(out), "--db", str(store.path)])
+    assert out.read_text() == "someone else's"
