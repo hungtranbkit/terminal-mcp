@@ -416,3 +416,19 @@ def test_p2_an_existing_file_is_never_removed(store, tmp_path):
     with pytest.raises(SystemExit):
         pf_service_token.main(["mint", PRINCIPAL, "--out", str(out), "--db", str(store.path)])
     assert out.read_text() == "someone else's"
+
+
+# -- Codex review of #174 at bb3d053 --------------------------------------------------------
+
+@pytest.mark.parametrize("drop", ["fence", "empty_fence", "key"])
+def test_p1_every_supervise_needs_a_fence_and_a_key(stack, drop):
+    body = supervise_args(key=f"pf:9:{drop}:0")
+    if drop == "fence":
+        body["args"].pop("fence")
+    elif drop == "empty_fence":
+        body["args"]["fence"] = {}
+    else:
+        body.pop("idempotency_key")
+    out = stack.call(stack.token, "supervise", body)
+    assert out["error"] in ("PF_FENCE_REQUIRED", "PF_IDEMPOTENCY_KEY_REQUIRED"), out
+    assert stack.rows() == [] and stack.receiver.sends == []

@@ -246,6 +246,14 @@ def build_pf_mcp(compact_tools, verifier: PfServiceTokenVerifier, *, resource_ur
         if extra:
             return {"status": "FAILED", "error": "PF_ARGUMENT_NOT_ALLOWED", "action": "supervise",
                     "arguments": extra}
+        # Every dispatch on this surface is fenced and keyed (Codex review of
+        # #174 at bb3d053): the shared supervisor checks principal/authority/
+        # generation only when a fence is given, so an unfenced start would
+        # bypass the authority binding and stale-holder protection.
+        if not isinstance(args.get("fence"), dict) or not args["fence"]:
+            return {"status": "FAILED", "error": "PF_FENCE_REQUIRED", "action": "supervise"}
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            return {"status": "FAILED", "error": "PF_IDEMPOTENCY_KEY_REQUIRED", "action": "supervise"}
         return compact_tools._supervise_turn("supervise", target=target, text=text, task_id=None,
                                              args=args, idempotency_key=idempotency_key, title=title,
                                              principal=principal)
