@@ -373,8 +373,12 @@ def build_mcp(service: TerminalService | None = None,
             # service every fenced supervise is refused (fail closed).
             fence_authorities=parse_fence_authorities(os.environ.get(
                 "TERMINAL_MCP_PF_FENCE_AUTHORITIES", "projectflow-supervisor")),
-            pinned_send=lambda target, text, key, instance: compact_tools.send_task(
-                target, text, idempotency_key=key, expected_instance=instance),
+            # pf-fence-v2 (default OFF; needs the v1 flag): fenced calls must carry
+            # not_after; claims need lease time left; sends carry a deadline.
+            fence_v2=os.environ.get("TERMINAL_MCP_PF_FENCE_V2") == "1",
+            pinned_send=lambda target, text, key, instance, deadline=None: compact_tools.send_task(
+                target, text, idempotency_key=key, expected_instance=instance,
+                **({"send_deadline": deadline} if deadline is not None else {})),
             status=lambda target: compact_tools._bounded_read(
                 ("direct-task-status", target),
                 lambda: compact_tools._status(target, timeout_seconds=8), 10),

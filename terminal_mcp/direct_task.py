@@ -38,6 +38,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import logging
 import os
 import re
@@ -366,6 +367,7 @@ class DirectTaskStore:
         # pf-fence-v1 (docs/PF_FENCE_V1.md): the fence the task was accepted
         # (or last adopted) under. NULL for every unfenced caller.
         ("fence_authority", "TEXT"), ("fence_generation", "INTEGER"), ("fence_holder", "TEXT"),
+        ("fence_not_after", "REAL"),
     )
 
     def __init__(self, path: str | Path | None = None) -> None:
@@ -506,10 +508,20 @@ class DirectTaskStore:
                             and existing["request_digest"] == task.get("request_digest")):
                         # The admitted (current) holder adopts the task, so
                         # its continuations are fenced by this generation.
+                        # pf-fence-v2: the same generation RENEWS not_after
+                        # (never lowers it); a higher generation replaces it.
+                        # An untimed (v1) request at the SAME generation keeps
+                        # the persisted bound: a rollback or mixed-version
+                        # receiver must never erase it (Codex review of #173).
+                        not_after = fence.get("not_after")
                         connection.execute(
-                            "UPDATE direct_tasks SET fence_authority = ?, fence_generation = ?, "
-                            "fence_holder = ? WHERE task_id = ?",
-                            (fence["authority"], fence["generation"], fence["holder"], existing["task_id"]))
+                            "UPDATE direct_tasks SET fence_not_after = CASE "
+                            "WHEN fence_generation = ? AND ? IS NULL THEN fence_not_after "
+                            "WHEN fence_generation = ? AND fence_not_after IS NOT NULL "
+                            "THEN MAX(fence_not_after, ?) ELSE ? END, "
+                            "fence_authority = ?, fence_generation = ?, fence_holder = ? WHERE task_id = ?",
+                            (fence["generation"], not_after, fence["generation"], not_after, not_after,
+                             fence["authority"], fence["generation"], fence["holder"], existing["task_id"]))
                         existing = connection.execute("SELECT * FROM direct_tasks WHERE task_id = ?",
                                                       (existing["task_id"],)).fetchone()
                     return {**self._row(existing), "deduplicated": True}
@@ -525,6 +537,8 @@ class DirectTaskStore:
             if fence is not None:
                 values.update(fence_authority=fence["authority"], fence_generation=fence["generation"],
                               fence_holder=fence["holder"])
+                if fence.get("not_after") is not None:
+                    values["fence_not_after"] = fence["not_after"]
             columns = ", ".join(values)
             marks = ", ".join("?" for _ in values)
             connection.execute(f"INSERT INTO direct_tasks ({columns}) VALUES ({marks})",
@@ -600,7 +614,7 @@ class DirectTaskStore:
         return [self._row(row) for row in rows]
 
     def claim_dispatch(self, task_id: str, expected_dispatches: int, expected_receipt: str | None,
-                       **fields: Any) -> dict[str, Any] | None:
+                       *, not_after_floor: float | None = None, **fields: Any) -> dict[str, Any] | None:
         """Compare-and-swap the pre-send INPUT_SENT write. Returns None when
         another writer (a second process on the same store) already moved the
         task, so exactly one process ever sends a given dispatch."""
@@ -613,14 +627,17 @@ class DirectTaskStore:
                 "AND dispatches = ? AND receipt IS ? AND receipt IS NOT 'INPUT_SENT' "
                 # pf-fence-v1: a deposed holder's task never claims a send.
                 "AND (fence_authority IS NULL OR fence_generation >= COALESCE((SELECT f.generation "
-                "FROM direct_task_fences f WHERE f.authority = direct_tasks.fence_authority), 0))",
-                (*fields.values(), task_id, expected_dispatches, expected_receipt))
+                "FROM direct_task_fences f WHERE f.authority = direct_tasks.fence_authority), 0)) "
+                # pf-fence-v2: enough lease left for skew + one bounded send.
+                "AND (fence_not_after IS NULL OR (? IS NOT NULL AND fence_not_after > ?))",
+                (*fields.values(), task_id, expected_dispatches, expected_receipt, not_after_floor, not_after_floor))
             if cursor.rowcount != 1:
                 return None
             return self._row(connection.execute(
                 "SELECT * FROM direct_tasks WHERE task_id = ?", (task_id,)).fetchone())
 
-    def claim_recovery(self, task_id: str, expected_attempts: int, **fields: Any) -> dict[str, Any] | None:
+    def claim_recovery(self, task_id: str, expected_attempts: int, *, not_after_floor: float | None = None,
+                       **fields: Any) -> dict[str, Any] | None:
         """Compare-and-swap the Enter-only recovery claim (review F5).
 
         The fence predicate is evaluated in the SAME statement as the
@@ -635,8 +652,10 @@ class DirectTaskStore:
                 f"UPDATE direct_tasks SET {assignments}, recovery_attempts = ? WHERE task_id = ? "
                 "AND completed_at IS NULL AND COALESCE(recovery_attempts, 0) = ? "
                 "AND (fence_authority IS NULL OR fence_generation >= COALESCE((SELECT f.generation "
-                "FROM direct_task_fences f WHERE f.authority = direct_tasks.fence_authority), 0))",
-                (*fields.values(), expected_attempts + 1, task_id, expected_attempts))
+                "FROM direct_task_fences f WHERE f.authority = direct_tasks.fence_authority), 0)) "
+                "AND (fence_not_after IS NULL OR (? IS NOT NULL AND fence_not_after > ?))",
+                (*fields.values(), expected_attempts + 1, task_id, expected_attempts,
+                 not_after_floor, not_after_floor))
             if cursor.rowcount != 1:
                 return None
             return self._row(connection.execute(
@@ -679,6 +698,11 @@ _NEXT_ACTIONS = {
 _FENCE_AUTHORITY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _FENCE_HOLDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}")
 FENCE_CAPABILITY = "pf-fence-v1"
+FENCE_V2_CAPABILITY = "pf-fence-v2"
+# pf-fence-v2 defaults (seconds). PF D1 must use takeover_grace >= 2*skew + send_budget.
+DEFAULT_FENCE_SKEW_SECONDS = 5.0
+DEFAULT_FENCE_SEND_BUDGET_SECONDS = 25.0
+DEFAULT_FENCE_MAX_LEASE_SECONDS = 3600.0
 PIN_CAPABILITY = "session-pin-v1"
 # authority -> SDK-authenticated service ids (DispatchPrincipal.service) allowed
 # to present a fence for it. An authority with no service fails closed.
@@ -701,9 +725,16 @@ def parse_fence_authorities(raw: str) -> dict[str, frozenset[str]]:
     return result
 
 
-def validate_fence(fence: Any, allowed: Any) -> dict[str, Any] | None:
-    """A pf-fence-v1 fence, or None when it is malformed or not allowed."""
-    if not isinstance(fence, dict) or set(fence) != {"authority", "generation", "holder"}:
+def validate_fence(fence: Any, allowed: Any, *, v2: bool = False) -> dict[str, Any] | None:
+    """A pf-fence-v1 fence (or, with ``v2``, a pf-fence-v2 fence that also
+    carries a finite epoch ``not_after``), or None when malformed/not allowed.
+    Without ``v2`` the v1 shape is exact: ``not_after`` is INVALID_FENCE."""
+    keys = {"authority", "generation", "holder"}
+    if not isinstance(fence, dict) or set(fence) not in ((keys, keys | {"not_after"}) if v2 else (keys,)):
+        return None
+    not_after = fence.get("not_after")
+    if not_after is not None and (isinstance(not_after, bool) or not isinstance(not_after, (int, float))
+                                  or not math.isfinite(not_after) or not_after <= 0):
         return None
     authority, generation, holder = fence["authority"], fence["generation"], fence["holder"]
     if not (isinstance(authority, str) and _FENCE_AUTHORITY.fullmatch(authority) and authority in allowed):
@@ -712,7 +743,10 @@ def validate_fence(fence: Any, allowed: Any) -> dict[str, Any] | None:
         return None
     if not (isinstance(holder, str) and _FENCE_HOLDER.fullmatch(holder)):
         return None
-    return {"authority": authority, "generation": generation, "holder": holder}
+    result = {"authority": authority, "generation": generation, "holder": holder}
+    if not_after is not None:
+        result["not_after"] = float(not_after)
+    return result
 
 
 class DirectTaskSupervisor:
@@ -740,6 +774,10 @@ class DirectTaskSupervisor:
                  require_instance: bool = False,
                  fence_enabled: bool = False,
                  fence_authorities: Any = None,
+                 fence_v2: bool = False,
+                 fence_skew_seconds: float = DEFAULT_FENCE_SKEW_SECONDS,
+                 fence_send_budget_seconds: float = DEFAULT_FENCE_SEND_BUDGET_SECONDS,
+                 fence_max_lease_seconds: float = DEFAULT_FENCE_MAX_LEASE_SECONDS,
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
@@ -752,6 +790,11 @@ class DirectTaskSupervisor:
         self._pinned_send = pinned_send
         self._require_instance = require_instance
         self._fence_enabled = bool(fence_enabled)
+        # pf-fence-v2 needs v1 (it is v1 plus a time bound).
+        self._fence_v2 = bool(fence_v2) and self._fence_enabled
+        self._fence_skew = float(fence_skew_seconds)
+        self._fence_send_budget = float(fence_send_budget_seconds)
+        self._fence_max_lease = float(fence_max_lease_seconds)
         authorities = DEFAULT_FENCE_AUTHORITIES if fence_authorities is None else fence_authorities
         if not isinstance(authorities, dict):  # legacy: a set of names binds no service
             authorities = {name: frozenset() for name in authorities}
@@ -773,9 +816,14 @@ class DirectTaskSupervisor:
             # pf-fence-v1: refused before anything is persisted or sent.
             if not self._fence_enabled:
                 return {"status": "FAILED", "error": "FENCE_UNSUPPORTED"}
-            fence = validate_fence(fence, self._fence_authorities)
+            raw_fence = fence
+            fence = validate_fence(fence, self._fence_authorities, v2=self._fence_v2)
             if fence is None:
                 return {"status": "FAILED", "error": "INVALID_FENCE"}
+            if self._fence_v2 and "not_after" not in fence:
+                # v2 receivers fail closed on an untimed fence.
+                return {"status": "FAILED", "error": "FENCE_NOT_AFTER_REQUIRED"}
+            del raw_fence
             # The authority is bound to an SDK-authenticated service identity
             # (DispatchPrincipal.service, built server-side from the validated
             # token, never from caller arguments). No trusted identity on this
@@ -785,6 +833,15 @@ class DirectTaskSupervisor:
                 return {"status": "FAILED", "error": "FENCE_PRINCIPAL_REQUIRED"}
             if service not in self._fence_authorities.get(fence["authority"], frozenset()):
                 return {"status": "FAILED", "error": "FENCE_PRINCIPAL_NOT_AUTHORIZED"}
+            if "not_after" in fence:
+                now = self.clock()
+                if fence["not_after"] > now + self._fence_max_lease:
+                    return {"status": "FAILED", "error": "INVALID_FENCE", "reason": "not_after too far ahead"}
+                if now + self._fence_skew + self._fence_send_budget >= fence["not_after"]:
+                    # The same floor as every claim (no task that could never be
+                    # dispatched). Before the high-water mark: nothing persisted or sent.
+                    return {"status": "FAILED", "error": "FENCE_EXPIRED",
+                            "fence": {"authority": fence["authority"], "not_after": fence["not_after"]}}
         items = [item for item in ([text] if text else []) + list(steps or [])]
         if not items:
             return {"status": "FAILED", "error": "TEXT_OR_STEPS_REQUIRED"}
@@ -874,6 +931,8 @@ class DirectTaskSupervisor:
             caps.append(PIN_CAPABILITY)
         if self._fence_enabled:
             caps.append(FENCE_CAPABILITY)
+        if self._fence_v2:
+            caps.append(FENCE_V2_CAPABILITY)
         return caps
 
     def _park_superseded(self, task: dict[str, Any]) -> dict[str, Any]:
@@ -983,7 +1042,11 @@ class DirectTaskSupervisor:
             # authority deposes this task's holder (its input is refused).
             fence_view = {"fence": {
                 "authority": task["fence_authority"], "generation": task.get("fence_generation"),
-                "superseded": self.store.fence_superseded(task["task_id"])}}
+                "superseded": self.store.fence_superseded(task["task_id"]),
+                **({"not_after": task["fence_not_after"],
+                    "expired": self.clock() + self._fence_skew + self._fence_send_budget
+                    >= task["fence_not_after"]}
+                   if task.get("fence_not_after") is not None else {})}}
         return {
             **fence_view,
             "task_id": task["task_id"], "target": task["target"], "mode": task["mode"],
@@ -1120,20 +1183,55 @@ class DirectTaskSupervisor:
             pending_advance=json.dumps(advance), input_sent_at=now, submit_confirmed_at=None,
             accepted_at=None,
             recovery_attempts=0, last_recovery_at=None, state="DISPATCHING", wait_reason=None,
-            idle_since=None)
+            idle_since=None, not_after_floor=self._not_after_floor())
         if task is None:
             # Another process claimed this dispatch first, or (pf-fence-v1)
             # the claim was refused for a deposed holder: never send.
             if self.store.fence_superseded(task_id):
                 return self._park_superseded(self.store.get(task_id))
-            return self.store.get(task_id)
+            current = self.store.get(task_id)
+            if self._fence_time_expired(current):
+                return self._park_expired(current)
+            return current
         try:
             sent = self._send_to_instance(task, text, key)
         except Exception as exc:  # noqa: BLE001 -- outcome unknown, verified below
             sent = {"status": "FAILED", "reason": type(exc).__name__, "evidence": {"delivery_state": "UNKNOWN"}}
         return self._record_send(task, sent, now)
 
+    def _not_after_floor(self) -> float:
+        """A claim needs the fence valid past skew + one bounded send."""
+        return self.clock() + self._fence_skew + self._fence_send_budget
+
+    def _fence_time_expired(self, task: dict[str, Any] | None) -> bool:
+        return bool(task and task.get("completed_at") is None and task.get("fence_not_after") is not None
+                    and task["fence_not_after"] <= self._not_after_floor())
+
+    def _park_expired(self, task: dict[str, Any]) -> dict[str, Any]:
+        if task.get("wait_reason") == "FENCE_EXPIRED":
+            return task
+        # The execution state is KEPT (RUNNING stays RUNNING): only input is
+        # frozen, and a renew resumes exactly where the task was.
+        return self.store.update(
+            task["task_id"], wait_reason="FENCE_EXPIRED",
+            reason=("FENCE_EXPIRED: the holder's lease bound (not_after) leaves no room for a send; "
+                    "no input is sent until the holder renews (supervise with the same "
+                    "idempotency_key, request and a later not_after) or a successor adopts"))
+
     def _send_to_instance(self, task, text, key):
+        deadline = task.get("fence_not_after")
+        if deadline is not None:
+            # pf-fence-v2 (F4): the write must happen before not_after - skew,
+            # checked here and again right before the first pane write.
+            deadline = float(deadline) - self._fence_skew
+            if self.clock() >= deadline:
+                return {"status": "BLOCKED", "error": "SEND_DEADLINE_PASSED",
+                        "evidence": {"delivery_state": "BLOCKED"}}
+            if task.get("session_instance") is None or self._pinned_send is None:
+                return {"status": "BLOCKED", "error": "SEND_DEADLINE_REQUIRES_PIN",
+                        "evidence": {"delivery_state": "BLOCKED"}}
+            return self._pinned_send(task.get("dispatch_target") or task["target"], text, key,
+                                     task["session_instance"], deadline=deadline)
         instance = task.get("session_instance")
         if instance is None:
             if self._require_instance:
@@ -1206,6 +1304,15 @@ class DirectTaskSupervisor:
             if task.get("wait_reason") == "FENCE_SUPERSEDED":
                 return task
             return self._park_superseded(task)
+        if self._fence_time_expired(task):
+            # pf-fence-v2: past the holder's lease bound the task is frozen in
+            # a typed, durable state (no observation-driven transition, no
+            # input) until the holder renews or a successor adopts it. The
+            # claim CAS is the atomic guarantee; this keeps the reason stable.
+            return self._park_expired(task)
+        if task.get("wait_reason") == "FENCE_EXPIRED":
+            # Renewed or adopted with a later bound: resume where it was.
+            task = self.store.update(task["task_id"], wait_reason=None, reason=None)
         now = self.clock()
         if task.get("next_observe_at") and now < task["next_observe_at"]:
             return task
@@ -1386,17 +1493,22 @@ class DirectTaskSupervisor:
                          else ""))
             return self.store.update(task["task_id"], **fields, reason=reason)
         key = f"direct-task:{task['task_id']}:recover:{task['dispatches']}:{attempts + 1}"
-        claimed = self.store.claim_recovery(task["task_id"], attempts, **fields, last_recovery_at=now)
+        claimed = self.store.claim_recovery(task["task_id"], attempts, **fields, last_recovery_at=now,
+                                            not_after_floor=self._not_after_floor())
         if claimed is None:
-            # Not claimed: deposed by a takeover (park, no Enter) or another
-            # writer already took this attempt. Never press Enter.
+            # Not claimed: deposed by a takeover (park, no Enter), the fence's
+            # time bound ran out (v2), or another writer already took this
+            # attempt. Never press Enter.
             current = self.store.get(task["task_id"]) or task
             if current.get("fence_authority") and self.store.fence_superseded(task["task_id"]):
                 return self._park_superseded(current)
+            if self._fence_time_expired(current):
+                return self._park_expired(current)
             return current
         task = claimed
         try:
-            if task.get("session_instance") or self._require_instance:
+            if (task.get("session_instance") or self._require_instance
+                    or task.get("fence_not_after") is not None):  # v2: the deadline needs the pinned path
                 result = self._send_to_instance(task, "", key)
             else:
                 result = self._activate(task["target"], key)

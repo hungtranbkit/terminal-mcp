@@ -56,7 +56,8 @@ class NodeClient(Protocol):
                   prompt_response: bool = False, require_idle: bool = False,
                   expected_instance: str | None = None,
                   idempotency_key: str | None = None, origin: str | None = None, trace_id: str | None = None,
-                  parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]: ...
+                  parent_turn_id: str | None = None, depth: int = 0,
+                  send_deadline: float | None = None) -> dict[str, Any]: ...
     def send_keys(self, session: str, keys: list[str], confirm_sensitive: bool = False) -> dict[str, Any]: ...
     def input_context(self, session: str | None = None, binding: str | None = None) -> dict[str, Any]: ...
     def create_session(self, name: str, agent_type: str = "shell", cwd: str | None = None, *,
@@ -148,13 +149,15 @@ class LocalNodeClient:
                   prompt_response: bool = False, require_idle: bool = False,
                   expected_instance: str | None = None,
                   idempotency_key: str | None = None, origin: str | None = None, trace_id: str | None = None,
-                  parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]:
+                  parent_turn_id: str | None = None, depth: int = 0,
+                  send_deadline: float | None = None) -> dict[str, Any]:
+        deadline = {"send_deadline": send_deadline} if send_deadline is not None else {}
         return self._terminal.terminal_send_text(session, text, press_enter, dry_run,
                                                   idempotency_key=idempotency_key,
                                                   prompt_response=prompt_response,
                                                   require_idle=require_idle, expected_instance=expected_instance,
                                                   origin=origin, trace_id=trace_id, parent_turn_id=parent_turn_id,
-                                                  depth=depth)
+                                                  depth=depth, **deadline)
 
     def send_keys(self, session: str, keys: list[str], confirm_sensitive: bool = False) -> dict[str, Any]:
         return self._terminal.terminal_send_keys(session, keys, confirm_sensitive)
@@ -564,7 +567,8 @@ class RemoteNodeClient:
                   prompt_response: bool = False, require_idle: bool = False,
                   expected_instance: str | None = None,
                   idempotency_key: str | None = None, origin: str | None = None, trace_id: str | None = None,
-                  parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]:
+                  parent_turn_id: str | None = None, depth: int = 0,
+                  send_deadline: float | None = None) -> dict[str, Any]:
         # Guarded starts use a distinct endpoint so an older worker cannot
         # silently ignore require_idle and turn this into an unguarded send.
         # Its 404 is surfaced as unsupported before any pane input occurs.
@@ -574,16 +578,25 @@ class RemoteNodeClient:
             "prompt_response": prompt_response, "idempotency_key": idempotency_key,
             "origin": origin, "trace_id": trace_id, "parent_turn_id": parent_turn_id, "depth": depth,
         }
+        if send_deadline is not None and expected_instance is None:
+            # A deadline is only defined for pinned sends; never drop it silently.
+            return {"error": "SEND_DEADLINE_REQUIRES_PIN", "sent": False, "enter_sent": False,
+                    "delivery_state": "BLOCKED"}
         if expected_instance is not None:
             endpoint = "send-pinned"
             body.update(expected_instance=expected_instance, require_idle=require_idle)
+            if send_deadline is not None:
+                # pf-fence-v2 (F4): a DISTINCT endpoint, so an older worker that
+                # would ignore the field answers 404 instead of sending late.
+                endpoint = "send-pinned-deadline"
+                body["send_deadline"] = send_deadline
         try:
             return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session)}/{endpoint}", body=body)
         except NodeClientError as exc:
             if expected_instance is None or exc.http_status != 404:
                 raise
-            return {"error": "PINNED_SEND_UNSUPPORTED", "sent": False, "enter_sent": False,
-                    "delivery_state": "BLOCKED"}
+            error = "PINNED_DEADLINE_UNSUPPORTED" if send_deadline is not None else "PINNED_SEND_UNSUPPORTED"
+            return {"error": error, "sent": False, "enter_sent": False, "delivery_state": "BLOCKED"}
 
     def send_keys(self, session: str, keys: list[str], confirm_sensitive: bool = False) -> dict[str, Any]:
         return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session)}/send-keys",

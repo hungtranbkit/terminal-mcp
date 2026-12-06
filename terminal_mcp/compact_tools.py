@@ -650,7 +650,8 @@ class CompactTerminalTools:
 
     def send_task(self, target: str, text: str, wait_for_accept: bool = True,
                   timeout: float = 20, idempotency_key: str | None = None, *,
-                  require_idle: bool = False, expected_instance: str | None = None) -> dict[str, Any]:
+                  require_idle: bool = False, expected_instance: str | None = None,
+                  send_deadline: float | None = None) -> dict[str, Any]:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_SEND_WAIT_SECONDS:
             return {"status": "FAILED", "error": "INVALID_TIMEOUT", "allowed": "0 < timeout <= 20"}
         kind, value = self._resolve(target)
@@ -667,6 +668,11 @@ class CompactTerminalTools:
         idle_guard = {"require_idle": True} if require_idle else {}
         if expected_instance is not None:
             idle_guard["expected_instance"] = expected_instance
+        if send_deadline is not None:
+            if expected_instance is None or kind == "binding":
+                return {"status": "BLOCKED", "error": "SEND_DEADLINE_REQUIRES_PIN", "target": target,
+                        "evidence": {"delivery_state": "BLOCKED"}}
+            idle_guard["send_deadline"] = send_deadline
         result = (self.terminal.terminal_send_bound(
                     value, text, True, False, effective_key, **idle_guard)
                   if kind == "binding" else

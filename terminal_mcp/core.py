@@ -4,6 +4,7 @@ import logging
 import base64
 import binascii
 import hashlib
+import math
 import re
 import os
 import threading
@@ -47,6 +48,27 @@ from .tmux import SEND_TEXT_ENTER_SETTLE_SECONDS, TmuxClient, TmuxError, TmuxIns
 
 _log = logging.getLogger(__name__)
 
+
+
+def _pf_send_budget_seconds() -> float:
+    """The pf-fence-v2 send budget this receiver honours (#173 default 25 s);
+    an invalid override is 0, which refuses every timed send (fail closed)."""
+    raw = os.environ.get("TERMINAL_MCP_PF_FENCE_SEND_BUDGET", "25")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return value if math.isfinite(value) and value > 0 else 0.0
+
+
+class SendDeadlinePassed(TmuxError):
+    """pf-fence-v2 (F4): the absolute send deadline passed before the first pane write."""
+
+
+class SendWindowExpired(TmuxError):
+    """pf-fence-v2 (F4): a LATER write of a timed send (an Enter after the
+    text) would land at/after send_deadline + send_budget, past what the
+    takeover grace covers. Withheld: the text may sit unsent in the pane."""
 
 class PaneLockRegistry:
     """P0-3: one lock per canonical pane identity (falling back to session
@@ -590,6 +612,37 @@ class TerminalService:
             interval_seconds=config.submit_watchdog.sweeper_interval_seconds,
             ttl_seconds=config.submit_watchdog.ttl_seconds,
         )
+
+    def post_gate_write_window_seconds(self, agent_type: str) -> float:
+        """Upper bound on how long after the gated FIRST write this process may
+        still write for the same send (pf-fence-v2 F4): the Codex verified
+        path's per-run Enter attempts x (watchdog timeout + poll) when that path
+        is the one used; otherwise the legacy path's settle, verify polls and
+        Enter intervals. Unreadable config -> inf (refused). ADVISORY: it lets
+        a config that cannot fit fail before any write. The guarantee is the
+        per-write fence in the send's deadline gate (SEND_WINDOW_EXPIRED)."""
+        try:
+            profile = _submit_profile_for(self.config, agent_type)
+            attempts = int(getattr(profile, "max_enter_attempts", 1) or 1)
+            fixed = int(getattr(profile, "fixed_enter_count", 0) or 0)
+            watchdog = getattr(self, "submit_watchdog", None)
+            wd = getattr(watchdog, "config", None)
+            if (wd is not None and agent_type == "codex"
+                    and getattr(getattr(self.config, "submit_watchdog", None), "enabled", False)
+                    and agent_type in tuple(getattr(wd, "retry_agent_types", ()) or ())):
+                per_run = min(max(attempts, int(wd.max_enter_attempts)), int(wd.max_total_enters))
+                window = per_run * (float(wd.timeout_seconds) + float(wd.poll_interval_seconds))
+            else:
+                # Legacy path: settle + first verify, then per retry an ack
+                # poll and an interval sleep, then one Escape+Enter recovery
+                # verify (all bounded by these values).
+                interval = float(getattr(profile, "enter_interval_ms", 0) or 0) / 1000.0
+                settle = float(getattr(profile, "settle_ms", 0) or 0) / 1000.0
+                verify = _verify_timeout_seconds(self.config, agent_type)
+                window = settle + 2 * verify + max(attempts, fixed, 1) * (2 * interval + verify)
+            return window if math.isfinite(window) and window >= 0 else float("inf")
+        except (TypeError, ValueError, AttributeError):
+            return float("inf")
 
     def start_submission_sweeper(self) -> None:
         self.submission_sweeper.start()
@@ -1812,7 +1865,8 @@ class TerminalService:
                               idempotency_key: str | None = None,
                               prompt_response: bool = False,
                               require_idle: bool = False,
-                              expected_instance: str | None = None) -> dict[str, Any]:
+                              expected_instance: str | None = None,
+                              send_deadline: float | None = None) -> dict[str, Any]:
         """P0-3/P0-4/P0 Part B wrapper around _send_text_and_verify_locked:
         claims an idempotency key (if given) before anything else,
         acquires the durable cross-process pane lease (lease.py -- the
@@ -1873,7 +1927,21 @@ class TerminalService:
                 else:
                     result = self._send_text_and_verify_locked(
                         session, text, press_enter, correlation_id=correlation_id,
-                        prompt_response=prompt_response, expected_instance=expected_instance)
+                        prompt_response=prompt_response, expected_instance=expected_instance,
+                        send_deadline=send_deadline)
+        except SendDeadlinePassed:
+            # pf-fence-v2 (F4): the deadline passed before the first write.
+            # Nothing was typed; definitive, never retried under this key.
+            result = {"session": session, "correlation_id": correlation_id, "error": "SEND_DEADLINE_PASSED",
+                      "sent": False, "enter_sent": False, "delivery_state": DELIVERY_BLOCKED,
+                      "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
+        except SendWindowExpired:
+            # pf-fence-v2 (F4): the text went out, a later Enter was withheld
+            # because it would land past deadline + budget. Unknown, never
+            # retried under this key; the supervisor's fenced recovery decides.
+            result = {"session": session, "correlation_id": correlation_id, "error": "SEND_WINDOW_EXPIRED",
+                      "sent": True, "enter_sent": None, "delivery_state": DELIVERY_UNKNOWN,
+                      "submit_status": to_legacy_submit_status(DELIVERY_UNKNOWN)}
         except TmuxError as exc:
             if expected_instance is None:
                 raise
@@ -1892,7 +1960,8 @@ class TerminalService:
 
     def _send_text_and_verify_locked(self, session: str, text: str, press_enter: bool, *,
                                      correlation_id: str, prompt_response: bool = False,
-                                     expected_instance: str | None = None) -> dict[str, Any]:
+                                     expected_instance: str | None = None,
+                                     send_deadline: float | None = None) -> dict[str, Any]:
         """Send `text` (and, if requested, Enter) through the tmux layer,
         then make a bounded, best-effort attempt to confirm Enter actually
         *submitted* rather than merely having been typed. This is the fix
@@ -1994,15 +2063,55 @@ class TerminalService:
             return {"sent": False, "enter_sent": False, "session": session,
                     "error": "PINNED_SEND_UNSUPPORTED", "delivery_state": DELIVERY_BLOCKED}
         pinned = identity_before if expected_instance is not None else None
+        if send_deadline is not None and pinned is None:
+            # A deadline is only defined for pinned sends: the gate lives in the
+            # fenced tmux write itself. Never drop it silently (fail closed).
+            return {"sent": False, "enter_sent": False, "session": session,
+                    "correlation_id": correlation_id, "error": "SEND_DEADLINE_REQUIRES_PIN",
+                    "delivery_state": DELIVERY_BLOCKED,
+                    "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
+        first_write = [True]
+
+        def deadline_gate():
+            # pf-fence-v2 (F4): checked immediately before the FIRST actual
+            # pane write of this send, on this host's clock, whichever write
+            # path (text paste, keys, Codex watchdog) comes first. It runs
+            # inside the fenced tmux write (after load-buffer), and a write that
+            # writes nothing (empty text) does not consume it. Later writes of
+            # the same send (Enter after the text) are not withheld: the text
+            # is already in the pane and withholding Enter would strand it.
+            if first_write[0]:
+                first_write[0] = False
+                if send_deadline is not None and time.time() >= send_deadline:
+                    raise SendDeadlinePassed("send deadline passed before the first write")
+            elif send_deadline is not None and time.time() >= send_deadline + _pf_send_budget_seconds():
+                # Fencing at the point of every later write (Codex review of
+                # #173 at 463281e): whatever path and timing produced it, no
+                # write of this send lands past deadline + budget, the window
+                # the successor's grace G >= 2*skew + budget covers.
+                raise SendWindowExpired("later write past send deadline + send budget")
 
         def send_keys(keys):
             if pinned:
-                self.tmux.send_keys_pinned(pinned, keys)
+                self.tmux.send_keys_pinned(pinned, keys, before_write=deadline_gate)
             else:
+                deadline_gate()
                 self.tmux.send_keys(session, keys)
 
         command_before = info_before.pane_current_command or ""
         adapter = select_adapter(command_before)
+        if send_deadline is not None:
+            # pf-fence-v2 F4: only the FIRST write is gated; the same send's
+            # later Enters follow within this agent's post-gate write window.
+            # The takeover grace covers that window only up to send_budget, so
+            # a config whose window is longer is refused before any write.
+            window, budget = self.post_gate_write_window_seconds(adapter.name), _pf_send_budget_seconds()
+            if not window <= budget:
+                return {"sent": False, "enter_sent": False, "session": session,
+                        "correlation_id": correlation_id, "error": "SEND_WINDOW_EXCEEDS_BUDGET",
+                        "post_gate_window_seconds": round(window, 3), "send_budget_seconds": budget,
+                        "delivery_state": DELIVERY_BLOCKED,
+                        "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
 
         # URGENT bugfix, live-reproduced 2026-09-19 on a fresh generic bash
         # session (tmcp-surface-shell): a multiline payload came back BLOCKED /
@@ -2110,8 +2219,12 @@ class TerminalService:
         # Windows ConPTY both implement capture_lines/send_text/send_keys.
         if (press_enter and not prompt_response and adapter.name == "codex"
                 and self.config.submit_watchdog.enabled):
+            # The gate runs INSIDE the watchdog path, immediately before its
+            # first pane write: the durable submission record and watchdog
+            # bookkeeping come first and can stall (Codex review of #173).
             verified = self._verified_codex_submit_locked(
                 session, text, correlation_id, identity_before, command_before, adapter, pinned=pinned,
+                before_first_write=deadline_gate,
             )
             # That path builds its receipt from the watchdog record rather
             # than from the dict below, so it would otherwise be the ONE
@@ -2124,8 +2237,9 @@ class TerminalService:
 
         try:
             if pinned:
-                self.tmux.send_text_pinned(pinned, text)
+                self.tmux.send_text_pinned(pinned, text, before_write=deadline_gate)
             else:
+                deadline_gate()
                 self.tmux.send_text(session, text, press_enter=False)
         except TmuxInstanceChanged:
             return {"sent": False, "enter_sent": False, "session": session,
@@ -2630,8 +2744,15 @@ class TerminalService:
 
     def _verified_codex_submit_locked(self, session: str, text: str, correlation_id: str,
                                       identity_before: SessionIdentity, command_before: str,
-                                      adapter: Any, *, pinned: SessionIdentity | None = None) -> dict[str, Any]:
-        """Codex-only durable submit path; never types the prompt twice."""
+                                      adapter: Any, *, pinned: SessionIdentity | None = None,
+                                      before_first_write: Any = None) -> dict[str, Any]:
+        """Codex-only durable submit path; never types the prompt twice.
+
+        `before_first_write` (pf-fence-v2 F4) is called immediately before each
+        pane write of this path; the caller's gate checks the send deadline on
+        the first one only. It raises SendDeadlinePassed, which leaves the
+        submission record STUCK and nothing typed."""
+        gate = before_first_write or (lambda: None)
         namespace = "codex-pinned" if pinned else "codex"
         key = f"{namespace}:{session}:{correlation_id}"
         injection_refused = False
@@ -2639,8 +2760,9 @@ class TerminalService:
 
         def send_keys(keys):
             if pinned:
-                self.tmux.send_keys_pinned(pinned, keys)
+                self.tmux.send_keys_pinned(pinned, keys, before_write=gate)
             else:
+                gate()
                 self.tmux.send_keys(session, keys)
         record, _ = self.submissions.create(idempotency_key=key, session=session,
                                             agent_type=adapter.name, prompt=text)
@@ -2668,11 +2790,12 @@ class TerminalService:
             nonlocal settle_pending, injection_refused
             if pinned:
                 try:
-                    self.tmux.send_text_pinned(pinned, prompt)
+                    self.tmux.send_text_pinned(pinned, prompt, before_write=gate)
                 except TmuxInstanceChanged:
                     injection_refused = True
                     raise
             else:
+                gate()
                 self.tmux.send_text(session, prompt, press_enter=False)
             # Text-only injection bypasses the transport's settle. Restore
             # that bounded delay before observing the draft or sending Enter.
@@ -2793,6 +2916,13 @@ class TerminalService:
             result = direct_watchdog.run(record.submission_id, capture=capture,
                                          send_enter=send_enter, evidence=evidence,
                                          inject=inject)
+        except SendDeadlinePassed:
+            # Nothing was typed by this call: definitive, never retried here.
+            self.submissions.update(record.submission_id, ack_state=ACK_STUCK, evidence="SEND_DEADLINE_PASSED")
+            raise
+        except SendWindowExpired:
+            self.submissions.update(record.submission_id, ack_state=ACK_STUCK, evidence="SEND_WINDOW_EXPIRED")
+            raise
         except (TmuxError, ValueError) as exc:
             input_uncertain = pinned is not None
             self.submissions.update(record.submission_id, ack_state=ACK_STUCK, evidence=str(exc))
@@ -3027,7 +3157,8 @@ class TerminalService:
                            prompt_response: bool = False,
                            require_idle: bool = False, expected_instance: str | None = None,
                            origin: str | None = None, trace_id: str | None = None,
-                           parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]:
+                           parent_turn_id: str | None = None, depth: int = 0,
+                           send_deadline: float | None = None) -> dict[str, Any]:
         """idempotency_key (P0-4, optional): if provided, a repeat call
         with the same key never sends twice -- it returns the original
         stored result instead, durable across a process restart. Manual/
@@ -3072,7 +3203,8 @@ class TerminalService:
                         **self._send_text_and_verify(session, text, press_enter,
                                                      idempotency_key=idempotency_key,
                                                      prompt_response=prompt_response,
-                                                     require_idle=require_idle, expected_instance=expected_instance)}
+                                                     require_idle=require_idle, expected_instance=expected_instance,
+                                                     send_deadline=send_deadline)}
             if prompt_response and "error" not in response:
                 response["prompt_response"] = True
         except TmuxInstanceChanged:
