@@ -1,3 +1,12 @@
+## 2026-12-06 — #142 admission: stalled host reported as NODE_UNREACHABLE + stale fake nodes (branch `test/r7-142-fake-node-admission-fixtures-20261206`)
+- **Found by the R7 (#128) release triage** of exact main `5af5c0a`: 25 failures new versus live `591b411`, all first red at #142 `1d5ffe3`. CI is path-filtered and never ran these files.
+- **24 were stale fakes**, with no `resolve_cwd`/statvfs and an all-None heartbeat.
+- **1 was a genuine runtime regression.** The #142 volume probe swallowed a transport failure as `TARGET_VOLUME_UNVERIFIED/NodeClientError` and never recorded it, so a stalled node stayed `online` in `list_nodes`. That is the 2026-10-06 flapping bug.
+- **Fix** (controller admission loop): a transport-level `NodeClientError` (no `http_status`) is recorded through `_note_transport_failure` and returned as `NODE_UNREACHABLE` (`stage: target_volume_admission`) for an explicit target. HTTP-level answers (old-agent 404, missing statvfs) are unchanged: `TARGET_VOLUME_UNVERIFIED`. Fixtures now speak the current contract; no assertion changed. Negatives were added, including old-agent refusal through dashboard, ownership and scheduler.
+- **RED/GREEN** (8 related files): original controller 2 failed / 178 passed; fixed 180 passed.
+- **Full suite at e256963:** 17 failed / 9971 passed. That is 16 pre-existing at live 591b411, plus `test_transports::test_http_real_node_tools_full_lifecycle_round_trip`, which is environmental: Dell disk free 9% < 10% overload guard, and it fails identically at 591b411 and 5af5c0a.
+- **Not merged or deployed.** The R7 packet remains pinned to exact 5af5c0a and does not contain this fix; shipping it needs merge + a new packet. #164 is a separate lane (merge-tree clean).
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.
