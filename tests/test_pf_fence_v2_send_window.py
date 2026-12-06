@@ -105,3 +105,38 @@ def test_invalid_budget_override_refuses_timed_sends(tmp_path, pane, monkeypatch
                                      idempotency_key="b1", expected_instance=instance,
                                      send_deadline=time.time() + 60)
     assert out["error"] == "SEND_WINDOW_EXCEEDS_BUDGET", out
+
+
+# -- Codex review of #173 at 463281e: the bound must hold for the path actually used ---------
+
+def test_watchdog_disabled_codex_window_is_the_legacy_path(tmp_path):
+    from terminal_mcp.config import SubmitWatchdogConfig
+    config = _config(tmp_path)
+    config = dataclasses.replace(config, submit=SubmitConfig(codex=SubmitProfile(
+        max_enter_attempts=4, enter_interval_ms=4000, composer_grace_ms=3000)),
+        submit_watchdog=SubmitWatchdogConfig(enabled=False, timeout_seconds=0.5, poll_interval_seconds=0.1))
+    service = TerminalService(config, grants=SessionGrantStore(tmp_path / "g.db"))
+    window = service.post_gate_write_window_seconds("codex")
+    assert window > 25, window  # 4 x (2 x 4 s + 3 s) + 6 s, not 4 x 0.6 s
+
+
+def test_every_later_write_is_fenced_at_deadline_plus_budget(tmp_path, pane, monkeypatch):
+    """Whatever the path's timing, an Enter that would land past
+    send_deadline + send_budget is withheld (point-of-write fence)."""
+    monkeypatch.setenv("TERMINAL_MCP_PF_FENCE_SEND_BUDGET", "0.5")
+    service = _service(tmp_path)
+    instance = pane(service, "agent-v2-late")
+    monkeypatch.setattr(service, "post_gate_write_window_seconds", lambda agent: 0.1)
+    real = service.tmux.send_text_pinned
+
+    def slow_after_text(identity, text, **kw):
+        real(identity, text, **kw)
+        time.sleep(1.2)  # the process stalls between the text and its Enter
+
+    monkeypatch.setattr(service.tmux, "send_text_pinned", slow_after_text)
+    out = service.terminal_send_text("agent-v2-late", "printf 'LATE_%s' VIOLATION", press_enter=True,
+                                     idempotency_key="l1", expected_instance=instance,
+                                     send_deadline=time.time() + 0.3)
+    assert out["error"] == "SEND_WINDOW_EXPIRED" and out["enter_sent"] is None, out
+    time.sleep(0.5)
+    assert "LATE_VIOLATION" not in "\n".join(service.tmux.capture_lines("agent-v2-late", 40))
