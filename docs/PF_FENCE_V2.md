@@ -70,6 +70,38 @@ These are constructor parameters of `DirectTaskSupervisor`.
 - **Gate-to-write pause must be ≤ `send_budget` (typed residual `F4_RESIDUAL_WRITE_PAUSE`).** The deadline is checked in the writing process right before it asks the tmux server for the fenced write; tmux cannot evaluate the time itself (`if-shell -F` does not expand time formats, verified on tmux 3.6). A write that starts at the deadline still lands before the successor can exist as long as the pause between the check and tmux executing the write is at most `send_budget`, because `G >= 2*skew + send_budget`. An unbounded pause (a process stopped for longer than `send_budget`) is not covered by a time-bound fence; closing it needs a write-time round trip to the authority, which is out of scope here.
 - **v1 superseded parking is unchanged.** It still moves the state to `WAITING_INPUT/FENCE_SUPERSEDED`; v2's expiry parking keeps the state instead.
 
+## F4 residual assessment (`F4_RESIDUAL_WRITE_PAUSE`), phase 5
+
+**What the time bound actually protects.**
+- Admission requires `now + skew + budget < not_after`. The node gate refuses the **first** pane write once `now >= not_after - skew` on the node's own clock.
+- A successor mints g+1 only at `max(expires_at, not_after) + G`, where `G >= 2*skew + send_budget`.
+- So a deposed holder's **gated first write** lands before the successor's first write, provided every write of the same send lands within `send_budget` after the gate.
+- How long the controller→node HTTP call or the watchdog takes before the gate is **not** a safety input. A late send is refused at the gate (fail closed). It costs only liveness.
+
+**Writes after the gate.**
+
+| Write | How it is bounded |
+|---|---|
+| The first write (paste or keys) | Gated inside the fenced tmux write |
+| Enters in the same send (Codex verified path) | At most `per_run_attempts * (watchdog timeout + poll)`. **Checked before any write:** if this agent's window exceeds `TERMINAL_MCP_PF_FENCE_SEND_BUDGET` (default 25), the timed send is refused with `SEND_WINDOW_EXCEEDS_BUDGET` |
+| Background SubmissionSweeper Enters | **None** for supervised sends: `codex-pinned:` submissions are skipped, and recovery is the supervisor's fenced `claim_recovery`, which goes through the gate again |
+| Supervisor recovery Enter (empty text + Enter) | Gated: the empty write does not consume the gate |
+
+**Finding.** This repo's `config.yaml` sets `submit.codex.max_enter_attempts: 6`. That gives a window of 6 * (5.0 + 0.4) = **32.4 s > 25 s**, so timed sends to Codex panes are refused under that config.
+
+**Go/no-go for enabling v2 on a node.** Choose one:
+- set `submit.codex.max_enter_attempts <= 4`, which gives 21.6 s; or
+- raise `TERMINAL_MCP_PF_FENCE_SEND_BUDGET` on the node **and** PF's `supervisor_receiver_send_budget_seconds`, and with them G.
+
+Either way it is an admin config decision. No default was changed.
+
+**Residual that remains (not claimed safe).** A whole-process pause (SIGSTOP, VM freeze or swap storm) that falls *between the gate and a write* and lasts longer than `send_budget` is not covered. tmux cannot evaluate time at the write: `if-shell -F` has no clock, as checked on tmux 3.6. Closing that gap needs a per-write round trip to the authority, for example a lease check over the PF surface, which is a design change and out of scope here.
+
+**Assumptions.**
+- |clock skew| <= `skew` between PF and every node.
+- No pause longer than `send_budget` between the gate and the writes of one send.
+- Generic `terminal_turn send` and `send_keys` to the same pane are **not** fenced. That is by design (only supervised work is PF-owned), and operators must not hand-type into a PF-owned pane during a takeover.
+
 ## Rollback
 
 Leave `TERMINAL_MCP_PF_FENCE_V2` unset, or revert. The new column is nullable, and rows without `not_after` keep v1 behaviour.
