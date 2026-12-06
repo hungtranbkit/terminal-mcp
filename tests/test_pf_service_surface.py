@@ -60,7 +60,7 @@ def test_allowlist_defaults_to_loopback_and_never_everything():
     for bad in ("0.0.0.0/0", "::/0", "nonsense", "10.0.0.1/8"):
         with pytest.raises(surface.SurfaceConfigError):
             surface.parse_allowed_cidrs(bad)
-    for bad in ("0.0.0.0", "::", "host"):
+    for bad in ("0.0.0.0", "::", "host", "fd7a:115c:a1e0::1"):
         with pytest.raises(surface.SurfaceConfigError):
             surface.parse_binds(bad)
 
@@ -331,3 +331,43 @@ def test_server_http_starts_nothing_when_off(monkeypatch):
     monkeypatch.setenv(surface.ENV_ENABLED, "1")
     monkeypatch.setenv(surface.ENV_ALLOWED_CIDRS, "0.0.0.0/0")
     assert server_http._pf_surface(SimpleNamespace(compact_tools=object())) is None, "bad config: surface off"
+
+
+# -- Codex review of #174 at 551f077 --------------------------------------------------------
+
+def test_p1_failed_secret_write_keeps_the_current_credential(store, tmp_path, monkeypatch):
+    verifier = surface.PfServiceTokenVerifier(store, {PRINCIPAL: frozenset({"pf.status"})})
+    current = mint(store, PRINCIPAL, tmp_path)
+
+    def refuse(path, token):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pf_service_token, "_write_secret", refuse)
+    for grace in ("0", "60"):
+        assert pf_service_token.main(["rotate", PRINCIPAL, "--out", str(tmp_path / f"x{grace}"),
+                                      "--grace-seconds", grace, "--db", str(store.path)]) == 1
+    assert [c.status for c in store.list_for(PRINCIPAL)] == ["ACTIVE"]
+    assert run(verifier.verify_token(current)) is not None, "no lock-out"
+    monkeypatch.undo()
+    assert mint(store, PRINCIPAL, tmp_path) and len(store.list_for(PRINCIPAL)) == 2  # rotate still works
+
+
+def test_p1_pf_listener_failure_never_stops_mcp(monkeypatch):
+    from terminal_mcp import network_bind, server_http
+    taken = socket.socket()
+    taken.bind(("127.0.0.1", 0))
+    taken.listen(1)
+    port = taken.getsockname()[1]
+    try:
+        with pytest.raises(OSError):
+            network_bind.build_listen_sockets(port, ())
+        source = __import__("inspect").getsource(server_http._serve)
+        assert "except OSError" in source and "_isolated_serve" in source
+
+        class Boom:
+            async def serve(self, sockets=None):
+                raise RuntimeError("pf crashed")
+
+        run(server_http._isolated_serve(Boom(), []))  # swallowed and logged, never raised
+    finally:
+        taken.close()

@@ -371,10 +371,22 @@ async def _serve(server) -> None:
         pf_app, pf_port, pf_binds = pf
         pf_app.add_middleware(SecurityHeadersMiddleware)
         pf_app.add_middleware(RequestIdMiddleware)
-        pf_config = uvicorn.Config(pf_app, log_level="info", log_config=None)
-        servers.append(uvicorn.Server(pf_config).serve(
-            sockets=network_bind.build_listen_sockets(pf_port, pf_binds)))
+        try:
+            pf_sockets = network_bind.build_listen_sockets(pf_port, pf_binds)
+        except OSError as exc:  # port in use, address not on this host, ...
+            _log.error("pf surface: disabled, cannot listen on port %d: %s", pf_port, exc)
+        else:
+            servers.append(_isolated_serve(uvicorn.Server(uvicorn.Config(
+                pf_app, log_level="info", log_config=None)), pf_sockets))
     await asyncio.gather(*servers)
+
+
+async def _isolated_serve(pf_server, sockets) -> None:
+    """Run the PF surface so that its failure never stops /mcp."""
+    try:
+        await pf_server.serve(sockets=sockets)
+    except Exception:  # noqa: BLE001
+        _log.exception("pf surface: stopped after an error (/mcp unaffected)")
 
 
 def _pf_surface(server):

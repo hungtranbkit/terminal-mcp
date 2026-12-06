@@ -129,6 +129,8 @@ def parse_binds(raw: str | None) -> tuple[str, ...]:
             raise SurfaceConfigError(f"invalid {ENV_BIND} address {item!r}") from exc
         if address.is_unspecified:
             raise SurfaceConfigError(f"{ENV_BIND} must name an address, not {item}")
+        if address.version != 4:  # the shared listener builder is IPv4-only
+            raise SurfaceConfigError(f"{ENV_BIND} supports IPv4 addresses only, not {item}")
         binds.append(str(address))
     return tuple(binds)
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import sys
 from pathlib import Path
 
@@ -55,14 +56,22 @@ def main(argv=None) -> int:
             parser.error(f"{principal} has no ACTIVE token; use mint")
         if ns.grace_seconds < 0:
             parser.error("--grace-seconds must be >= 0")
-        record, plaintext = store.rotate(principal, grace_seconds=ns.grace_seconds if current else 0)
+        # Persist the secret FIRST: if the file cannot be written, nothing is
+        # rotated and the current credential stays ACTIVE (Codex review of #174).
+        plaintext = secrets.token_hex(32)
         try:
             _write_secret(ns.out, plaintext)
         except OSError:
-            store.revoke(principal, token_id=record.token_id, reason="secret_file_write_failed")
-            store.audit("MINT_ABORTED", principal=principal, token_id=record.token_id)
-            print(json.dumps({"error": "SECRET_FILE_WRITE_FAILED", "token_id": record.token_id}))
+            store.audit("ROTATION_ABORTED", principal=principal, detail="secret_file_write_failed")
+            print(json.dumps({"error": "SECRET_FILE_WRITE_FAILED", "principal": principal}))
             return 1
+        try:
+            record, _ = store.rotate(principal, grace_seconds=ns.grace_seconds if current else 0,
+                                     new_token=plaintext)
+        except Exception:
+            ns.out.unlink(missing_ok=True)  # no credential was created for it
+            store.audit("ROTATION_ABORTED", principal=principal, detail="store_rotation_failed")
+            raise
         store.audit("ROTATED" if current else "MINTED", principal=principal, token_id=record.token_id,
                     detail=f"grace_seconds={ns.grace_seconds}" if current else "")
         print(json.dumps({"principal": principal, "token_id": record.token_id, "secret_file": str(ns.out)}))
