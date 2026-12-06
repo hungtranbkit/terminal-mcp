@@ -78,7 +78,8 @@ def test_queued_behind_an_unfollowed_running_task_still_runs(tmp_path):
     follower = StartedTaskFollower(engine.tick, lambda tid: {"status": store.get_task(tid).status},
                                    poll_interval_seconds=0, ttl_seconds=5, sleep=lambda _s: None,
                                    observe=engine.observe_task, tick_task=engine.tick_task)
-    engine.tick_task(LANE, t2)  # steps T1 (its completion check), never claims
+    step = engine.tick_task(LANE, t2)  # steps T1 (its completion check), never claims
+    assert step.action != "NOT_THIS_TASK" and step.task_id == t1, step
     assert store.get_task(t2).status == QUEUED
     _settle(store, ops, t1)
     claimed = engine.tick_task(LANE, t2)
