@@ -119,14 +119,14 @@ class RequestGovernor:
         return self.store.tasks_with_statuses(statuses)
 
     def try_admit_and_claim(self, session: str, *, claimed_by: str, lease_seconds: float,
-                            only_task_id: str | None = None) -> tuple[QueueTask | None, str | None]:
+                            for_task_id: str | None = None) -> tuple[QueueTask | None, str | None]:
         """Atomically (within this process) check capacity then claim one task.
 
-        `only_task_id`: admit and claim only that task (task-scoped follower);
-        the store re-checks it under its write lock."""
+        `for_task_id`: a task-scoped follower's claim; the store allows it only
+        while that task is still QUEUED (checked under its write lock)."""
         with self._lock:
             candidate = self.store.next_dispatchable_task(session)
-            if candidate is None or (only_task_id is not None and candidate.id != only_task_id):
+            if candidate is None:
                 return None, None
             provider = provider_for_task(candidate)
             now = self.monotonic()
@@ -150,7 +150,7 @@ class RequestGovernor:
                 return None, reason
             claimed = self.store.claim_next_task(
                 session, claimed_by=claimed_by, lease_seconds=lease_seconds,
-                **({"only_task_id": only_task_id} if only_task_id is not None else {}))
+                **({"for_task_id": for_task_id} if for_task_id is not None else {}))
             if claimed is not None:
                 metrics.increment("llm.admission_started")
                 _LOGGER.info(

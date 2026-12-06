@@ -58,13 +58,32 @@ def test_tick_task_never_claims_the_next_task_after_its_own_settled(tmp_path):
     assert store.get_task(t2).status == QUEUED and len(ops.sent) == 1
 
 
-def test_tick_task_never_advances_a_task_queued_ahead_of_it(tmp_path):
+def test_tick_task_moves_the_lane_while_its_own_task_waits(tmp_path):
+    """Codex re-review at 6119512 (P1): a task queued behind another must still
+    progress -- the lane-wide tick did that, so the scoped step must too."""
     store, ops, engine, (t0, t1) = _fresh(tmp_path, "please do the earlier piece of work carefully",
                                           "please do the followed piece of work carefully")
-    for _ in range(4):
-        assert engine.tick_task(LANE, t1).action == "NOT_THIS_TASK"
-    assert store.get_task(t0).status == QUEUED and store.get_task(t1).status == QUEUED
-    assert ops.sent == []
+    assert engine.tick_task(LANE, t1).action == "CLAIMED"
+    assert store.get_task(t0).status == PRECHECK and store.get_task(t1).status == QUEUED
+    for _ in range(12):
+        engine.tick_task(LANE, t1)
+        if store.get_task(t0).status == RUNNING:
+            break
+    assert store.get_task(t0).status == RUNNING and len(ops.sent) == 1
+
+
+def test_queued_behind_an_unfollowed_running_task_still_runs(tmp_path):
+    """The Codex scenario: T1 runs with no follower, T2 is started behind it."""
+    store, ops, engine, t1, t2 = _engine_with_t1_running(tmp_path)
+    follower = StartedTaskFollower(engine.tick, lambda tid: {"status": store.get_task(tid).status},
+                                   poll_interval_seconds=0, ttl_seconds=5, sleep=lambda _s: None,
+                                   observe=engine.observe_task, tick_task=engine.tick_task)
+    engine.tick_task(LANE, t2)  # steps T1 (its completion check), never claims
+    assert store.get_task(t2).status == QUEUED
+    _settle(store, ops, t1)
+    claimed = engine.tick_task(LANE, t2)
+    assert (claimed.action, claimed.task_id) == ("CLAIMED", t2), claimed
+    assert follower.tick_task is not None
 
 
 def test_tick_task_never_touches_a_different_current_task(tmp_path):
@@ -80,19 +99,25 @@ def test_tick_task_never_touches_a_different_current_task(tmp_path):
 def test_store_claim_guard_is_decided_under_the_write_lock(tmp_path):
     store, _ops, _engine, (t1, t2) = _fresh(tmp_path, "first piece of work, carefully",
                                             "second piece of work, carefully")
-    assert store.claim_next_task(LANE, claimed_by="x", only_task_id=t2) is None
-    assert store.get_task(t1).status == QUEUED and store.get_task(t2).status == QUEUED
-    claimed = store.claim_next_task(LANE, claimed_by="x", only_task_id=t1)
-    assert claimed is not None and claimed.id == t1
+    with _db(store) as db:  # the followed task left QUEUED (settled) before the claim
+        db.execute("UPDATE queue_tasks SET status = 'COMPLETED' WHERE id = ?", (t1,))
+    assert store.claim_next_task(LANE, claimed_by="x", for_task_id=t1) is None
+    assert store.get_task(t2).status == QUEUED
+    claimed = store.claim_next_task(LANE, claimed_by="x", for_task_id=t2)
+    assert claimed is not None and claimed.id == t2
 
 
 def test_governor_path_is_scoped_and_keeps_its_quota_flow(tmp_path):
     store, ops, engine, (t0, t1) = _fresh(tmp_path, "please do the earlier piece of work carefully",
                                           "please do the followed piece of work carefully",
                                           governor_config=LLMGovernorConfig())
-    assert engine.tick_task(LANE, t1).action == "NOT_THIS_TASK"
-    assert store.get_task(t0).status == QUEUED
-    assert engine.tick_task(LANE, t0).action == "CLAIMED"
+    assert engine.tick_task(LANE, t1).action == "CLAIMED"  # T0, ahead of the waiting T1
+    assert store.get_task(t0).status == PRECHECK and store.get_task(t1).status == QUEUED
+    with _db(store) as db:
+        db.execute("UPDATE queue_tasks SET status = 'CANCELLED' WHERE id = ?", (t1,))
+        db.execute("UPDATE queue_tasks SET status = 'COMPLETED' WHERE id = ?", (t0,))
+    store.append_tasks(LANE, [{"prompt": "a later piece of work, carefully"}])
+    assert engine.tick_task(LANE, t1).action == "NOT_THIS_TASK", "a settled task claims nothing"
     # quota: with no capacity, the governor's own QUEUED answer is unchanged
     store2, _ops2, engine2, (only,) = _fresh(tmp_path / "q", "the only piece of work, carefully",
                                              governor_config=LLMGovernorConfig(global_max_concurrency=0))

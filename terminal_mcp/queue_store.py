@@ -2672,7 +2672,7 @@ class QueueStore:
     # -- Phase 2: atomic claim + Coordinator Agent gate + reconciliation ---
 
     def claim_next_task(self, session: str, *, claimed_by: str, lease_seconds: float = 300.0,
-                        only_task_id: str | None = None) -> QueueTask | None:
+                        for_task_id: str | None = None) -> QueueTask | None:
         """The ONLY entry point queue_engine.py uses to pick up a new
         task -- QUEUED -> PRECHECK, atomically. Fixes a real Phase 1
         design gap found during this Phase 2's own safety audit (item:
@@ -2696,10 +2696,18 @@ class QueueStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             task = self._next_dispatchable_locked(connection, session)
-            # `only_task_id` (terminal-mcp#169 residual): claim ONLY that task,
-            # decided under the same write lock as the claim -- a follower must
-            # never pick up the lane's next task, whatever settled meanwhile.
-            if task is None or (only_task_id is not None and task.id != only_task_id):
+            # `for_task_id` (terminal-mcp#169 residual): a follower claims on
+            # behalf of ONE task, and only while that task is still QUEUED in
+            # this lane -- then the claimed task is it or one that must run
+            # before it. Decided under the same write lock as the claim, so a
+            # task that settled meanwhile can never make it claim the next one.
+            if task is not None and for_task_id is not None:
+                waiting = connection.execute(
+                    "SELECT 1 FROM queue_tasks WHERE id = ? AND session = ? AND status = ?",
+                    (for_task_id, session, QUEUED)).fetchone()
+                if waiting is None:
+                    task = None
+            if task is None:
                 connection.rollback()
                 self._discard_events()
                 return None
