@@ -34,6 +34,10 @@ DIRECT_START_TRANSIENT_ERRORS = frozenset({"STATUS_PROBE_TIMEOUT", "NODE_UNREACH
 # A PREFLIGHT record older than this belongs to a crashed call (nothing sent).
 DIRECT_START_PREFLIGHT_STALE_SECONDS = 60.0
 DIRECT_START_DELEGATED = "DELEGATED_TO_LEGACY"
+# A bare NULL claim (AuditStore.claim_idempotency_key, written only by older
+# versions for this key namespace) younger than this is an in-flight writer.
+# Older ones are HELD: no per-record evidence says whether it sent anything.
+DIRECT_START_LEGACY_NULL_FRESH_SECONDS = 30.0
 SYNC_WAIT_BUDGET_SECONDS = min(15, max(1, int(os.environ.get("MCP_LONG_CALL_MAX_SEC", "10"))))
 DEFAULT_WAIT_SECONDS = 20
 MAX_SEND_WAIT_SECONDS = 20
@@ -1343,6 +1347,18 @@ class CompactTerminalTools:
         from the exact record this call last wrote. If a newer call reclaimed
         the key meanwhile (a stale PREFLIGHT), the swap fails and this call
         returns the CURRENT receipt without sending, delegating or writing.
+
+        ATOMIC INITIAL CLAIM. A keyed call claims the key and writes its
+        complete PREFLIGHT record (digest, generation, timestamps,
+        input_sent=False) in one SQLite transaction, timed after the write
+        lock; it owns the key only once that commits, and the committed record
+        is the start of its compare-and-swap chain. The key is never visible
+        as a bare NULL claim, so a stalled claimant can never later write
+        over a newer owner. A bare NULL claim left by an older writer is in
+        progress while fresh and HELD for an operator once stale: age alone
+        is never proof that nothing was sent. A database error or an
+        uncertain commit fails closed: no probe, no send, reconcile with the
+        same key only.
         """
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or not 0 < timeout <= MAX_SEND_WAIT_SECONDS):
@@ -1368,11 +1384,15 @@ class CompactTerminalTools:
         pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS",
                    "next_action": "Inspect this request; do not resend with a new key."}
         generation = uuid.uuid4().hex
-        preflight_pending = {**pending, "phase": "PREFLIGHT", "input_sent": False,
-                             "preflight_started_at": time.time(), "generation": generation}
 
         def record(result: dict[str, Any]) -> dict[str, Any]:
             return {"request_digest": digest, "result": result}
+
+        def uncertain(error: str) -> dict[str, Any]:
+            return {**base, "status": "FAILED", "error": error,
+                    "next_action": ("Ownership of this request is uncertain after a database "
+                                    "error. Reconcile with the same idempotency key only; "
+                                    "do not resend with a new key.")}
 
         # The stored record this call owns, or None while it owns nothing.
         held: dict[str, Any] = {"record": None}
@@ -1382,9 +1402,16 @@ class CompactTerminalTools:
             receipt, unchanged. A delegation marker is not a receipt, and the
             loser must not delegate a second time, so it gets an explicit
             nothing-sent answer instead."""
-            latest = (audit.get_idempotent_result(cache_key) or {}).get("result")
+            try:
+                saved = audit.get_idempotent_result(cache_key)
+            except Exception:  # noqa: BLE001 -- unknown state: never guess a receipt
+                return uncertain("DIRECT_START_STATE_UNCERTAIN")
+            latest = (saved or {}).get("result")
             if not latest:
                 return pending
+            if saved.get("request_digest") != digest:
+                # Not this request's record: never echo another request's receipt.
+                return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
             if latest.get("status") == DIRECT_START_DELEGATED:
                 return {**base, "status": "FAILED", "error": "DIRECT_START_OWNERSHIP_LOST",
                         "input_sent": False, "delegated_by": "another call with this key",
@@ -1396,13 +1423,18 @@ class CompactTerminalTools:
             ownership was lost: nothing was written."""
             if held["record"] is None:
                 return False
-            if not audit.reclaim_idempotent_result(cache_key, held["record"], record(result)):
+            try:
+                swapped = audit.reclaim_idempotent_result(cache_key, held["record"], record(result))
+            except Exception:  # noqa: BLE001 -- a failed or uncertain write is not ownership
+                held["record"] = None
+                return False
+            if not swapped:
                 return False
             held["record"] = record(result)
             return True
 
         def finish(result: dict[str, Any]) -> dict[str, Any]:
-            if held["record"] is None:  # keyless start: the key is unique to this call
+            if not persist_preflight:  # keyless start: the key is unique to this call
                 audit.store_idempotent_result(cache_key, record(result))
                 return result
             return result if owned_write(result) else current_receipt()
@@ -1413,30 +1445,55 @@ class CompactTerminalTools:
         # trace at all (the live HP failures had no row anywhere).
         # A keyless start cannot be retried, so it gets no pre-probe row.
         persist_preflight = audit is not None and request_key is not None
-        if persist_preflight and not audit.claim_idempotency_key(cache_key):
-            saved = audit.get_idempotent_result(cache_key)
-            if saved is None:
-                return pending  # claimed by a concurrent call that has not stored yet
-            if saved.get("request_digest") != digest:
-                return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
-            prior = saved.get("result") or {}
-            if prior.get("status") == DIRECT_START_DELEGATED:
-                return None  # first call decided: not Codex, legacy path owns it
-            stale_preflight = (prior.get("phase") == "PREFLIGHT"
-                               and prior.get("error") == "DIRECT_DISPATCH_IN_PROGRESS"
-                               and time.time() - float(prior.get("preflight_started_at") or 0)
-                               > DIRECT_START_PREFLIGHT_STALE_SECONDS)
-            retryable = prior.get("retryable") is True and prior.get("input_sent") is False
-            if not (retryable or stale_preflight):
+        if persist_preflight:
+            def decide(state: str, saved: dict[str, Any] | None, now: float,
+                       age: float | None) -> dict[str, Any] | None:
+                """Runs under the claim's write lock: what to write, if anything."""
+                fresh = record({**pending, "phase": "PREFLIGHT", "input_sent": False,
+                                "preflight_started_at": now, "generation": generation})
+                if state == "ABSENT":
+                    return fresh
+                if state != "RESULT" or saved.get("request_digest") != digest:
+                    return None
+                prior = saved.get("result") or {}
+                # Only a PREFLIGHT that sent nothing is ever re-run; SEND and
+                # completed receipts are final for this entry point.
+                if prior.get("phase") != "PREFLIGHT" or prior.get("input_sent") is not False:
+                    return None
+                if prior.get("retryable") is True:
+                    return fresh
+                try:
+                    started = float(prior.get("preflight_started_at") or 0)
+                except (TypeError, ValueError):
+                    return None
+                stale = (prior.get("error") == "DIRECT_DISPATCH_IN_PROGRESS"
+                         and now - started > DIRECT_START_PREFLIGHT_STALE_SECONDS)
+                return fresh if stale else None
+
+            try:
+                claim = audit.claim_idempotent_record(cache_key, decide)
+            except Exception:  # noqa: BLE001 -- lock, write or commit failure
+                return {**uncertain("DIRECT_START_CLAIM_UNCERTAIN"), "input_sent": False}
+            if claim["committed"] is not None:
+                held["record"] = claim["committed"]  # owned only now, after commit
+            elif claim["state"] == "NULL":
+                age = claim["age"]
+                if age is not None and 0 <= age <= DIRECT_START_LEGACY_NULL_FRESH_SECONDS:
+                    return pending  # claimed by a concurrent call that has not stored yet
+                return {**base, "status": "FAILED", "error": "DIRECT_START_LEGACY_CLAIM_HOLD",
+                        "prior_dispatch": "UNKNOWN", "operator_gate": "verified legacy recovery",
+                        "next_action": ("An older writer claimed this key and recorded no "
+                                        "outcome, so whether it sent is unknown. An operator "
+                                        "must verify it before any retry; do not resend with "
+                                        "a new key.")}
+            else:
+                saved = claim["saved"] or {}
+                if saved.get("request_digest") != digest:
+                    return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+                prior = saved.get("result") or {}
+                if prior.get("status") == DIRECT_START_DELEGATED:
+                    return None  # first call decided: not Codex, legacy path owns it
                 return prior
-            # Nothing was ever sent for this key: exactly one retry may re-run it.
-            if not audit.reclaim_idempotent_result(cache_key, saved, record(preflight_pending)):
-                return current_receipt()
-            held["record"] = record(preflight_pending)
-        elif persist_preflight:
-            # This call just won the INSERT: the row is ours and still empty.
-            audit.store_idempotent_result(cache_key, record(preflight_pending))
-            held["record"] = record(preflight_pending)
 
         deadline = self.monotonic() + float(timeout)
         # The pre-send probe may retry inside the request, but leaves a reserve
