@@ -1,3 +1,21 @@
+## 2026-12-09 (re-review) — PR #177 P1-04 residual: a legacy approval cannot release a parked run (same branch, DEV only)
+
+The Codex re-review of `d0829e89` closed P1-01, P1-02, P1-03 and P2-01. It left P1-04 open: `WorkService.decide_approval` released a WAITING_APPROVAL run to RUNNING on a self-named MCP legacy approval, and `work_loop._advance` then re-enabled the lane's auto-dispatch.
+
+- **Classification map:**
+  - No trusted "protected vs safe" classification exists.
+  - `work_service.HIGH_RISK_APPROVALS` is defined but has no consumer, and the gate `kind` is a free caller string, so `kind` is **not** used to call anything safe.
+  - The trusted signal is the run being parked in `WAITING_APPROVAL`. `work_loop._advance` (`should_run` = READY/RUNNING/VERIFYING) is the only entrypoint that enables dispatch, and it never does so for a parked run.
+- **Fix:** `WorkService.decide_approval` plus `_owner_authority`, which reuses `work_store._authorized_owner` and `dashboard.approval_owner_emails`.
+  - An APPROVED legacy decision on a gate whose run is parked is refused with `OWNER_AUTHORITY_REQUIRED` (plus `owner_code`) unless the verified identity is an authorized owner. The gate stays PENDING for the owner, and an `approval_release_refused` event is written.
+  - A race where the run gets parked after that check is also covered: the release is withheld.
+  - Scoped approvals and owner-decided legacy gates release as before.
+  - Rejection (the run goes to BLOCKED) and decisions on runs the gate does not hold are unchanged.
+  - New `WorkStore.get_approval`.
+- **Test contract change:** `tests/test_work_runtime.py::test_a_pending_approval_stops_the_run_completing` now releases with a verified owner. It previously asserted the very behaviour P1-04 forbids.
+- **Tests:** `tests/test_work_legacy_release.py` drives MCP and the real `WorkCoordinatorLoop` with a spy on `queue.set_auto_dispatch`; no send happens. Evidence: `~/workspace/task-artifacts/owner-driven-orchestration-v1-p104-20261209/`.
+- **Residual, found while mapping and not fixed (out of the approved scope):** `work_control` pause then resume (WAITING_APPROVAL→PAUSED→READY) lets any MCP caller un-park a run while its gate is still PENDING, after which the coordinator re-enables dispatch. This bypass predates the legacy approval change and applies to scoped gates too. It needs its own owner-approved fix, for example refusing `resume` while a gate is pending without owner authority.
+
 ## 2026-12-09 (later) — PR #177 Codex review closure: P1-01..P1-04, P2-01 (same branch, DEV only)
 
 Codex review of `aef630e5` (CHANGES_REQUIRED) asked for five fixes. All five are now closed with targeted tests in `tests/test_work_approval_hardening.py`. Evidence: `~/workspace/task-artifacts/owner-driven-orchestration-v1-review-fix-20261209/`.

@@ -649,6 +649,26 @@ class WorkService:
                         note: str | None = None, verified_identity: str | None = None,
                         expires_in_seconds: Any = None,
                         owner_identities: Any = None) -> dict[str, Any]:
+        # P1-04: releasing a run PARKED in WAITING_APPROVAL is what lets the
+        # coordinator re-enable its lane (work_loop._advance), so that release
+        # needs owner authority. The gate `kind` is caller-chosen and is not
+        # trusted to call anything safe; the parked state is the signal.
+        pending = self.store.get_approval(approval_id)
+        owner_authority, owner_code = self._owner_authority(pending, verified_identity,
+                                                            owner_identities)
+        if pending is not None and decision == ws.APPROVAL_APPROVED and not owner_authority \
+                and pending["decision"] == ws.APPROVAL_PENDING:
+            parked = self.store.get_run(pending["work_id"])
+            if parked is not None and parked.state == ws.WAITING_APPROVAL:
+                self.store.record_event(
+                    pending["work_id"], work_task_id=pending["work_task_id"],
+                    kind="approval_release_refused",
+                    summary=f"OWNER_AUTHORITY_REQUIRED: {pending['summary']}",
+                    detail=f"{approval_id} {owner_code}", actor=decided_by)
+                return {"error": "APPROVAL_REFUSED", "code": "OWNER_AUTHORITY_REQUIRED",
+                        "owner_code": owner_code,
+                        "detail": "this gate holds a parked run; only the verified owner "
+                                  "(or a scoped owner approval) may release it"}
         try:
             approval = self.store.decide_approval(approval_id, decision=decision,
                                                   decided_by=decided_by, note=note,
@@ -662,7 +682,14 @@ class WorkService:
         run = self.store.get_run(work_id)
         if run and run.state == ws.WAITING_APPROVAL:
             still_pending = self.store.approvals_for(work_id, pending_only=True)
-            if not still_pending:
+            if decision == ws.APPROVAL_APPROVED and not owner_authority:
+                # The run was parked after the check above (race): never
+                # release it on a decision without owner authority.
+                self.store.record_event(work_id, kind="approval_release_refused",
+                                        summary="OWNER_AUTHORITY_REQUIRED: release withheld",
+                                        detail=f"{approval_id} {owner_code}",
+                                        actor=approval["decided_by"])
+            elif not still_pending:
                 target = ws.RUNNING if decision == ws.APPROVAL_APPROVED else ws.BLOCKED
                 try:
                     self.store.transition_run(work_id, target, actor=approval["decided_by"],
@@ -681,6 +708,20 @@ class WorkService:
             authority = "LEGACY_UNVERIFIED"
         return {"approval": approval, "work": (self.store.get_run(work_id) or run).as_dict(),
                 "authority": authority}
+
+    @staticmethod
+    def _owner_authority(approval: dict[str, Any] | None, verified_identity: str | None,
+                         owner_identities: Any) -> tuple[bool, str | None]:
+        """(True, None) when this decision carries owner authority: a scoped
+        approval (the store already required the owner) or a verified identity
+        the existing owner policy accepts. Otherwise (False, refusal code)."""
+        if approval is not None and approval.get("scope_digest") is not None:
+            return True, None
+        try:
+            ws._authorized_owner(verified_identity, owner_identities)
+        except ws.ApprovalRefused as exc:
+            return False, exc.code
+        return True, None
 
     def revoke_approval(self, approval_id: str, *, verified_identity: str | None,
                         note: str | None = None,

@@ -567,9 +567,12 @@ def test_a_pending_approval_stops_the_run_completing(work):
     loop.tick()
     assert service.store.get_run(work_id).state != ws.COMPLETE
 
+    # The gate parked the run, so releasing it needs owner authority (PR #177
+    # P1-04): the verified identity, accepted by the server's owner policy.
     service.decide_approval(
         service.store.approvals_for(work_id, pending_only=True)[0]["approval_id"],
-        decision=ws.APPROVAL_APPROVED, decided_by="human:hung")
+        decision=ws.APPROVAL_APPROVED, decided_by="human:hung",
+        verified_identity="owner@example.test", owner_identities=("owner@example.test",))
     loop.tick()
     assert service.store.get_run(work_id).state == ws.COMPLETE
 

@@ -994,6 +994,11 @@ class WorkStore:
                           detail=f"{result['approval_id']} {digest}", actor=actor)
         return result
 
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+        return dict(row) if row else None
+
     def approvals_for(self, work_id: str, *, pending_only: bool = False) -> list[dict[str, Any]]:
         sql = "SELECT * FROM work_approvals WHERE work_id = ?"
         args: list[Any] = [work_id]
