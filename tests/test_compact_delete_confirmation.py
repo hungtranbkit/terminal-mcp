@@ -16,15 +16,23 @@ def test_unconfirmed_compact_delete_cannot_reach_backend(action, args):
     service.config = AppConfig(allowed_session_patterns=("test-*",), permissions=PermissionsConfig(True, True),
                                session_lifecycle=SessionLifecycleConfig(enabled=True))
     service.audit = SimpleNamespace(record=lambda **kwargs: None)
-    class NoBackendAccess:
+    class ReadOnlyBackend:
+        """The request step may LOOK (to bind a token to the instance) but
+        must never kill, send or otherwise change anything."""
+        def get_session(self, name):
+            return None
+
         def __getattr__(self, name):
-            raise AssertionError("unconfirmed delete reached backend")
-    service.tmux = NoBackendAccess()
+            raise AssertionError(f"unconfirmed delete reached backend.{name}")
+    service.tmux = ReadOnlyBackend()
     tools = CompactTerminalTools(service, None, handlers={"delete_session": service.terminal_delete_session})
     result = tools.turn(action=action, target="test-compact-delete", args=args)
     assert result["status"] == "FAILED"
     error = result.get("error") or result["result"]["error"]
     assert error in {"CONFIRMATION_REQUIRED", "INVALID_ARGUMENT"}
+    if error == "CONFIRMATION_REQUIRED":
+        assert result["result"]["deleted"] is False
+        assert result["result"]["receipt"]["tmux_kill"] == "not_attempted"
 
 
 @pytest.mark.parametrize("action", ["delete_session", "delete", "kill"])

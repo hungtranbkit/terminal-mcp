@@ -252,6 +252,19 @@ class TmuxClient:
                   ) if show_on_desktop else None
         return False, reason
 
+    def list_pane_processes(self, name: str) -> list[tuple[int, str]]:
+        """(pane_pid, pane_current_command) for EVERY pane in every window of
+        exactly session `name` -- the delete preflight must see all of them,
+        not only the first pane SessionInfo carries."""
+        result = self._run(["list-panes", "-s", "-t", f"={name}", "-F",
+                            "#{pane_pid}\t#{pane_current_command}"])
+        panes: list[tuple[int, str]] = []
+        for line in result.stdout.splitlines():
+            pid, _, command = line.partition("\t")
+            if pid.strip().isdigit():
+                panes.append((int(pid), command.strip()))
+        return panes
+
     def detach_session(self, name: str) -> None:
         """Detach every client currently attached to `name` -- does not
         touch the session/pane/process itself in any way (no output or
