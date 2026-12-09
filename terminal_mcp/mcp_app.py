@@ -823,6 +823,13 @@ def build_mcp(service: TerminalService | None = None,
                           "send/supervise: stable key; a retry with the same key returns the same "
                           "task/receipt and never sends twice. supervise_status also accepts it."))] = None,
                       agent_type: str = "shell", working_directory: str | None = None,
+                      required_tools: Annotated[list[str] | None, Field(description=(
+                          "create_session only: capability names the chosen node must have VERIFIED "
+                          "(from its probed capabilities, see list_nodes `capabilities`, e.g. "
+                          "[\"docker\", \"python\"]). node=auto places only on a capable, online node with "
+                          "capacity evidence; an explicit node lacking one refuses REQUIRED_TOOL_UNAVAILABLE; "
+                          "no capable node refuses NO_ELIGIBLE_NODE. Omit for no requirement. Any other "
+                          "action refuses REQUIRED_TOOLS_NOT_APPLICABLE."))] = None,
                       initial_prompt: str | None = None, grant_mode: str = "none",
                       binding: str | None = None, node: str = "auto",
                       title: str | None = None, priority: int = 0,
@@ -930,6 +937,7 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
             compact=compact, idempotency_key=idempotency_key,
             path=path, content_b64=content_b64, overwrite=overwrite, mode=mode,
             confirm=confirm, agent_type=agent_type, working_directory=working_directory,
+            required_tools=required_tools,
             initial_prompt=initial_prompt, grant_mode=grant_mode, binding=binding,
             node=node, title=title, priority=priority, metadata=metadata,
             request_key=request_key, task_id=task_id, task_ids=task_ids,

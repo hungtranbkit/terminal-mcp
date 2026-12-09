@@ -15,6 +15,18 @@
 
 ## 2026-12-01 — root cause of supervised-observation STATUS_PROBE_TIMEOUT (dt_cd02570022ff4dd0), branch `fix/resolve-session-deadline-20261201`
 
+## 2026-12-02: terminal_turn publishes and forwards `required_tools` (ProjectFlow #97 B06)
+- **Gap.** The compact turn engine, `create_session` handler, `ControllerService.terminal_create_session` and `scheduler.choose_node` already honoured `required_tools`. But the one published tool `terminal_turn` (`terminal_mcp/mcp_app.py`) did not declare or forward it, so connected clients could not express a capability requirement. The compact `list_nodes` projection also dropped `capabilities`.
+- **Change.**
+  - `mcp_app.terminal_turn` declares an optional `required_tools: list[str] | None` and forwards it.
+  - `compact_tools.turn` validates it strictly: a list of at most `MAX_REQUIRED_TOOLS` (16) names, each matching `[a-z0-9][a-z0-9._+-]{0,63}`, de-duplicated; otherwise `INVALID_REQUIRED_TOOLS`.
+  - It is accepted only by `create_session` (and its aliases, e.g. `create`). Every other action, including queue-enabled `enqueue_task`/`enqueue` and `send(long_task=true)`, refuses `REQUIRED_TOOLS_NOT_APPLICABLE` before any handler/enqueue runs, because the enqueue path targets an existing session and never checks capabilities.
+  - Review FIX_REQUIRED on 19327616 (PR #155 comment 7339180201): the first head whitelisted the queue actions and silently dropped the requirement. Fixed in the follow-up commit; RED 7 failed on the old gate (incl. the reviewer's 2/2 reproduction), GREEN 46 in `tests/test_turn_required_tools.py` + reviewer repro 2; affected compact/queue/controller/sidecar suites 498 passed.
+  - Compact `list_nodes` now includes `capabilities`.
+- **Unchanged semantics.** Placement and denial remain the scheduler's and controller's: auto places only on an online node with that verified capability and capacity evidence; an explicit node without it refuses `REQUIRED_TOOL_UNAVAILABLE`; unknown, offline or low-disk gives `NO_ELIGIBLE_NODE`. Old callers send nothing and the create call shape is unchanged.
+- **Tests.** `tests/test_turn_required_tools.py`: 37 tests, of which 24 fail on main `8bb8bbdb`. With related suites (compact turn, sidecar, server inventory, wiring, controller, scheduler, capability, codex dispatch, queue tools): 427 passed, 1 deselected, exit 0.
+- **Publication.** The connected connector serves the deployed controller's schema (HP still `591b411`). The field reaches clients only after a merged, released and deployed controller under the #128 gates, plus a client/tool-list refresh.
+
 - **Symptom (live HP 591b411).** The first observation of bare target `pf-architecture-microtasks-91` (on dell-linux) failed `STATUS_PROBE_TIMEOUT` (hop controller->node) after ~8 s. A second failure at 01:06:23Z also took ~8 s.
   - Dell's agent access log shows **no** `/status` call for that session in either window, so the whole budget went before routing finished.
 - **Mechanism, confirmed in source plus a fixture.**
