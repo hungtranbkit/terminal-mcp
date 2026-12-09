@@ -14909,15 +14909,19 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
             decision=str(body.get("decision") or "APPROVED").upper(),
             decided_by=decided_by, note=body.get("note"),
             verified_identity=verified,
-            expires_in_seconds=body.get("expires_in_seconds")))
+            expires_in_seconds=body.get("expires_in_seconds"),
+            # Authenticated is not authorized: the owner policy is server
+            # config, never a value from the request.
+            owner_identities=terminal.config.dashboard.approval_owner_emails))
         return JSONResponse(result, status_code=200 if "error" not in result else 400,
                             headers={"Cache-Control": "no-store"})
 
     @server.custom_route("/dashboard/api/work/revoke", methods=["POST"],
                          include_in_schema=False)
     async def dashboard_work_revoke(request: Request) -> JSONResponse:
-        """Revoke a scoped approval. Owner-only: the VERIFIED Access identity;
-        without one this fails closed. Nothing running is killed -- the next
+        """Revoke a scoped approval. Owner-only: the VERIFIED Access identity,
+        and it must be in dashboard.approval_owner_emails; otherwise this
+        fails closed. Nothing running is killed -- the next
         gate check (work_authorize) returns APPROVAL_REVOKED."""
         blocked, identity = _mutation_guard(request)
         if blocked is not None:
@@ -14926,7 +14930,8 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         result = await anyio.to_thread.run_sync(lambda: _work_service().revoke_approval(
             str(body.get("approval_id") or ""),
             verified_identity=identity.email if identity else None,
-            note=body.get("note")))
+            note=body.get("note"),
+            owner_identities=terminal.config.dashboard.approval_owner_emails))
         return JSONResponse(result, status_code=200 if "error" not in result else 400,
                             headers={"Cache-Control": "no-store"})
 

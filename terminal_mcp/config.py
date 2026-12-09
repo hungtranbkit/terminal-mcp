@@ -587,6 +587,12 @@ class DashboardConfig:
     # behavior is unchanged.
     cloudflare_access_team_domain: str | None = None
     cloudflare_access_audience: str | None = None
+    # Owner policy for SCOPED work approvals (Owner-Driven Orchestration V1):
+    # the lower-cased Access emails allowed to decide or revoke one. A
+    # verified Access identity proves WHO a caller is, not that they are the
+    # owner. Empty (the default) means no one may: scoped decisions and
+    # revocations fail closed with OWNER_POLICY_UNCONFIGURED.
+    approval_owner_emails: tuple[str, ...] = ()
     # CSRF/Origin defense (P1 hardening item #3): unlike the Access check
     # above, this is NOT opt-in -- every mutation route always requires a
     # same-origin Origin (or Referer) header, since the dashboard's own JS
@@ -2965,10 +2971,14 @@ def _load_dashboard_config(dashboard_raw: object) -> DashboardConfig:
     origins = dashboard_raw.get("allowed_origins", [])
     if not isinstance(origins, list) or not all(isinstance(o, str) and o for o in origins):
         raise ValueError("dashboard.allowed_origins must be a list of strings")
+    owners = dashboard_raw.get("approval_owner_emails", [])
+    if not isinstance(owners, list) or not all(isinstance(o, str) and o.strip() for o in owners):
+        raise ValueError("dashboard.approval_owner_emails must be a list of non-empty strings")
     return DashboardConfig(
         mutations_enabled=bool(dashboard_raw.get("mutations_enabled", True)),
         cloudflare_access_team_domain=team_domain,
         cloudflare_access_audience=audience,
+        approval_owner_emails=tuple(o.strip().lower() for o in owners),
         allowed_origins=tuple(origins),
         web_terminal_enabled=bool(dashboard_raw.get("web_terminal_enabled", False)),
     )

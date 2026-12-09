@@ -647,12 +647,14 @@ class WorkService:
 
     def decide_approval(self, approval_id: str, *, decision: str, decided_by: str,
                         note: str | None = None, verified_identity: str | None = None,
-                        expires_in_seconds: Any = None) -> dict[str, Any]:
+                        expires_in_seconds: Any = None,
+                        owner_identities: Any = None) -> dict[str, Any]:
         try:
             approval = self.store.decide_approval(approval_id, decision=decision,
                                                   decided_by=decided_by, note=note,
                                                   verified_identity=verified_identity,
-                                                  expires_in_seconds=expires_in_seconds)
+                                                  expires_in_seconds=expires_in_seconds,
+                                                  owner_identities=owner_identities)
         except ws.WorkError as exc:
             return {"error": "APPROVAL_REFUSED",
                     "code": getattr(exc, "code", "APPROVAL_REFUSED"), "detail": str(exc)}
@@ -668,13 +670,25 @@ class WorkService:
                                               else "approval rejected")
                 except ws.WorkError:
                     pass
-        return {"approval": approval, "work": (self.store.get_run(work_id) or run).as_dict()}
+        # What this decision is worth: an owner-scoped approval can satisfy
+        # authorize(); a legacy one only moves the run's workflow, never
+        # authority -- and says whether its decider was even verified.
+        if approval.get("scope_digest") is not None:
+            authority = "OWNER_SCOPED"
+        elif verified_identity and str(verified_identity).strip():
+            authority = "LEGACY_WORKFLOW"
+        else:
+            authority = "LEGACY_UNVERIFIED"
+        return {"approval": approval, "work": (self.store.get_run(work_id) or run).as_dict(),
+                "authority": authority}
 
     def revoke_approval(self, approval_id: str, *, verified_identity: str | None,
-                        note: str | None = None) -> dict[str, Any]:
+                        note: str | None = None,
+                        owner_identities: Any = None) -> dict[str, Any]:
         try:
             return {"approval": self.store.revoke_approval(
-                approval_id, verified_identity=verified_identity, note=note)}
+                approval_id, verified_identity=verified_identity, note=note,
+                owner_identities=owner_identities)}
         except ws.ApprovalRefused as exc:
             return {"error": "REVOKE_REFUSED", "code": exc.code, "detail": str(exc)}
 

@@ -2599,6 +2599,9 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         # MCP has no server-verified owner identity, so verified_identity is
         # None: a SCOPED approval cannot be decided here (fails closed with
         # OWNER_IDENTITY_UNVERIFIED); the owner decides it on the dashboard.
+        # An unscoped (legacy) gate still decides here for compatibility, but
+        # the result says authority=LEGACY_UNVERIFIED: it moves the run's
+        # workflow and is never accepted by work_authorize.
         return service.decide_approval(approval_id, decision=decision.upper(),
                                        decided_by=decided_by, note=note or None,
                                        verified_identity=None)

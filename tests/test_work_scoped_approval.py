@@ -56,7 +56,7 @@ def _approve(store, work_id, scope=SCOPE, **kw):
                                   requested_by="agent:worker", scope=scope)
     return store.decide_approval(gate["approval_id"], decision="APPROVED",
                                  decided_by="ignored-client-value",
-                                 verified_identity=OWNER, **kw)
+                                 verified_identity=OWNER, owner_identities=(OWNER,), **kw)
 
 
 # -- store: authority -----------------------------------------------------------------
@@ -87,7 +87,7 @@ def test_requester_still_cannot_decide_its_own_scoped_gate(tmp_path):
                                   requested_by=OWNER, scope=SCOPE)
     with pytest.raises(ws.ApprovalRefused):
         store.decide_approval(gate["approval_id"], decision="APPROVED",
-                              decided_by=OWNER, verified_identity=OWNER)
+                              decided_by=OWNER, verified_identity=OWNER, owner_identities=(OWNER,))
 
 
 def test_legacy_unscoped_approvals_behave_exactly_as_before(tmp_path):
@@ -174,7 +174,7 @@ def test_bad_expiry_is_refused(tmp_path):
     for bad in (0, -5, "soon"):
         with pytest.raises(ws.ApprovalRefused):
             store.decide_approval(gate["approval_id"], decision="APPROVED",
-                                  decided_by="x", verified_identity=OWNER,
+                                  decided_by="x", verified_identity=OWNER, owner_identities=(OWNER,),
                                   expires_in_seconds=bad)
 
 
@@ -185,13 +185,13 @@ def test_revocation_is_owner_only_and_final(tmp_path):
     with pytest.raises(ws.ApprovalRefused) as refused:
         store.revoke_approval(approval["approval_id"], verified_identity=None)
     assert refused.value.code == "OWNER_IDENTITY_UNVERIFIED"
-    revoked = store.revoke_approval(approval["approval_id"], verified_identity=OWNER,
+    revoked = store.revoke_approval(approval["approval_id"], verified_identity=OWNER, owner_identities=(OWNER,),
                                     note="stop")
     assert revoked["revoked_by"] == OWNER
     assert store.authorize(work_id, kind="owner_scope",
                            scope=SCOPE)["code"] == "APPROVAL_REVOKED"
     with pytest.raises(ws.ApprovalRefused):
-        store.revoke_approval(approval["approval_id"], verified_identity=OWNER)
+        store.revoke_approval(approval["approval_id"], verified_identity=OWNER, owner_identities=(OWNER,))
     # A revoked approval is not reused by a retry: a new gate is opened.
     fresh = store.request_approval(work_id, kind="owner_scope", summary="s",
                                    requested_by="agent:worker", scope=SCOPE)
@@ -204,7 +204,7 @@ def test_rejected_scope_fails_closed(tmp_path):
     gate = store.request_approval(work_id, kind="owner_scope", summary="s",
                                   requested_by="agent:worker", scope=SCOPE)
     store.decide_approval(gate["approval_id"], decision="REJECTED", decided_by="x",
-                          verified_identity=OWNER)
+                          verified_identity=OWNER, owner_identities=(OWNER,))
     assert store.authorize(work_id, kind="owner_scope",
                            scope=SCOPE)["code"] == "APPROVAL_REJECTED"
 
@@ -256,10 +256,10 @@ def test_concurrent_decisions_have_one_winner(tmp_path):
                                   requested_by="agent:worker", scope=SCOPE)
     other = _store(tmp_path)
     store.decide_approval(gate["approval_id"], decision="APPROVED", decided_by="x",
-                          verified_identity=OWNER)
+                          verified_identity=OWNER, owner_identities=(OWNER,))
     with pytest.raises(ws.ApprovalRefused):
         other.decide_approval(gate["approval_id"], decision="REJECTED", decided_by="x",
-                              verified_identity=OWNER)
+                              verified_identity=OWNER, owner_identities=(OWNER,))
     assert store.authorize(work_id, kind="owner_scope", scope=SCOPE)["verdict"] == "PASS"
 
 
@@ -288,7 +288,7 @@ def test_every_gate_check_is_audited_with_secrets_redacted(tmp_path):
                                   requested_by="agent:worker", scope=secret_scope)
     assert "SUPERSECRET" not in (gate["scope_json"] or "")
     store.decide_approval(gate["approval_id"], decision="APPROVED", decided_by="x",
-                          verified_identity=OWNER)
+                          verified_identity=OWNER, owner_identities=(OWNER,))
     store.authorize(work_id, kind="owner_scope", scope=secret_scope)
     store.authorize(work_id, kind="owner_scope", scope=SCOPE)
     events = [e for e in reversed(store.events_for(work_id)) if e["kind"] == "approval_checked"]
@@ -308,7 +308,7 @@ def test_reused_approval_does_not_park_the_run_waiting(tmp_path):
                                      requested_by="agent:worker", scope=SCOPE)
     assert service.store.get_run(run.work_id).state == ws.WAITING_APPROVAL
     service.decide_approval(first["approval"]["approval_id"], decision="APPROVED",
-                            decided_by="x", verified_identity=OWNER)
+                            decided_by="x", verified_identity=OWNER, owner_identities=(OWNER,))
     assert service.store.get_run(run.work_id).state == ws.RUNNING
     again = service.request_approval(run.work_id, kind="owner_scope", summary="retry",
                                      requested_by="agent:worker", scope=SCOPE)
@@ -328,7 +328,9 @@ def _wired(tmp_path, monkeypatch, *, access=True):
     monkeypatch.setenv("TERMINAL_MCP_WORK_DB", str(tmp_path / "work.db"))
     queue = QueueService(QueueStore(tmp_path / "queue.db"))
     config = (_config(cloudflare_access_team_domain="team.example",
-                      cloudflare_access_audience="aud") if access else _config())
+                      cloudflare_access_audience="aud",
+                      approval_owner_emails=(OWNER,)) if access
+              else _config(approval_owner_emails=(OWNER,)))
     service = TerminalService(config)
     server = build_mcp(service, queue=queue)
     register_dashboard(server, service, queue=queue)

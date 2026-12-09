@@ -1,3 +1,28 @@
+## 2026-12-09 (later) — PR #177 Codex review closure: P1-01..P1-04, P2-01 (same branch, DEV only)
+
+Codex review of `aef630e5` (CHANGES_REQUIRED) asked for five fixes. All five are now closed with targeted tests in `tests/test_work_approval_hardening.py`. Evidence: `~/workspace/task-artifacts/owner-driven-orchestration-v1-review-fix-20261209/`.
+
+- **P1-01 owner policy, not just authentication:**
+  - New `DashboardConfig.approval_owner_emails` (loader `_load_dashboard_config`, lower-cased, default `()`).
+  - `work_store._authorized_owner` makes scoped decide and revoke require a verified identity **and** membership. The codes are `OWNER_IDENTITY_UNVERIFIED` → `OWNER_POLICY_UNCONFIGURED` → `OWNER_NOT_AUTHORIZED`.
+  - The dashboard approve and revoke routes pass server config, never request data.
+  - **Production impact:** no production config was changed, so scoped decisions fail closed until the owner sets `dashboard.approval_owner_emails` themselves.
+- **P1-02 DB integrity (migration 4 `_harden_approvals`):**
+  - Drops `trg_work_approvals_immutable` and adds the triggers `trg_work_approvals_insert` (rows are born PENDING and bound to a task of their own run), `trg_work_approvals_update` (legal transitions only, immutable request/scope/final/revoke fields, no pending pre-fill, no self-decider, expiry only on APPROVED scoped rows) and `trg_work_approvals_no_delete` (a cascade from deleting a run is also refused).
+  - **Limit:** a trigger cannot authenticate a raw writer; anyone who can write the file can drop triggers. As defence in depth, `authorize` and same-scope reuse honour a decision only if its `approval_decided` event (same transaction) exists (`_decision_audited`). A shape-valid raw `UPDATE` therefore gives `FAIL DECISION_UNAUDITED`. A writer who also forges the event is not detectable at this layer.
+- **P1-03:** `_check_task_binding` (`UNKNOWN_TASK` / `TASK_NOT_IN_RUN`) runs in `request_approval`, on both the legacy and the scoped path, and in `authorize`, which records a FAIL event. The insert trigger enforces the same relation in storage. Existing rows are not rewritten.
+- **P1-04 legacy:**
+  - Unscoped approvals stay readable and keep their **workflow** effect: they resume the run and clear done-criteria.
+  - They grant **no authority**: `authorize` reads only scoped rows.
+  - `WorkService.decide_approval` returns `authority` = `OWNER_SCOPED` | `LEGACY_WORKFLOW` (decided by a verified identity) | `LEGACY_UNVERIFIED` (MCP or self-declared). The `approval_decided` event detail is now `"<approval_id> legacy-(un)verified [note]"` (it used to be the bare note).
+  - No existing rows were backfilled.
+- **P2-01:** approval create, decide and revoke now write their state and their event (`WorkStore._insert_event`, which does not commit) in one transaction. A losing CAS or dedup writes no event.
+
+**Still HOLD (integration, not claimed closed):**
+- Revocation can race between `authorize` PASS and dispatch. That needs a dispatch-time check or fence once `authorize` is wired into start/queue (#164/#176/#172/#173).
+- The Durable Task ID null on fb3cd9d5 remains unexplained.
+- Golden SPEC Waiting Event V1.2 F01–F10 has not been located.
+
 ## 2026-12-09 — Owner-Driven Orchestration V1: scope-bound owner approval (branch `agent/claude/owner-scoped-approval-20261209`, DEV only, not merged/deployed)
 
 **Why:** the owner approved V1 for DEV/code/test only. The G0 inventory found the approval path was the gap. `work_approvals` had no scope, expiry or revocation. MCP `work_approve` trusted a self-declared `decided_by`. A retry after approval opened a new gate. Inventory: `~/workspace/task-artifacts/owner-driven-orchestration-v1-20261209/G0-INVENTORY.md`.
