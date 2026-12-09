@@ -1,3 +1,36 @@
+## 2026-12-09 — Owner-Driven Orchestration V1: scope-bound owner approval (branch `agent/claude/owner-scoped-approval-20261209`, DEV only, not merged/deployed)
+
+**Why:** the owner approved V1 for DEV/code/test only. The G0 inventory found the approval path was the gap. `work_approvals` had no scope, expiry or revocation. MCP `work_approve` trusted a self-declared `decided_by`. A retry after approval opened a new gate. Inventory: `~/workspace/task-artifacts/owner-driven-orchestration-v1-20261209/G0-INVENTORY.md`.
+
+**Change (one canonical path, no new DB/queue/daemon):**
+- `terminal_mcp/work_store.py`:
+  - Migration 3 `_add_approval_scope` adds the columns `scope_digest`, `scope_json` (redacted), `expires_at`, `revoked_*`.
+  - A unique pending index on (work, kind, task, digest) makes duplicate concurrent asks collapse into one gate.
+  - Trigger `trg_work_approvals_immutable` makes identity, scope, a final decision and a revocation immutable.
+  - Functions: `approval_scope_digest`, `request_approval(scope=)` (reuses a live same-scope approval as `reused: true`), `decide_approval(verified_identity=, expires_in_seconds=)`, `revoke_approval`, `authorize` (PASS/HOLD/FAIL, with every check written as an `approval_checked` work event).
+- `work_service.py`: the same functions. A reused approval does not park the run in WAITING_APPROVAL.
+- `mcp_app.py`:
+  - `work_request_approval(scope_json=)`;
+  - new tool `work_authorize`;
+  - `work_approve` passes `verified_identity=None`, so a scoped gate can't be decided over MCP (`OWNER_IDENTITY_UNVERIFIED`).
+- `dashboard.py`:
+  - `/dashboard/api/work/approve` passes the CF Access email as `verified_identity` plus `expires_in_seconds`;
+  - new `/dashboard/api/work/revoke` (owner-only, behind the mutation guard).
+- Legacy unscoped approvals are unchanged, including the self-declared MCP decider. This is a known residual risk: changing it would break existing callers.
+
+**Must preserve:**
+- Only a server-verified identity decides or revokes a scoped approval. Today that means CF Access on the dashboard, so it needs `dashboard.cloudflare_access_team_domain`/`audience` configured.
+- The digest is the binding; constraint key order does not matter.
+- Expiry is set by the decider (1 s to 30 d).
+- Revocation never kills running work; the next `authorize` fails closed.
+
+**Not done (HOLD, other owners):**
+- `authorize` is not yet wired into `terminal_turn start`/queue dispatch. compact_tools/direct_task belong to #164/#176/#172/#173, so wire it after they land.
+- No push to ChatGPT exists. Delivery is the durable receipt plus `work_events_since`/`work_recover`.
+- Golden SPEC Waiting Event V1.2 F01–F10 text was not found in any repo, GitHub thread or node, so it is unmapped.
+
+**Tests:** see the PR body for exact counts. New file: `tests/test_work_scoped_approval.py`. Inventory guards updated: `tests/test_server.py`, `tests/test_dashboard.py`.
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.

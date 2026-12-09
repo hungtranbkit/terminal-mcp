@@ -111,6 +111,7 @@ async def test_server_registers_v1_and_binding_tools():
         "work_continue",
         "work_request_approval",
         "work_approve",
+        "work_authorize",
         "work_control",
         # Durable recovery/callback surface: resume recent work, recover/attach
         # after a chat reset, stream new events, and persist checkpoints/results.

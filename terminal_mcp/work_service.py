@@ -617,31 +617,45 @@ class WorkService:
 
     def request_approval(self, work_id: str, *, kind: str, summary: str,
                          requested_by: str, work_task_id: str | None = None,
-                         detail: str | None = None) -> dict[str, Any]:
+                         detail: str | None = None,
+                         scope: dict[str, Any] | None = None) -> dict[str, Any]:
         run = self.store.get_run(work_id)
         if run is None:
             return {"error": "UNKNOWN_WORK", "work_id": work_id}
-        approval = self.store.request_approval(
-            work_id, kind=kind, summary=summary, requested_by=requested_by,
-            work_task_id=work_task_id, detail=detail)
+        try:
+            approval = self.store.request_approval(
+                work_id, kind=kind, summary=summary, requested_by=requested_by,
+                work_task_id=work_task_id, detail=detail, scope=scope)
+        except ws.ApprovalRefused as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        reused = bool(approval.pop("reused", False))
         # The RUN waits, but only if it was running: independent branches are
         # allowed to continue, which is why the gate lives on the approval
-        # record rather than on the whole lane.
-        if run.state in (ws.RUNNING, ws.VERIFYING):
+        # record rather than on the whole lane. A reused approval (same scope,
+        # still live) is not a new gate, so nothing waits.
+        if not reused and approval["decision"] == ws.APPROVAL_PENDING \
+                and run.state in (ws.RUNNING, ws.VERIFYING):
             try:
                 self.store.transition_run(work_id, ws.WAITING_APPROVAL, actor=requested_by,
                                           reason=summary)
             except ws.WorkError:
                 pass
-        return {"approval": approval}
+        result: dict[str, Any] = {"approval": approval}
+        if scope is not None:
+            result["reused"] = reused
+        return result
 
     def decide_approval(self, approval_id: str, *, decision: str, decided_by: str,
-                        note: str | None = None) -> dict[str, Any]:
+                        note: str | None = None, verified_identity: str | None = None,
+                        expires_in_seconds: Any = None) -> dict[str, Any]:
         try:
             approval = self.store.decide_approval(approval_id, decision=decision,
-                                                  decided_by=decided_by, note=note)
+                                                  decided_by=decided_by, note=note,
+                                                  verified_identity=verified_identity,
+                                                  expires_in_seconds=expires_in_seconds)
         except ws.WorkError as exc:
-            return {"error": "APPROVAL_REFUSED", "detail": str(exc)}
+            return {"error": "APPROVAL_REFUSED",
+                    "code": getattr(exc, "code", "APPROVAL_REFUSED"), "detail": str(exc)}
         work_id = approval["work_id"]
         run = self.store.get_run(work_id)
         if run and run.state == ws.WAITING_APPROVAL:
@@ -649,12 +663,26 @@ class WorkService:
             if not still_pending:
                 target = ws.RUNNING if decision == ws.APPROVAL_APPROVED else ws.BLOCKED
                 try:
-                    self.store.transition_run(work_id, target, actor=decided_by,
+                    self.store.transition_run(work_id, target, actor=approval["decided_by"],
                                               reason=None if target == ws.RUNNING
                                               else "approval rejected")
                 except ws.WorkError:
                     pass
         return {"approval": approval, "work": (self.store.get_run(work_id) or run).as_dict()}
+
+    def revoke_approval(self, approval_id: str, *, verified_identity: str | None,
+                        note: str | None = None) -> dict[str, Any]:
+        try:
+            return {"approval": self.store.revoke_approval(
+                approval_id, verified_identity=verified_identity, note=note)}
+        except ws.ApprovalRefused as exc:
+            return {"error": "REVOKE_REFUSED", "code": exc.code, "detail": str(exc)}
+
+    def authorize(self, work_id: str, *, kind: str, scope: Any,
+                  work_task_id: str | None = None, actor: str | None = None) -> dict[str, Any]:
+        """Pre-action gate shared by every surface; see WorkStore.authorize."""
+        return self.store.authorize(work_id, kind=kind, scope=scope,
+                                    work_task_id=work_task_id, actor=actor)
 
     # -- observability ---------------------------------------------------------
 

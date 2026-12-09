@@ -31,15 +31,17 @@ that an older build can still read.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from .redaction import redact_text
 from .work_analysis_gate import AnalysisGateError, evaluate as evaluate_analysis_gate
 from .schema import Migration, apply_migrations
 
@@ -94,8 +96,96 @@ class WorkAnalysisGateError(AnalysisGateError, WorkError):
     """An analysis refusal is also a normal refused WorkStore operation."""
 
 
+class ApprovalRefused(WorkError):
+    """A refused approval operation with a stable machine-readable code."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return _utcnow().isoformat()
+
+
+# -- scope-bound approvals (Owner-Driven Orchestration V1) ------------------
+# A scoped approval names exactly what the owner allowed: an action, a target
+# and constraints. The digest of their canonical JSON is the binding; a retry
+# or recovery that presents the same scope reuses the approval, anything else
+# fails closed. Legacy approvals (no scope) keep their original behaviour.
+SCOPE_KEYS = ("action", "target", "constraints")
+MAX_APPROVAL_TTL_SECONDS = 30 * 24 * 3600
+
+
+def approval_scope_digest(scope: Any) -> tuple[str, str]:
+    """(digest, canonical_json) for a scope, or ApprovalRefused SCOPE_INVALID."""
+    if not isinstance(scope, dict) or set(scope) - set(SCOPE_KEYS):
+        raise ApprovalRefused("SCOPE_INVALID",
+                              f"scope must be an object with only {list(SCOPE_KEYS)}")
+    action, target = scope.get("action"), scope.get("target")
+    constraints = scope.get("constraints", {})
+    if not isinstance(action, str) or not action.strip() \
+            or not isinstance(target, str) or not target.strip():
+        raise ApprovalRefused("SCOPE_INVALID", "scope.action and scope.target are required")
+    if not isinstance(constraints, dict):
+        raise ApprovalRefused("SCOPE_INVALID", "scope.constraints must be an object")
+    try:
+        canonical = json.dumps({"action": action.strip(), "target": target.strip(),
+                                "constraints": constraints},
+                               sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise ApprovalRefused("SCOPE_INVALID", f"scope is not JSON-serialisable: {exc}") from exc
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest(), canonical
+
+
+def _approval_live(row: Any, now: datetime) -> bool:
+    if row["decision"] != APPROVAL_APPROVED or row["revoked_at"]:
+        return False
+    return not row["expires_at"] or datetime.fromisoformat(row["expires_at"]) > now
+
+
+def _add_approval_scope(connection: sqlite3.Connection) -> None:
+    existing = {r[1] for r in connection.execute("PRAGMA table_info(work_approvals)")}
+    for column in ("scope_digest", "scope_json", "expires_at", "revoked_at",
+                   "revoked_by", "revoke_note"):
+        if column not in existing:
+            connection.execute(f"ALTER TABLE work_approvals ADD COLUMN {column} TEXT")
+    # One open gate per (run, task, kind, scope): duplicate concurrent asks
+    # collapse onto it instead of stacking gates.
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_approvals_scope_pending "
+        "ON work_approvals(work_id, kind, COALESCE(work_task_id,''), scope_digest) "
+        "WHERE decision = 'PENDING' AND scope_digest IS NOT NULL")
+    # Immutable record: identity and scope never change; a decision is final;
+    # a revocation is final. Enforced by the database, not by each caller.
+    connection.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_work_approvals_immutable
+        BEFORE UPDATE ON work_approvals
+        WHEN NEW.approval_id IS NOT OLD.approval_id
+          OR NEW.work_id IS NOT OLD.work_id
+          OR NEW.work_task_id IS NOT OLD.work_task_id
+          OR NEW.kind IS NOT OLD.kind
+          OR NEW.requested_by IS NOT OLD.requested_by
+          OR NEW.requested_at IS NOT OLD.requested_at
+          OR NEW.scope_digest IS NOT OLD.scope_digest
+          OR NEW.scope_json IS NOT OLD.scope_json
+          OR (OLD.decision != 'PENDING' AND (
+                NEW.decision IS NOT OLD.decision
+             OR NEW.decided_by IS NOT OLD.decided_by
+             OR NEW.decided_at IS NOT OLD.decided_at
+             OR NEW.decision_note IS NOT OLD.decision_note
+             OR NEW.expires_at IS NOT OLD.expires_at))
+          OR (OLD.revoked_at IS NOT NULL AND (
+                NEW.revoked_at IS NOT OLD.revoked_at
+             OR NEW.revoked_by IS NOT OLD.revoked_by
+             OR NEW.revoke_note IS NOT OLD.revoke_note))
+        BEGIN
+            SELECT RAISE(ABORT, 'work_approvals: immutable approval field');
+        END""")
 
 
 def new_id(prefix: str) -> str:
@@ -137,6 +227,7 @@ WORK_MIGRATIONS: list[Migration] = [
     Migration(1, "baseline: work_runs/work_tasks/work_approvals/work_artifacts/work_events",
               lambda connection: None),
     Migration(2, "add durable work checkpoint and result records", _create_work_checkpoints),
+    Migration(3, "scope-bound, expiring, revocable, immutable approvals", _add_approval_scope),
 ]
 
 
@@ -547,37 +638,94 @@ class WorkStore:
 
     def request_approval(self, work_id: str, *, kind: str, summary: str,
                          requested_by: str, work_task_id: str | None = None,
-                         detail: str | None = None) -> dict[str, Any]:
+                         detail: str | None = None,
+                         scope: dict[str, Any] | None = None) -> dict[str, Any]:
         """Open a gate. Idempotent per (work, task, kind): asking twice for the
         same thing returns the open request rather than stacking gates a human
-        then has to clear one by one."""
+        then has to clear one by one.
+
+        With a `scope`, idempotency is per (work, task, kind, scope digest),
+        and a live APPROVED approval for the same scope is returned with
+        `reused: True` instead of asking again (retry/recovery)."""
         if self.get_run(work_id) is None:
             raise WorkError(f"unknown work run {work_id!r}")
-        existing = self._connection.execute(
-            "SELECT * FROM work_approvals WHERE work_id = ? AND kind = ? "
-            "AND COALESCE(work_task_id,'') = COALESCE(?,'') AND decision = ?",
-            (work_id, kind, work_task_id, APPROVAL_PENDING)).fetchone()
-        if existing:
-            return dict(existing)
+        if scope is None:
+            existing = self._connection.execute(
+                "SELECT * FROM work_approvals WHERE work_id = ? AND kind = ? "
+                "AND COALESCE(work_task_id,'') = COALESCE(?,'') AND decision = ? "
+                "AND scope_digest IS NULL",
+                (work_id, kind, work_task_id, APPROVAL_PENDING)).fetchone()
+            if existing:
+                return dict(existing)
+            return self._insert_approval(work_id, kind=kind, summary=summary,
+                                         requested_by=requested_by,
+                                         work_task_id=work_task_id, detail=detail)
+        digest, canonical = approval_scope_digest(scope)
+        now = _utcnow()
+        for row in self._scoped_rows(work_id, kind, work_task_id, digest):
+            if _approval_live(row, now):
+                self.record_event(work_id, work_task_id=work_task_id, kind="approval_reused",
+                                  summary=f"same scope reused: {row['summary']}",
+                                  detail=f"{row['approval_id']} {digest}", actor=requested_by)
+                return {**dict(row), "reused": True}
+            if row["decision"] == APPROVAL_PENDING:
+                return dict(row)
+        try:
+            return self._insert_approval(work_id, kind=kind, summary=summary,
+                                         requested_by=requested_by, work_task_id=work_task_id,
+                                         detail=detail, scope_digest=digest,
+                                         scope_json=redact_text(canonical))
+        except sqlite3.IntegrityError:
+            # A concurrent identical request won the unique pending index.
+            for row in self._scoped_rows(work_id, kind, work_task_id, digest):
+                if row["decision"] == APPROVAL_PENDING:
+                    return dict(row)
+            raise
+
+    def _insert_approval(self, work_id: str, *, kind: str, summary: str, requested_by: str,
+                         work_task_id: str | None, detail: str | None,
+                         scope_digest: str | None = None,
+                         scope_json: str | None = None) -> dict[str, Any]:
         approval_id = new_id("appr")
         with self._connection:
             self._connection.execute(
                 "INSERT INTO work_approvals (approval_id, work_id, work_task_id, kind, "
-                "summary, detail, requested_by, requested_at) VALUES (?,?,?,?,?,?,?,?)",
+                "summary, detail, requested_by, requested_at, scope_digest, scope_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (approval_id, work_id, work_task_id, kind, summary, detail,
-                 requested_by, _now()))
+                 requested_by, _now(), scope_digest, scope_json))
         self.record_event(work_id, work_task_id=work_task_id, kind="approval_requested",
-                          summary=summary, detail=kind, actor=requested_by)
+                          summary=summary,
+                          detail=kind if scope_digest is None else f"{kind} {scope_digest}",
+                          actor=requested_by)
         return dict(self._connection.execute(
             "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone())
 
+    def _scoped_rows(self, work_id: str, kind: str, work_task_id: str | None,
+                     digest: str | None = None) -> list[sqlite3.Row]:
+        sql = ("SELECT * FROM work_approvals WHERE work_id = ? AND kind = ? "
+               "AND COALESCE(work_task_id,'') = COALESCE(?,'') AND scope_digest IS NOT NULL")
+        args: list[Any] = [work_id, kind, work_task_id]
+        if digest is not None:
+            sql += " AND scope_digest = ?"
+            args.append(digest)
+        return list(self._connection.execute(sql + " ORDER BY requested_at DESC, rowid DESC",
+                                             args))
+
     def decide_approval(self, approval_id: str, *, decision: str, decided_by: str,
-                        note: str | None = None) -> dict[str, Any]:
+                        note: str | None = None, verified_identity: str | None = None,
+                        expires_in_seconds: Any = None) -> dict[str, Any]:
         """Approve or reject. A requester may not decide their own gate.
 
         That rule is enforced here rather than in a caller because it is the
         entire value of the gate: an agent that can approve what it asked for
         has not been gated at all.
+
+        A SCOPED approval is decided only by `verified_identity`, an identity
+        the server itself verified (the dashboard's Cloudflare Access email).
+        The caller-supplied `decided_by` is ignored for it, and without a
+        verified identity the decision fails closed. Every surface calls this
+        one function, so no surface can decide what another may not.
         """
         if decision not in (APPROVAL_APPROVED, APPROVAL_REJECTED):
             raise WorkError(f"decision must be {APPROVAL_APPROVED} or {APPROVAL_REJECTED}")
@@ -586,22 +734,122 @@ class WorkStore:
         if row is None:
             raise WorkError(f"unknown approval {approval_id!r}")
         if row["decision"] != APPROVAL_PENDING:
-            raise WorkError(f"{approval_id} was already {row['decision']}")
+            raise ApprovalRefused("APPROVAL_ALREADY_DECIDED",
+                                  f"{approval_id} was already {row['decision']}")
+        expires_at = None
+        if row["scope_digest"] is not None:
+            if not verified_identity or not str(verified_identity).strip():
+                raise ApprovalRefused(
+                    "OWNER_IDENTITY_UNVERIFIED",
+                    "a scoped approval is decided only by a server-verified owner identity")
+            decided_by = str(verified_identity).strip()
+            if expires_in_seconds not in (None, ""):
+                if isinstance(expires_in_seconds, bool):
+                    raise ApprovalRefused("EXPIRY_INVALID", "expires_in_seconds must be an integer")
+                try:
+                    ttl = int(expires_in_seconds)
+                except (TypeError, ValueError) as exc:
+                    raise ApprovalRefused("EXPIRY_INVALID",
+                                          "expires_in_seconds must be an integer") from exc
+                if ttl <= 0 or ttl > MAX_APPROVAL_TTL_SECONDS:
+                    raise ApprovalRefused(
+                        "EXPIRY_INVALID",
+                        f"expires_in_seconds must be 1..{MAX_APPROVAL_TTL_SECONDS}")
+                expires_at = (_utcnow() + timedelta(seconds=ttl)).isoformat()
         if not decided_by or not str(decided_by).strip():
             raise WorkError("decided_by is required: an approval must name a decider")
         if str(decided_by).strip() == str(row["requested_by"]).strip():
-            raise WorkError(
+            raise ApprovalRefused(
+                "SELF_APPROVAL",
                 f"{decided_by!r} requested this approval and may not also decide it")
         with self._connection:
-            self._connection.execute(
+            changed = self._connection.execute(
                 "UPDATE work_approvals SET decision = ?, decided_by = ?, decided_at = ?, "
-                "decision_note = ? WHERE approval_id = ?",
-                (decision, decided_by, _now(), note, approval_id))
+                "decision_note = ?, expires_at = ? WHERE approval_id = ? AND decision = ?",
+                (decision, decided_by, _now(), note, expires_at, approval_id,
+                 APPROVAL_PENDING)).rowcount
+        if changed != 1:
+            raise ApprovalRefused("APPROVAL_ALREADY_DECIDED",
+                                  f"{approval_id} was decided concurrently")
         self.record_event(row["work_id"], work_task_id=row["work_task_id"],
                           kind="approval_decided", summary=f"{decision}: {row['summary']}",
-                          detail=note, actor=decided_by)
+                          detail=note if row["scope_digest"] is None
+                          else f"{approval_id} {row['scope_digest']} expires_at={expires_at}",
+                          actor=decided_by)
         return dict(self._connection.execute(
             "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone())
+
+    def revoke_approval(self, approval_id: str, *, verified_identity: str | None,
+                        note: str | None = None) -> dict[str, Any]:
+        """Withdraw a scoped APPROVED approval. Owner-only, final, audited.
+        Running work is not killed: the next gate check fails closed."""
+        if not verified_identity or not str(verified_identity).strip():
+            raise ApprovalRefused("OWNER_IDENTITY_UNVERIFIED",
+                                  "revocation needs a server-verified owner identity")
+        row = self._connection.execute(
+            "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+        if row is None:
+            raise ApprovalRefused("UNKNOWN_APPROVAL", f"unknown approval {approval_id!r}")
+        if row["scope_digest"] is None or row["decision"] != APPROVAL_APPROVED:
+            raise ApprovalRefused("NOT_REVOCABLE",
+                                  "only an APPROVED scoped approval can be revoked")
+        actor = str(verified_identity).strip()
+        with self._connection:
+            changed = self._connection.execute(
+                "UPDATE work_approvals SET revoked_at = ?, revoked_by = ?, revoke_note = ? "
+                "WHERE approval_id = ? AND revoked_at IS NULL",
+                (_now(), actor, note, approval_id)).rowcount
+        if changed != 1:
+            raise ApprovalRefused("ALREADY_REVOKED", f"{approval_id} was already revoked")
+        self.record_event(row["work_id"], work_task_id=row["work_task_id"],
+                          kind="approval_revoked", summary=f"REVOKED: {row['summary']}",
+                          detail=f"{approval_id} {row['scope_digest']}", actor=actor)
+        return dict(self._connection.execute(
+            "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone())
+
+    def authorize(self, work_id: str, *, kind: str, scope: dict[str, Any],
+                  work_task_id: str | None = None, actor: str | None = None) -> dict[str, Any]:
+        """The single pre-action gate: PASS / HOLD / FAIL for exactly this scope.
+
+        PASS  a live owner approval with the same scope digest exists.
+        HOLD  the same scope is waiting for the owner (APPROVAL_PENDING).
+        FAIL  APPROVAL_REQUIRED, SCOPE_NOT_APPROVED (scope changed/escalated),
+              APPROVAL_EXPIRED, APPROVAL_REVOKED, APPROVAL_REJECTED,
+              UNKNOWN_WORK or SCOPE_INVALID. Every check is a work event."""
+        try:
+            digest, _canonical = approval_scope_digest(scope)
+        except ApprovalRefused as exc:
+            return {"verdict": "FAIL", "code": exc.code, "detail": str(exc)}
+        if self.get_run(work_id) is None:
+            return {"verdict": "FAIL", "code": "UNKNOWN_WORK", "work_id": work_id}
+        now = _utcnow()
+        same = self._scoped_rows(work_id, kind, work_task_id, digest)
+        verdict, code, chosen = "FAIL", "APPROVAL_REQUIRED", None
+        live = [r for r in same if _approval_live(r, now)]
+        if live:
+            verdict, code, chosen = "PASS", None, live[0]
+        elif any(r["decision"] == APPROVAL_PENDING for r in same):
+            verdict, code = "HOLD", "APPROVAL_PENDING"
+            chosen = next(r for r in same if r["decision"] == APPROVAL_PENDING)
+        elif same:
+            chosen = same[0]
+            if chosen["decision"] == APPROVAL_REJECTED:
+                code = "APPROVAL_REJECTED"
+            elif chosen["revoked_at"]:
+                code = "APPROVAL_REVOKED"
+            else:
+                code = "APPROVAL_EXPIRED"
+        elif self._scoped_rows(work_id, kind, work_task_id):
+            code = "SCOPE_NOT_APPROVED"
+        result: dict[str, Any] = {"verdict": verdict, "code": code, "work_id": work_id,
+                                  "kind": kind, "scope_digest": digest,
+                                  "approval_id": chosen["approval_id"] if chosen else None}
+        if chosen is not None:
+            result.update(decided_by=chosen["decided_by"], expires_at=chosen["expires_at"])
+        self.record_event(work_id, work_task_id=work_task_id, kind="approval_checked",
+                          summary=f"{verdict}:{code or 'OK'} {kind}",
+                          detail=f"{result['approval_id']} {digest}", actor=actor)
+        return result
 
     def approvals_for(self, work_id: str, *, pending_only: bool = False) -> list[dict[str, Any]]:
         sql = "SELECT * FROM work_approvals WHERE work_id = ?"

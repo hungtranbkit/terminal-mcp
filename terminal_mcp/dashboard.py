@@ -14902,10 +14902,31 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
             return blocked
         body = await _json_body(request)
         decided_by = (identity.email if identity else None) or "dashboard:unverified"
+        # Only a Cloudflare-Access-verified email may decide a SCOPED approval.
+        verified = identity.email if identity else None
         result = await anyio.to_thread.run_sync(lambda: _work_service().decide_approval(
             str(body.get("approval_id") or ""),
             decision=str(body.get("decision") or "APPROVED").upper(),
-            decided_by=decided_by, note=body.get("note")))
+            decided_by=decided_by, note=body.get("note"),
+            verified_identity=verified,
+            expires_in_seconds=body.get("expires_in_seconds")))
+        return JSONResponse(result, status_code=200 if "error" not in result else 400,
+                            headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/work/revoke", methods=["POST"],
+                         include_in_schema=False)
+    async def dashboard_work_revoke(request: Request) -> JSONResponse:
+        """Revoke a scoped approval. Owner-only: the VERIFIED Access identity;
+        without one this fails closed. Nothing running is killed -- the next
+        gate check (work_authorize) returns APPROVAL_REVOKED."""
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        body = await _json_body(request)
+        result = await anyio.to_thread.run_sync(lambda: _work_service().revoke_approval(
+            str(body.get("approval_id") or ""),
+            verified_identity=identity.email if identity else None,
+            note=body.get("note")))
         return JSONResponse(result, status_code=200 if "error" not in result else 400,
                             headers={"Cache-Control": "no-store"})
 
