@@ -19,12 +19,15 @@ from terminal_mcp.node_client import NodeClientError
 from terminal_mcp.node_registry import NodeRegistry
 from terminal_mcp.session_ownership import ACTIVE, KILLED, MISSING, SessionOwnershipStore
 
-from tests.test_controller import FakeNodeClient, _controller, _heartbeat_local, _register_fake_remote
+from tests.test_controller import (
+    VolumeQualifiedFakeNodeClient, _controller, _heartbeat_local, _register_fake_remote,
+)
 
 
-class RemoteNode(FakeNodeClient):
+class RemoteNode(VolumeQualifiedFakeNodeClient):
     """A node whose tmux instances have identities, that can delete, and whose
-    listing can be made to fail independently of routed calls."""
+    listing can be made to fail independently of routed calls.  It speaks the
+    current node-agent contract (#142 fresh cwd + statvfs admission evidence)."""
 
     def __init__(self) -> None:
         super().__init__({})
@@ -238,3 +241,21 @@ def test_node_agent_restart_with_tmux_surviving_stays_routable(tmp_path):
     _expire_cache(controller)
     resolved = controller.resolve_session("canary-a")
     assert resolved["node_id"] == "dell-linux" and "stale_location" not in resolved
+
+
+def test_refused_admission_records_no_ownership(tmp_path):
+    """An old agent (no /v1/resolve-cwd) is refused before create, and the
+    refusal must not leave a durable owner row behind."""
+    controller, _service = _controller(tmp_path)
+    _heartbeat_local(controller)
+
+    class OldAgent(RemoteNode):
+        def resolve_cwd(self, cwd=None):
+            raise NodeClientError("GET /v1/resolve-cwd -> HTTP 404", http_status=404)
+
+    old = OldAgent()
+    _register_fake_remote(controller, "old-agent", old)
+    result = controller.terminal_create_session("canary-old", node="old-agent")
+    assert result["error"] == "TARGET_VOLUME_UNVERIFIED"
+    assert "canary-old" not in old._sessions
+    assert controller.ownership.get("canary-old", "old-agent") is None

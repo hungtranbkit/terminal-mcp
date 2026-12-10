@@ -104,6 +104,22 @@ class FakeNodeClient:
     def input_context(self, *a, **k):
         return {}
 
+    # Current node-agent contract (#142): create is admitted only after a fresh
+    # cwd resolution and statvfs evidence for the target volume.  Older agents
+    # without these endpoints stay refused (see the *_old_agent_* test below).
+    def resolve_cwd(self, cwd=None) -> dict[str, Any]:
+        self.calls.append(("resolve_cwd", cwd or ""))
+        if self.broken:
+            raise NodeClientError("simulated transport failure")
+        return {"resolved": True, "cwd": cwd or "/tmp"}
+
+    def repo_evidence(self, cwd) -> dict[str, Any]:
+        self.calls.append(("repo_evidence", cwd))
+        if self.broken:
+            raise NodeClientError("simulated transport failure")
+        return {"cwd": cwd, "exists": True, "readable": True, "device": 1,
+                "statvfs_free_bytes": 2 * 1024**3, "statvfs_free_inodes": 100_000}
+
     def create_session(self, name, agent_type="shell", cwd=None, *, initial_prompt=None,
                        grant_mode="none", binding=None, requested_by=None,
                        show_on_desktop=False) -> dict[str, Any]:
@@ -530,3 +546,28 @@ def test_session_input_routes_to_remote_node(tmp_path):
     assert r.status_code == 200, r.text
     assert r.json()["sent"] is True
     assert ("send_text", "remote-only-3") in remote.calls
+
+
+def test_create_on_old_agent_without_admission_evidence_is_refused(tmp_path):
+    """#142 stays fail-closed through the dashboard: an agent without
+    /v1/resolve-cwd (HTTP 404) or without statvfs evidence is never sent a
+    create, even when it is online and explicitly selected."""
+    client, controller, _service = _client(tmp_path)
+    _heartbeat_local(controller)
+
+    class OldAgent(FakeNodeClient):
+        def resolve_cwd(self, cwd=None):
+            self.calls.append(("resolve_cwd", cwd or ""))
+            raise NodeClientError("GET /v1/resolve-cwd -> HTTP 404", http_status=404)
+
+    class NoStatvfs(FakeNodeClient):
+        def repo_evidence(self, cwd):
+            self.calls.append(("repo_evidence", cwd))
+            return {"cwd": cwd, "exists": True, "readable": True, "device": 1}
+
+    for node_id, fake in (("old-agent", OldAgent()), ("no-statvfs", NoStatvfs())):
+        _register_fake_remote(controller, node_id, fake)
+        r = client.post("/dashboard/api/session/create",
+                        json={"name": f"mn-{node_id}", "agent_type": "shell", "node": node_id})
+        assert r.json().get("error") == "TARGET_VOLUME_UNVERIFIED", (node_id, r.text)
+        assert not any(call[0] == "create_session" for call in fake.calls), node_id

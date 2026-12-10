@@ -1891,6 +1891,17 @@ class ControllerService:
                         target_volume = client.repo_evidence(effective_cwd)
                 except Exception as exc:
                     reason = type(exc).__name__
+                    if isinstance(exc, NodeClientError) and getattr(exc, "http_status", None) is None:
+                        # A transport failure is a reachability fact, not a volume
+                        # answer: feed it to node health exactly like the create
+                        # call below does, so the next list_nodes agrees with what
+                        # this create just saw (2026-10-06 flapping regression).
+                        # HTTP-level answers (old agent 404, bad evidence) are the
+                        # agent responding and stay TARGET_VOLUME_UNVERIFIED.
+                        self._note_transport_failure(node_id, client, exc)
+                        if node != "auto":
+                            return {"error": "NODE_UNREACHABLE", "node_id": node_id, "detail": str(exc),
+                                    "stage": "target_volume_admission"}
             valid_probe = (
                 effective_cwd is not None
                 and isinstance(target_volume, dict)

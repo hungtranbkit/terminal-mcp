@@ -24,7 +24,16 @@ from terminal_mcp.lease import ResourceLockStore
 from terminal_mcp.node_client import NodeClientError
 from terminal_mcp.node_health import NodeHealthService
 from terminal_mcp.node_registry import NodeRegistry
-from tests.test_node_health import METRICS
+from terminal_mcp.host_metrics import NodeMetrics
+
+# A real node agent's heartbeat always carries host capacity (#142 admission
+# fails closed without disk_free_bytes); the all-None METRICS of
+# test_node_health models a status-only sample, not a schedulable node.
+METRICS = NodeMetrics(cpu_percent=5.0, load1=0.1, load5=0.1, load15=0.1, cpu_count=4,
+                      ram_total_bytes=8_000_000_000, ram_used_bytes=1_000_000_000, ram_percent=12.5,
+                      swap_total_bytes=0, swap_used_bytes=0, swap_percent=0.0,
+                      disk_total_bytes=100_000_000_000, disk_used_bytes=1_000_000_000,
+                      disk_free_bytes=99_000_000_000, disk_percent=1.0)
 
 
 class RemoteAgent:
@@ -52,6 +61,15 @@ class RemoteAgent:
     def list_sessions(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         self._check()
         return {"sessions": [{"name": name, **row} for name, row in self.sessions.items()]}
+
+    def resolve_cwd(self, cwd: str | None = None) -> dict[str, Any]:
+        self._check()
+        return {"resolved": True, "cwd": cwd or "/home/agent"}
+
+    def repo_evidence(self, cwd: str) -> dict[str, Any]:
+        self._check()
+        return {"cwd": cwd, "exists": True, "readable": True, "device": 1,
+                "statvfs_free_bytes": 2 * 1024**3, "statvfs_free_inodes": 100_000}
 
     def create_session(self, name: str, agent_type: str = "shell", cwd: str | None = None, **_kw) -> dict[str, Any]:
         self._check()
@@ -204,3 +222,53 @@ def test_http_level_agent_error_does_not_degrade_node(tmp_path):
     assert controller.terminal_create_session("s-409", node="m910")["error"] == "NODE_UNREACHABLE"
     # The agent answered; reachability evidence is unchanged.
     assert _listed(controller, "m910").status == "online"
+
+
+# -- #142 admission probe vs reachability (R7 follow-up) -------------------------
+# The fresh target-volume probe runs BEFORE create. A transport failure there is
+# the same reachability fact create itself would have hit: it must be reported as
+# NODE_UNREACHABLE and recorded, so list_nodes stops advertising the node. An
+# HTTP-level answer is the agent responding and stays a volume refusal.
+
+def test_admission_probe_transport_failure_is_unreachable_and_recorded(tmp_path):
+    registry, controller, agents = _setup(tmp_path)
+    assert _listed(controller, "m910").status == "online"
+    agents["m910"].reachable = False  # host stalls; heartbeat row still fresh
+    result = controller.terminal_create_session("probe-stall", node="m910")
+    assert result["error"] == "NODE_UNREACHABLE", result
+    assert result["stage"] == "target_volume_admission"
+    assert "probe-stall" not in agents["m910"].sessions  # nothing created
+    assert _listed(controller, "m910").status != "online"
+
+
+def test_admission_probe_http_answer_stays_volume_refusal_and_node_online(tmp_path):
+    registry, controller, agents = _setup(tmp_path)
+
+    def old_agent_resolve(cwd=None):
+        raise NodeClientError("GET /v1/resolve-cwd -> HTTP 404", http_status=404)
+
+    agents["m910"].resolve_cwd = old_agent_resolve
+    result = controller.terminal_create_session("probe-old", node="m910")
+    assert result["error"] == "TARGET_VOLUME_UNVERIFIED" and result["detail"] == "NodeClientError", result
+    assert "probe-old" not in agents["m910"].sessions
+    assert _listed(controller, "m910").status == "online"  # the agent answered
+
+
+def test_auto_placement_skips_node_whose_admission_probe_cannot_reach_it(tmp_path):
+    registry, controller, agents = _setup(tmp_path, node_ids=("m910", "dell-linux"))
+    agents["m910"].reachable = False
+    seen = []
+    for i in range(4):
+        result = controller.terminal_create_session(f"probe-auto-{i}", node="auto")
+        assert result.get("error") is None, result
+        seen.append(result["node_id"])
+    assert "m910" not in seen and not agents["m910"].sessions
+
+
+def test_heartbeat_without_disk_evidence_is_not_schedulable(tmp_path):
+    registry, controller, agents = _setup(tmp_path)
+    registry.heartbeat("m910", metrics=NodeMetrics(*([None] * 15)), tmux_session_count=0, agent_counts={},
+                       agent_types=("shell",), agent_version="test", labels=(), now=_now())
+    result = controller.terminal_create_session("probe-nodisk", node="m910")
+    assert result["error"] == "NODE_NOT_ELIGIBLE" and "disk_free_bytes unknown" in result["reason"], result
+    assert "probe-nodisk" not in agents["m910"].sessions
