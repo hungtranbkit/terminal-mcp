@@ -214,6 +214,10 @@ def _newest(rows: Sequence[Any]) -> tuple[Any, bool]:
             stamped.append((datetime.fromisoformat(row["requested_at"]), row))
         except (TypeError, ValueError):
             return rows[0], True
+    if len({stamp.tzinfo is None for stamp, _row in stamped}) > 1:
+        # Timezone-aware and naive stamps cannot be ordered against each
+        # other without guessing a zone: the history is ambiguous -> HOLD.
+        return rows[0], True
     stamped.sort(key=lambda pair: pair[0], reverse=True)
     if len(stamped) > 1 and stamped[0][0] == stamped[1][0]:
         return stamped[0][1], True

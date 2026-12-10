@@ -135,12 +135,16 @@ class WorkCoordinatorLoop:
             evidence = None  # unknown: no lane is eligible this tick
             result["errors"].append(f"evidence:{type(exc).__name__}")
 
+        runs_unknown = False
         try:
             runs = self.service.store.list_runs(include_terminal=False,
                                                 limit=self._config.max_runs_per_tick)
         except Exception as exc:  # noqa: BLE001
             result["errors"].append(f"list_runs:{type(exc).__name__}")
             runs = []
+            # No run was advanced or contract-checked this tick: every lane is
+            # unknown, so none may be enabled (fail closed).
+            runs_unknown = True
 
         reports: dict[str, dict[str, Any]] = {}
         failed_lanes: set[str] = set()
@@ -167,7 +171,7 @@ class WorkCoordinatorLoop:
         for lane, work_ids in lanes.items():
             try:
                 self._decide_lane(lane, work_ids, active, evidence,
-                                  lane in failed_lanes, reports, result)
+                                  runs_unknown or lane in failed_lanes, reports, result)
             except Exception as exc:  # noqa: BLE001 -- fail closed
                 result["errors"].append(f"lane:{lane}:{type(exc).__name__}")
                 _LOGGER.exception("work coordinator: lane %s decision failed", lane)
@@ -289,6 +293,9 @@ class WorkCoordinatorLoop:
         never enables; it still attempts to disable."""
         queue = getattr(self.service, "queue", None)
         if queue is None or not lane:
+            if queue is None and lane and not enabled:
+                # A required disable that cannot even be attempted is unconfirmed.
+                self._toggle_failed(lane, enabled, "NO_QUEUE", work_ids, result)
             return False
         if enabled and not is_work_session(lane):
             _LOGGER.error("work coordinator: refusing to auto-enable dispatch on %r, "
@@ -303,11 +310,15 @@ class WorkCoordinatorLoop:
             current = queue.status(lane)
         except Exception as exc:  # noqa: BLE001
             current = {"error": f"STATUS_{type(exc).__name__}"}
-        if not isinstance(current, dict) or current.get("error"):
+        known = current.get("auto_dispatch_enabled") \
+            if isinstance(current, dict) and not current.get("error") else None
+        if not isinstance(known, bool):
+            # Unknown current state (error, or no boolean flag): never enable;
+            # a disable is still attempted and must be confirmed by readback.
             if enabled:
                 self._toggle_failed(lane, enabled, "STATUS_UNKNOWN", work_ids, result)
                 return False
-        elif bool(current.get("auto_dispatch_enabled")) == enabled:
+        elif known == enabled:
             return False
         try:
             response = setter(lane, enabled)
@@ -326,8 +337,9 @@ class WorkCoordinatorLoop:
             self._toggle_failed(lane, enabled, f"READBACK_{type(exc).__name__}", work_ids,
                                 result)
             return False
-        if not isinstance(readback, dict) or readback.get("error") \
-                or bool(readback.get("auto_dispatch_enabled")) != enabled:
+        confirmed = readback.get("auto_dispatch_enabled") \
+            if isinstance(readback, dict) and not readback.get("error") else None
+        if not isinstance(confirmed, bool) or confirmed != enabled:
             self._toggle_failed(lane, enabled, "READBACK_MISMATCH", work_ids, result)
             return False
         for work_id in work_ids:
