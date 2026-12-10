@@ -152,6 +152,7 @@ GROUPS.setdefault('work_ui', []).extend(['dispatch_settings_dashboard.py', 'nova
 GROUPS['direct_tasks'] = ['direct_contract.py', 'direct_task.py', 'shell_dispatch.py',
                          'task_labels.py', 'task_lookup.py']
 GROUPS['headless'] = ['headless.py', 'headless_cleanup.py']
+GROUPS['admin_inbox'] = ['dot_attention.py']
 GROUPS['queue'].append('queue_policy.py')
 GROUPS['session_ops'].append('session_admission.py')
 GROUPS['session_registry'].append('session_reconciler.py')
