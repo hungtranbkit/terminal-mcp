@@ -117,6 +117,17 @@ class QueueConfig:
     # be able to make the first without silently also making the second.
     drain_enabled: bool = False
     drain_batch_size: int = 25
+    # Canary (dt_130bfb6885624c56, OFF by default): when the one-task
+    # follower (queue_task_follower.py) gives up at its TTL while the task is
+    # still active, record a durable FOLLOWER_TTL_EXPIRED queue event instead
+    # of only dropping the thread. Evidence only: it changes no task status,
+    # dispatches nothing and claims no other task.
+    follower_expiry_evidence: bool = False
+    # With follower_expiry_evidence ON only: how many times, per task, the
+    # follower may automatically re-follow a confirmed-dispatched task
+    # (RUNNING/VERIFYING) whose typed cause can clear by waiting
+    # (follower_recovery.py). Observation only, never a dispatch. 0..5.
+    follower_max_refollows: int = 2
     # Optional project-level continuation bridge. Rules are explicit,
     # OFF by default, and still depend on the queue's per-lane opt-in.
     project_dispatch_rules: tuple[ProjectDispatchRule, ...] = ()
@@ -2307,6 +2318,13 @@ def _load_queue_config(queue_raw: object) -> QueueConfig:
     drain_enabled = queue_raw.get("drain_enabled", QueueConfig.drain_enabled)
     if not isinstance(drain_enabled, bool):
         raise ValueError("queue.drain_enabled must be a boolean")
+    follower_expiry_evidence = queue_raw.get("follower_expiry_evidence", QueueConfig.follower_expiry_evidence)
+    if not isinstance(follower_expiry_evidence, bool):
+        raise ValueError("queue.follower_expiry_evidence must be a boolean")
+    follower_max_refollows = queue_raw.get("follower_max_refollows", QueueConfig.follower_max_refollows)
+    if (isinstance(follower_max_refollows, bool) or not isinstance(follower_max_refollows, int)
+            or not 0 <= follower_max_refollows <= 5):
+        raise ValueError("queue.follower_max_refollows must be an integer from 0 to 5")
 
     raw_rules = queue_raw.get("project_dispatch_rules", [])
     if not isinstance(raw_rules, list):
@@ -2351,6 +2369,8 @@ def _load_queue_config(queue_raw: object) -> QueueConfig:
         poll_interval_seconds=poll_interval,
         drain_enabled=drain_enabled,
         drain_batch_size=drain_batch_size,
+        follower_expiry_evidence=follower_expiry_evidence,
+        follower_max_refollows=follower_max_refollows,
         project_feeds=tuple(feeds),
         project_dispatch_rules=tuple(rules),
     )

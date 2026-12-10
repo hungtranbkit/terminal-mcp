@@ -366,6 +366,18 @@ class HarnessRunOwnsTask(RuntimeError):
             f"same run, or harness_cancel first if the attempt really should end.")
 
 
+def _follower_diagnosis_key(status: Any, cause: Any, checkpoint: Any) -> str:
+    """Equivalence key for follower-expiry diagnoses (terminal-mcp#169, Codex P2).
+
+    Two diagnoses are equivalent when the task status, typed cause, observed
+    state, error code, node and auth pattern all match. The tail hash and the
+    TTL are left out: scrollback moves on every probe without changing what an
+    operator has to do."""
+    cp = checkpoint if isinstance(checkpoint, dict) else {}
+    return json.dumps([status, cause or None, cp.get("observed_state"), cp.get("observed_error"),
+                       cp.get("node_id"), cp.get("auth_pattern")], separators=(",", ":"))
+
+
 class InvalidTransitionError(ValueError):
     """Raised by transition_task when (from_status -> to_status) is not
     in VALID_TRANSITIONS -- e.g. COMPLETED -> RUNNING, or QUEUED ->
@@ -2659,7 +2671,8 @@ class QueueStore:
 
     # -- Phase 2: atomic claim + Coordinator Agent gate + reconciliation ---
 
-    def claim_next_task(self, session: str, *, claimed_by: str, lease_seconds: float = 300.0) -> QueueTask | None:
+    def claim_next_task(self, session: str, *, claimed_by: str, lease_seconds: float = 300.0,
+                        for_task_id: str | None = None) -> QueueTask | None:
         """The ONLY entry point queue_engine.py uses to pick up a new
         task -- QUEUED -> PRECHECK, atomically. Fixes a real Phase 1
         design gap found during this Phase 2's own safety audit (item:
@@ -2683,6 +2696,17 @@ class QueueStore:
         try:
             connection.execute("BEGIN IMMEDIATE")
             task = self._next_dispatchable_locked(connection, session)
+            # `for_task_id` (terminal-mcp#169 residual): a follower claims on
+            # behalf of ONE task, and only while that task is still QUEUED in
+            # this lane -- then the claimed task is it or one that must run
+            # before it. Decided under the same write lock as the claim, so a
+            # task that settled meanwhile can never make it claim the next one.
+            if task is not None and for_task_id is not None:
+                waiting = connection.execute(
+                    "SELECT 1 FROM queue_tasks WHERE id = ? AND session = ? AND status = ?",
+                    (for_task_id, session, QUEUED)).fetchone()
+                if waiting is None:
+                    task = None
             if task is None:
                 connection.rollback()
                 self._discard_events()
@@ -4276,6 +4300,82 @@ class QueueStore:
         with self._connection() as connection:
             self._record_event_locked(connection, session=session, task_id=task_id, event_type=event_type,
                                       reason=reason, metadata=metadata)
+
+    def record_follower_expiry(self, task_id: str, *, session: str, ttl_seconds: float,
+                               settled_statuses: tuple[str, ...],
+                               diagnosis: dict[str, Any] | None = None,
+                               max_refollows: int = 0) -> dict[str, Any]:
+        """Atomically record the follower-expiry outcome for ONE task, or nothing.
+
+        The status check, the durable re-follow count and the insert share one
+        `BEGIN IMMEDIATE` transaction on the task row (the source of truth):
+        - settled since the last poll: nothing is written;
+        - (follower_recovery) a confirmed-dispatched task (RUNNING/VERIFYING)
+          whose typed cause can clear by waiting, with fewer than
+          `max_refollows` prior re-follows: one `FOLLOWER_RECOVERY_REFOLLOW`
+          event, and the caller may tick it again (observation only);
+        - otherwise one `FOLLOWER_TTL_EXPIRED` typed blocker carrying the cause,
+          checkpoint and required admin action (deduplicated while it is the
+          task's newest event).
+        Evidence only -- no status, claim or lane column is touched.
+        """
+        from .follower_recovery import ADMIN_ACTIONS, REFOLLOW_CAUSES, REFOLLOW_STATUSES
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT status FROM queue_tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return {"recorded": False, "reason": "TASK_NOT_FOUND"}
+            status = row["status"]
+            if status in settled_statuses:
+                return {"recorded": False, "reason": "SETTLED", "status": status}
+            diagnosis = dict(diagnosis or {})
+            cause = diagnosis.get("cause") or "UNDIAGNOSED"
+            if status == "DISPATCH_UNCERTAIN":
+                cause = "DISPATCH_UNCERTAIN"  # the row wins over a stale observation
+            used = connection.execute(
+                "SELECT COUNT(*) AS n FROM queue_events WHERE task_id = ? AND event_type = ?",
+                (task_id, "FOLLOWER_RECOVERY_REFOLLOW")).fetchone()["n"]
+            limit = max(0, int(max_refollows))
+            if cause in REFOLLOW_CAUSES and status in REFOLLOW_STATUSES and used < limit:
+                self._record_event_locked(
+                    connection, session=session, task_id=task_id, event_type="FOLLOWER_RECOVERY_REFOLLOW",
+                    reason=f"bounded re-follow {used + 1}/{limit} after {ttl_seconds:.0f}s: {cause}",
+                    metadata={"cause": cause, "attempt": used + 1, "max_refollows": limit,
+                              "status_at_expiry": status, "ttl_seconds": ttl_seconds,
+                              "checkpoint": diagnosis.get("checkpoint")})
+                return {"recorded": True, "refollow": True, "attempt": used + 1, "status": status,
+                        "cause": cause}
+            action, guidance = ADMIN_ACTIONS.get(cause, (None, None))
+            key = _follower_diagnosis_key(status, diagnosis and cause, diagnosis.get("checkpoint"))
+            last = connection.execute(
+                "SELECT event_type, metadata FROM queue_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                (task_id,)).fetchone()
+            changed_from = None
+            if last is not None and last["event_type"] == "FOLLOWER_TTL_EXPIRED":
+                # Codex #169 P2: only an EQUIVALENT diagnosis is a duplicate. A
+                # changed cause, status, node, error code or auth pattern is new
+                # evidence and becomes the task's newest typed blocker.
+                previous = _parse_json_object(last["metadata"])
+                if previous.get("diagnosis_key", _follower_diagnosis_key(
+                        previous.get("status_at_expiry"), previous.get("blocker"),
+                        previous.get("checkpoint"))) == key:
+                    return {"recorded": False, "reason": "DUPLICATE", "status": status}
+                changed_from = previous.get("blocker")
+            self._record_event_locked(
+                connection, session=session, task_id=task_id, event_type="FOLLOWER_TTL_EXPIRED",
+                reason=(f"server-side follower stopped after {ttl_seconds:.0f}s; task still {status}"
+                        + (f"; blocker {cause}" if diagnosis else "")),
+                metadata={"status_at_expiry": status, "ttl_seconds": ttl_seconds, "diagnosis_key": key,
+                          **({"blocker_changed_from": changed_from} if last is not None
+                             and last["event_type"] == "FOLLOWER_TTL_EXPIRED" else {}),
+                          **({"blocker": cause, "admin_action": action, "guidance": guidance,
+                              "approval_required": True, "auto_retry": False,
+                              "refollows_used": used, "max_refollows": limit,
+                              "checkpoint": diagnosis.get("checkpoint")} if diagnosis else {})})
+            return {"recorded": True, "status": status,
+                    **({"refollow": False, "blocker": cause, "admin_action": action,
+                        "changed_from": changed_from} if diagnosis else {})}
 
     def list_events(self, session: str, limit: int = 50) -> list[dict[str, Any]]:
         with self._connection() as connection:

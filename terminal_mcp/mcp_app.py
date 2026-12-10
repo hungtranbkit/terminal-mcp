@@ -53,7 +53,8 @@ from .pm_summary import (
     emergency_resume_all_lanes, emergency_stop_all_lanes, generate_summary,
 )
 from .queue_engine import QueueEngine
-from .queue_task_follower import StartedTaskFollower
+from .follower_recovery import make_diagnose
+from .queue_task_follower import StartedTaskFollower, follower_expiry_recorder
 from .request_governor import RequestGovernor
 from .queue_event_drain import QueueEventDrain
 from .project_dispatch_bridge import ProjectDispatchBridge
@@ -529,6 +530,19 @@ def build_mcp(service: TerminalService | None = None,
         lambda session: queue_engine.tick(session),
         queue.task_status,
         poll_interval_seconds=terminal.config.queue.poll_interval_seconds,
+        on_expired=(follower_expiry_recorder(
+                        queue.store,
+                        diagnose=make_diagnose(
+                            lambda session: (controller.terminal_status_bounded(session, 8)
+                                             if hasattr(controller, "terminal_status_bounded")
+                                             else controller.terminal_status(session)),
+                            lambda session: controller.terminal_tail(session, 40)),
+                        max_refollows=getattr(terminal.config.queue, "follower_max_refollows", 0))
+                    if getattr(terminal.config.queue, "follower_expiry_evidence", False) else None),
+        # Re-follow windows observe ONE task and never tick the lane (#169 P1).
+        observe=lambda session, task_id: queue_engine.observe_task(session, task_id),
+        # The first window ticks ONE task, never the lane (#169 residual).
+        tick_task=lambda session, task_id: queue_engine.tick_task(session, task_id),
     )
     queue.started_task_follower = _started_task_follower
     queue.engine = queue.engine or queue_engine
