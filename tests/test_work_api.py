@@ -121,8 +121,12 @@ def test_the_work_tools_cover_create_read_enqueue_gate_and_control(wired):
     approval_id = gate["approval"]["approval_id"]
     refused = _tool(server, "work_approve")(approval_id, "agent:worker")
     assert refused["error"] == "APPROVAL_REFUSED"
-    ok = _tool(server, "work_approve")(approval_id, "human:hung")
-    assert ok["approval"]["decision"] == "APPROVED"
+    # Owner Decision A (G3): the pending gate holds the lane, so an unverified
+    # MCP APPROVED is refused; a REJECTED still decides over MCP.
+    held = _tool(server, "work_approve")(approval_id, "human:hung")
+    assert held["code"] == "OWNER_AUTHORITY_REQUIRED"
+    ok = _tool(server, "work_approve")(approval_id, "human:hung", "REJECTED")
+    assert ok["approval"]["decision"] == "REJECTED"
 
     assert _tool(server, "work_control")(work_id, "pause")["work"]["state"] == ws.PAUSED
 

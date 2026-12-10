@@ -36,6 +36,7 @@ import json
 import os
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -86,6 +87,30 @@ APPROVAL_PENDING = "PENDING"
 APPROVAL_APPROVED = "APPROVED"
 APPROVAL_REJECTED = "REJECTED"
 APPROVAL_EXPIRED = "EXPIRED"
+
+# -- Approval Gate Invariant V1.1 ---------------------------------------------
+# A run's gates aggregate to one verdict, FAIL > HOLD > PASS, read from the
+# records (never from the order decisions arrived in).
+GATE_PASS, GATE_HOLD, GATE_FAIL = "PASS", "HOLD", "FAIL"
+_GATE_RANK = {GATE_PASS: 0, GATE_HOLD: 1, GATE_FAIL: 2}
+# Entering one of these is a RELEASE: the coordinator may hand the run work.
+# It needs the run's gate aggregate to be PASS -- also as a no-op release.
+# Stop transitions (PAUSED, BLOCKED, FAILED, CANCELLED, WAITING_APPROVAL) are
+# never gated: refusing to stop is worse than refusing to start.
+RELEASE_STATES = frozenset({READY, RUNNING, VERIFYING, COMPLETE})
+# A pending gate on a run in one of these holds its lane's dispatch, so an
+# APPROVED that would lift it needs owner authority (service surfaces).
+# DRAFT/PLANNING keep the old decision contract, but such a decision carries
+# no owner token and never counts as PASS.
+OWNER_RELEASE_STATES = frozenset({READY, RUNNING, VERIFYING, WAITING_APPROVAL,
+                                  PAUSED, BLOCKED, FAILED})
+# Reserved provenance token of a legacy decision. Written ONLY by
+# decide_approval, in the same transaction as the decision, after the
+# server-verified identity passed the configured owner policy. A caller note
+# follows the token and cannot take its place; nothing is backfilled.
+LEGACY_OWNER_TOKEN = "legacy-owner"
+# How long a guarded write waits for another writer's lock.
+GUARD_BUSY_TIMEOUT_SECONDS = 30.0
 
 
 class WorkError(ValueError):
@@ -166,6 +191,33 @@ def _approval_live(row: Any, now: datetime) -> bool:
     if row["decision"] != APPROVAL_APPROVED or row["revoked_at"]:
         return False
     return not row["expires_at"] or datetime.fromisoformat(row["expires_at"]) > now
+
+
+def _gate_key(row: Any) -> tuple[Any, ...]:
+    """GateKey: (work_id, work_task_id, kind, scope_digest); scope_digest is
+    NULL for a legacy gate, so a legacy and a scoped gate never share a key."""
+    return (row["work_id"], row["work_task_id"] or "", row["kind"], row["scope_digest"])
+
+
+def _newest(rows: Sequence[Any]) -> tuple[Any, bool]:
+    """(newest row, ambiguous) of ONE GateKey's rows -- the single selector
+    request_approval, authorize and the run aggregate all use.
+
+    `requested_at` is the only recorded chronology. When it is missing,
+    unreadable, or the two newest rows share it, the history cannot be
+    ordered and the caller must HOLD rather than guess."""
+    if not rows:
+        return None, False
+    stamped = []
+    for row in rows:
+        try:
+            stamped.append((datetime.fromisoformat(row["requested_at"]), row))
+        except (TypeError, ValueError):
+            return rows[0], True
+    stamped.sort(key=lambda pair: pair[0], reverse=True)
+    if len(stamped) > 1 and stamped[0][0] == stamped[1][0]:
+        return stamped[0][1], True
+    return stamped[0][1], False
 
 
 def _add_approval_scope(connection: sqlite3.Connection) -> None:
@@ -470,6 +522,63 @@ class WorkStore:
 
     # -- runs ----------------------------------------------------------------
 
+    @contextmanager
+    def _guarded(self) -> Iterable[sqlite3.Connection]:
+        """One short-lived write transaction on its own connection to the
+        same database (F04).
+
+        BEGIN IMMEDIATE takes the write lock first, so every run and gate
+        read made inside sees the latest committed state and no other writer
+        can commit in between. Helpers called inside get THIS connection and
+        never commit; any exception rolls the whole unit back explicitly."""
+        conn = sqlite3.connect(str(self.path), timeout=GUARD_BUSY_TIMEOUT_SECONDS,
+                               isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _read_run(conn: sqlite3.Connection, work_id: str) -> WorkRun | None:
+        row = conn.execute("SELECT * FROM work_runs WHERE work_id = ?", (work_id,)).fetchone()
+        return _row_to_run(row) if row else None
+
+    def active_runs(self, *, lane: str | None = None) -> list[WorkRun]:
+        """Every non-terminal run, optionally on one lane. Deliberately NOT
+        paged: a safety veto has to see all of them (F06)."""
+        sql = (f"SELECT * FROM work_runs WHERE state NOT IN "
+               f"({','.join('?' * len(TERMINAL_WORK_STATES))})")
+        args: list[Any] = list(TERMINAL_WORK_STATES)
+        if lane is not None:
+            sql += " AND lane = ?"
+            args.append(lane)
+        return [_row_to_run(row) for row in
+                self._connection.execute(sql + " ORDER BY created_at DESC", args)]
+
+    def lane_veto(self, lane: str, *, exclude_work_id: str | None = None) -> dict[str, Any]:
+        """Does any active run on `lane` veto its dispatch? A run vetoes when
+        its gate aggregate is not PASS, or while it waits for an approval
+        (`exclude_work_id` skips only that state check, for the run being
+        resumed). Raises on a read failure: callers fail closed."""
+        reasons: list[dict[str, Any]] = []
+        for run in self.active_runs(lane=lane):
+            aggregate = self.gate_aggregate(run.work_id)
+            if aggregate["verdict"] != GATE_PASS:
+                reasons.append({"work_id": run.work_id, "verdict": aggregate["verdict"],
+                                "code": aggregate["code"]})
+            elif run.state == WAITING_APPROVAL and run.work_id != exclude_work_id:
+                reasons.append({"work_id": run.work_id, "verdict": GATE_HOLD,
+                                "code": "RUN_WAITING_APPROVAL"})
+        return {"lane": lane, "vetoed": bool(reasons), "reasons": reasons}
+
     def create_run(self, *, title: str, goal: str, lane: str | None = None,
                    project_id: str | None = None,
                    done_criteria: Sequence[str] = (), created_by: str | None = None,
@@ -522,46 +631,80 @@ class WorkStore:
     def transition_run(self, work_id: str, to_state: str, *, actor: str | None = None,
                        reason: str | None = None) -> WorkRun:
         """Validated centrally. An unlisted edge is refused rather than
-        applied, so an impossible state cannot be reached by any caller."""
-        run = self.get_run(work_id)
-        if run is None:
-            raise WorkError(f"unknown work run {work_id!r}")
-        if to_state not in WORK_STATES:
-            raise WorkError(f"unknown work state {to_state!r}")
-        if to_state == run.state:
-            return run
+        applied, so an impossible state cannot be reached by any caller.
+
+        Entering a RELEASE state (READY/RUNNING/VERIFYING/COMPLETE) -- also a
+        no-op "release" into the state the run is already in -- additionally
+        needs the run's gate aggregate to be PASS, read under the write lock
+        (F05). The state change and its run_state event are one transaction."""
+        analysis_refusal = None
+        with self._guarded() as conn:
+            run = self._read_run(conn, work_id)
+            if run is None:
+                raise WorkError(f"unknown work run {work_id!r}")
+            if to_state not in WORK_STATES:
+                raise WorkError(f"unknown work state {to_state!r}")
+            if to_state == run.state:
+                if to_state in RELEASE_STATES:
+                    self._require_gate_pass(conn, run, to_state)
+                return run
+            self._check_edge(run, to_state)
+            # Analysis Gate. AFTER the edge check so an impossible transition still
+            # reports the more basic fault, and BEFORE the write so a refusal
+            # leaves the run in the state it was already in. Only the edge into
+            # READY is gated -- gating a run that is already executing would strand
+            # it, which is worse than letting one start. See
+            # docs/work-analysis-gate.md.
+            if to_state == READY:
+                verdict = evaluate_analysis_gate(
+                    run.metadata, require_gate=self.require_analysis_gate)
+                if not verdict.allowed:
+                    analysis_refusal = (run, verdict)
+            if analysis_refusal is None:
+                self._transition_in(conn, run, to_state, actor=actor, reason=reason)
+        if analysis_refusal is not None:
+            run, verdict = analysis_refusal
+            self.record_event(
+                work_id, kind="analysis_gate_refused",
+                summary=f"{run.state} -> {to_state} refused: {verdict.reason}",
+                detail=verdict.message(), actor=actor)
+            raise WorkAnalysisGateError(verdict)
+        return self.get_run(work_id)  # type: ignore[return-value]
+
+    @staticmethod
+    def _check_edge(run: WorkRun, to_state: str) -> None:
         allowed = WORK_TRANSITIONS.get(run.state, frozenset())
         if to_state not in allowed:
             raise WorkError(
-                f"{work_id}: {run.state} -> {to_state} is not a valid transition "
+                f"{run.work_id}: {run.state} -> {to_state} is not a valid transition "
                 f"(allowed: {sorted(allowed) or 'none -- terminal state'})")
-        # Analysis Gate. AFTER the edge check so an impossible transition still
-        # reports the more basic fault, and BEFORE the write so a refusal
-        # leaves the run in the state it was already in. Only the edge into
-        # READY is gated -- gating a run that is already executing would strand
-        # it, which is worse than letting one start. See
-        # docs/work-analysis-gate.md.
-        if to_state == READY:
-            verdict = evaluate_analysis_gate(
-                run.metadata, require_gate=self.require_analysis_gate)
-            if not verdict.allowed:
-                self.record_event(
-                    work_id, kind="analysis_gate_refused",
-                    summary=f"{run.state} -> {to_state} refused: {verdict.reason}",
-                    detail=verdict.message(), actor=actor)
-                raise WorkAnalysisGateError(verdict)
-        now = _now()
-        with self._connection:
-            self._connection.execute(
-                "UPDATE work_runs SET state = ?, updated_at = ?, "
-                "paused_reason = ?, failure_reason = ? WHERE work_id = ?",
-                (to_state, now,
-                 reason if to_state in (PAUSED, BLOCKED) else None,
-                 reason if to_state == FAILED else None,
-                 work_id))
-        self.record_event(work_id, kind="run_state",
-                          summary=f"{run.state} -> {to_state}", detail=reason, actor=actor)
-        return self.get_run(work_id)  # type: ignore[return-value]
+
+    def _require_gate_pass(self, conn: sqlite3.Connection, run: WorkRun,
+                           to_state: str) -> None:
+        aggregate = self.gate_aggregate(run.work_id, connection=conn)
+        if aggregate["verdict"] != GATE_PASS:
+            raise ApprovalRefused(
+                f"GATE_{aggregate['verdict']}",
+                f"{run.work_id}: {run.state} -> {to_state} refused: the approval gate "
+                f"aggregate is {aggregate['verdict']} ({aggregate['code']})")
+
+    def _transition_in(self, conn: sqlite3.Connection, run: WorkRun, to_state: str, *,
+                       actor: str | None, reason: str | None) -> WorkRun:
+        """Apply one validated edge inside the caller's guarded transaction."""
+        self._check_edge(run, to_state)
+        if to_state in RELEASE_STATES:
+            self._require_gate_pass(conn, run, to_state)
+        conn.execute(
+            "UPDATE work_runs SET state = ?, updated_at = ?, "
+            "paused_reason = ?, failure_reason = ? WHERE work_id = ?",
+            (to_state, _now(),
+             reason if to_state in (PAUSED, BLOCKED) else None,
+             reason if to_state == FAILED else None,
+             run.work_id))
+        self._insert_event(run.work_id, kind="run_state",
+                           summary=f"{run.state} -> {to_state}", detail=reason, actor=actor,
+                           connection=conn)
+        return self._read_run(conn, run.work_id)  # type: ignore[return-value]
 
     # -- tasks ---------------------------------------------------------------
 
@@ -737,90 +880,177 @@ class WorkStore:
     def request_approval(self, work_id: str, *, kind: str, summary: str,
                          requested_by: str, work_task_id: str | None = None,
                          detail: str | None = None,
-                         scope: dict[str, Any] | None = None) -> dict[str, Any]:
+                         scope: dict[str, Any] | None = None,
+                         park: bool = False) -> dict[str, Any]:
         """Open a gate. Idempotent per (work, task, kind): asking twice for the
         same thing returns the open request rather than stacking gates a human
         then has to clear one by one.
 
         With a `scope`, idempotency is per (work, task, kind, scope digest),
         and a live APPROVED approval for the same scope is returned with
-        `reused: True` instead of asking again (retry/recovery)."""
-        if self.get_run(work_id) is None:
-            raise WorkError(f"unknown work run {work_id!r}")
-        self._check_task_binding(work_id, work_task_id)
-        if scope is None:
-            existing = self._connection.execute(
+        `reused: True` instead of asking again (retry/recovery).
+
+        Only the NEWEST row of the GateKey is ever considered: an older grant
+        is never reused past a newer PENDING/REJECTED/REVOKED/EXPIRED row of
+        the same key, and an unorderable history is refused (F01). With
+        `park`, a new or open PENDING gate parks a RUNNING/VERIFYING run in
+        the SAME transaction (F04)."""
+        digest = canonical = None
+        if scope is not None:
+            digest, canonical = approval_scope_digest(scope)
+        with self._guarded() as conn:
+            run = self._read_run(conn, work_id)
+            if run is None:
+                raise WorkError(f"unknown work run {work_id!r}")
+            self._check_task_binding(work_id, work_task_id, connection=conn)
+            rows = conn.execute(
                 "SELECT * FROM work_approvals WHERE work_id = ? AND kind = ? "
-                "AND COALESCE(work_task_id,'') = COALESCE(?,'') AND decision = ? "
-                "AND scope_digest IS NULL",
-                (work_id, kind, work_task_id, APPROVAL_PENDING)).fetchone()
-            if existing:
-                return dict(existing)
-            return self._insert_approval(work_id, kind=kind, summary=summary,
-                                         requested_by=requested_by,
-                                         work_task_id=work_task_id, detail=detail)
-        digest, canonical = approval_scope_digest(scope)
-        now = _utcnow()
-        for row in self._scoped_rows(work_id, kind, work_task_id, digest):
-            if _approval_live(row, now) and self._decision_audited(row):
-                self.record_event(work_id, work_task_id=work_task_id, kind="approval_reused",
-                                  summary=f"same scope reused: {row['summary']}",
-                                  detail=f"{row['approval_id']} {digest}", actor=requested_by)
-                return {**dict(row), "reused": True}
-            if row["decision"] == APPROVAL_PENDING:
-                return dict(row)
-        try:
-            return self._insert_approval(work_id, kind=kind, summary=summary,
-                                         requested_by=requested_by, work_task_id=work_task_id,
-                                         detail=detail, scope_digest=digest,
-                                         scope_json=redact_text(canonical))
-        except sqlite3.IntegrityError:
-            # A concurrent identical request won the unique pending index.
-            for row in self._scoped_rows(work_id, kind, work_task_id, digest):
-                if row["decision"] == APPROVAL_PENDING:
-                    return dict(row)
-            raise
+                "AND COALESCE(work_task_id,'') = COALESCE(?,'') AND scope_digest IS ?",
+                (work_id, kind, work_task_id, digest)).fetchall()
+            newest, ambiguous = _newest(rows)
+            if ambiguous:
+                raise ApprovalRefused("APPROVAL_CHRONOLOGY_AMBIGUOUS",
+                                      "the history of this gate cannot be ordered; "
+                                      "an owner must resolve it")
+            if newest is not None and newest["decision"] == APPROVAL_PENDING:
+                approval = dict(newest)
+            elif newest is not None and digest is not None \
+                    and _approval_live(newest, _utcnow()) \
+                    and self._decision_audited(newest, connection=conn):
+                self._insert_event(work_id, work_task_id=work_task_id, kind="approval_reused",
+                                   summary=f"same scope reused: {newest['summary']}",
+                                   detail=f"{newest['approval_id']} {digest}",
+                                   actor=requested_by, connection=conn)
+                return {**dict(newest), "reused": True}
+            else:
+                approval = self._insert_approval(
+                    work_id, kind=kind, summary=summary, requested_by=requested_by,
+                    work_task_id=work_task_id, detail=detail, scope_digest=digest,
+                    scope_json=redact_text(canonical) if canonical is not None else None,
+                    connection=conn)
+            if park and approval["decision"] == APPROVAL_PENDING \
+                    and run.state in (RUNNING, VERIFYING):
+                self._transition_in(conn, run, WAITING_APPROVAL, actor=requested_by,
+                                    reason=summary)
+            return approval
 
     def _insert_approval(self, work_id: str, *, kind: str, summary: str, requested_by: str,
                          work_task_id: str | None, detail: str | None,
                          scope_digest: str | None = None,
-                         scope_json: str | None = None) -> dict[str, Any]:
+                         scope_json: str | None = None,
+                         connection: sqlite3.Connection | None = None) -> dict[str, Any]:
+        if connection is None:
+            with self._guarded() as conn:
+                return self._insert_approval(
+                    work_id, kind=kind, summary=summary, requested_by=requested_by,
+                    work_task_id=work_task_id, detail=detail, scope_digest=scope_digest,
+                    scope_json=scope_json, connection=conn)
         approval_id = new_id("appr")
-        with self._connection:
-            self._connection.execute(
-                "INSERT INTO work_approvals (approval_id, work_id, work_task_id, kind, "
-                "summary, detail, requested_by, requested_at, scope_digest, scope_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (approval_id, work_id, work_task_id, kind, summary, detail,
-                 requested_by, _now(), scope_digest, scope_json))
-            # Same transaction: no approval without its audit event, and no
-            # event for an approval that was not stored (P2-01).
-            self._insert_event(work_id, work_task_id=work_task_id, kind="approval_requested",
-                               summary=summary,
-                               detail=kind if scope_digest is None else f"{kind} {scope_digest}",
-                               actor=requested_by)
-        return dict(self._connection.execute(
+        connection.execute(
+            "INSERT INTO work_approvals (approval_id, work_id, work_task_id, kind, "
+            "summary, detail, requested_by, requested_at, scope_digest, scope_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (approval_id, work_id, work_task_id, kind, summary, detail,
+             requested_by, _now(), scope_digest, scope_json))
+        # Same transaction: no approval without its audit event, and no
+        # event for an approval that was not stored (P2-01).
+        self._insert_event(work_id, work_task_id=work_task_id, kind="approval_requested",
+                           summary=summary,
+                           detail=kind if scope_digest is None else f"{kind} {scope_digest}",
+                           actor=requested_by, connection=connection)
+        return dict(connection.execute(
             "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone())
 
-    def _check_task_binding(self, work_id: str, work_task_id: str | None) -> None:
+    def _check_task_binding(self, work_id: str, work_task_id: str | None, *,
+                            connection: sqlite3.Connection | None = None) -> None:
         if work_task_id is None:
             return
-        task = self.get_task(work_task_id)
-        if task is None:
+        row = (connection or self._connection).execute(
+            "SELECT * FROM work_tasks WHERE work_task_id = ?", (work_task_id,)).fetchone()
+        if row is None:
             raise ApprovalRefused("UNKNOWN_TASK", f"unknown work task {work_task_id!r}")
-        if task["work_id"] != work_id:
+        if row["work_id"] != work_id:
             raise ApprovalRefused("TASK_NOT_IN_RUN",
                                   f"work task {work_task_id!r} does not belong to {work_id!r}")
 
-    def _decision_audited(self, row: Any) -> bool:
+    def _decision_audited(self, row: Any, *,
+                          connection: sqlite3.Connection | None = None) -> bool:
         """A decision counts only with the approval_decided event that
         decide_approval writes in the same transaction. A raw UPDATE that
         bypassed the application has none (P1-02)."""
         prefix = f"{row['approval_id']} "
-        return self._connection.execute(
+        return (connection or self._connection).execute(
             "SELECT 1 FROM work_events WHERE work_id = ? AND kind = 'approval_decided' "
             "AND actor IS ? AND substr(detail, 1, ?) = ? LIMIT 1",
             (row["work_id"], row["decided_by"], len(prefix), prefix)).fetchone() is not None
+
+    def _legacy_owner_audited(self, row: Any, *,
+                              connection: sqlite3.Connection | None = None) -> bool:
+        """The legacy decision's own approval_decided event carries the
+        reserved owner token in the provenance position (F03)."""
+        prefix = f"{row['approval_id']} {LEGACY_OWNER_TOKEN}"
+        for event in (connection or self._connection).execute(
+                "SELECT detail FROM work_events WHERE work_id = ? "
+                "AND kind = 'approval_decided' AND actor IS ? AND substr(detail, 1, ?) = ?",
+                (row["work_id"], row["decided_by"], len(prefix), prefix)):
+            if event[0] == prefix or event[0].startswith(prefix + " "):
+                return True
+        return False
+
+    def _gate_status(self, conn: sqlite3.Connection, row: Any,
+                     now: datetime) -> tuple[str, str | None]:
+        """PASS/HOLD/FAIL of one GateKey from its newest row."""
+        decision = row["decision"]
+        if decision == APPROVAL_PENDING:
+            return GATE_HOLD, "APPROVAL_PENDING"
+        if decision == APPROVAL_REJECTED:
+            return GATE_FAIL, "APPROVAL_REJECTED"
+        if decision != APPROVAL_APPROVED:
+            return GATE_FAIL, "APPROVAL_EXPIRED"
+        if row["scope_digest"] is not None:
+            if row["revoked_at"]:
+                return GATE_FAIL, "APPROVAL_REVOKED"
+            if not _approval_live(row, now):
+                return GATE_FAIL, "APPROVAL_EXPIRED"
+            if not self._decision_audited(row, connection=conn):
+                return GATE_FAIL, "DECISION_UNAUDITED"
+            return GATE_PASS, None
+        if self._decision_audited(row, connection=conn) \
+                and self._legacy_owner_audited(row, connection=conn):
+            return GATE_PASS, None
+        # Unverified, verified-but-not-owner, or decided before the token
+        # existed: not trusted to release anything. Not a FAIL either -- a
+        # fresh request of the same gate, decided by the owner, supersedes it.
+        return GATE_HOLD, "LEGACY_DECISION_UNTRUSTED"
+
+    def gate_aggregate(self, work_id: str, *,
+                       connection: sqlite3.Connection | None = None) -> dict[str, Any]:
+        """One verdict for every gate of a run: FAIL > HOLD > PASS (F02).
+
+        Each GateKey is judged by its newest row only, so an older grant never
+        outvotes a newer adverse row of the same key, and keys never
+        substitute for each other. No gates at all is PASS."""
+        conn = connection or self._connection
+        now = _utcnow()
+        groups: dict[tuple[Any, ...], list[Any]] = {}
+        for row in conn.execute("SELECT * FROM work_approvals WHERE work_id = ? "
+                                "ORDER BY rowid", (work_id,)):
+            groups.setdefault(_gate_key(row), []).append(row)
+        verdict, code = GATE_PASS, None
+        gates: list[dict[str, Any]] = []
+        for members in groups.values():
+            newest, ambiguous = _newest(members)
+            if ambiguous:
+                gate_verdict, gate_code = GATE_HOLD, "APPROVAL_CHRONOLOGY_AMBIGUOUS"
+            else:
+                gate_verdict, gate_code = self._gate_status(conn, newest, now)
+            gates.append({"approval_id": newest["approval_id"], "kind": newest["kind"],
+                          "work_task_id": newest["work_task_id"],
+                          "scope_digest": newest["scope_digest"],
+                          "verdict": gate_verdict, "code": gate_code})
+            if _GATE_RANK[gate_verdict] > _GATE_RANK[verdict]:
+                verdict, code = gate_verdict, gate_code
+        return {"work_id": work_id, "verdict": verdict, "code": code, "gates": gates}
 
     def _scoped_rows(self, work_id: str, kind: str, work_task_id: str | None,
                      digest: str | None = None) -> list[sqlite3.Row]:
@@ -836,7 +1066,8 @@ class WorkStore:
     def decide_approval(self, approval_id: str, *, decision: str, decided_by: str,
                         note: str | None = None, verified_identity: str | None = None,
                         expires_in_seconds: Any = None,
-                        owner_identities: Any = None) -> dict[str, Any]:
+                        owner_identities: Any = None,
+                        release: bool = False) -> dict[str, Any]:
         """Approve or reject. A requester may not decide their own gate.
 
         That rule is enforced here rather than in a caller because it is the
@@ -853,62 +1084,105 @@ class WorkStore:
 
         A LEGACY (unscoped) gate keeps its old contract -- the caller names
         the decider -- but grants no authority: authorize() only reads scoped
-        approvals, and the audit event marks an unverified decider.
+        approvals. Its audit event carries the provenance: the reserved
+        `legacy-owner` token only when the verified identity passed the owner
+        policy now, else legacy-verified / legacy-unverified. Only a
+        legacy-owner approval counts as PASS for the run (F03).
+
+        With `release` (the service surfaces): an APPROVED legacy decision
+        without owner authority is refused while the run is in a state its
+        pending gate holds (OWNER_RELEASE_STATES), and a parked run is
+        released or blocked by the gate aggregate -- all in the decision's own
+        transaction, read under the write lock (F04).
         """
         if decision not in (APPROVAL_APPROVED, APPROVAL_REJECTED):
             raise WorkError(f"decision must be {APPROVAL_APPROVED} or {APPROVAL_REJECTED}")
-        row = self._connection.execute(
-            "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone()
-        if row is None:
-            raise WorkError(f"unknown approval {approval_id!r}")
-        if row["decision"] != APPROVAL_PENDING:
-            raise ApprovalRefused("APPROVAL_ALREADY_DECIDED",
-                                  f"{approval_id} was already {row['decision']}")
-        expires_at = None
-        if row["scope_digest"] is not None:
-            decided_by = _authorized_owner(verified_identity, owner_identities)
-            if expires_in_seconds not in (None, ""):
-                if isinstance(expires_in_seconds, bool):
-                    raise ApprovalRefused("EXPIRY_INVALID", "expires_in_seconds must be an integer")
-                try:
-                    ttl = int(expires_in_seconds)
-                except (TypeError, ValueError) as exc:
-                    raise ApprovalRefused("EXPIRY_INVALID",
-                                          "expires_in_seconds must be an integer") from exc
-                if ttl <= 0 or ttl > MAX_APPROVAL_TTL_SECONDS:
-                    raise ApprovalRefused(
-                        "EXPIRY_INVALID",
-                        f"expires_in_seconds must be 1..{MAX_APPROVAL_TTL_SECONDS}")
-                expires_at = (_utcnow() + timedelta(seconds=ttl)).isoformat()
-        elif verified_identity and str(verified_identity).strip():
-            decided_by = str(verified_identity).strip()
-        if not decided_by or not str(decided_by).strip():
-            raise WorkError("decided_by is required: an approval must name a decider")
-        if str(decided_by).strip() == str(row["requested_by"]).strip():
-            raise ApprovalRefused(
-                "SELF_APPROVAL",
-                f"{decided_by!r} requested this approval and may not also decide it")
-        if row["scope_digest"] is None:
-            provenance = ("legacy-verified" if verified_identity and str(verified_identity).strip()
-                          else "legacy-unverified")
-            detail = f"{approval_id} {provenance}" + (f" {note}" if note else "")
-        else:
-            detail = f"{approval_id} {row['scope_digest']} expires_at={expires_at}"
-        with self._connection:
-            changed = self._connection.execute(
+        identity = str(verified_identity or "").strip() or None
+        # Identity against the configured owner policy, at decision time.
+        # Pure (no database), so it is checked before taking the lock.
+        try:
+            owner: str | None = _authorized_owner(verified_identity, owner_identities)
+            owner_error: ApprovalRefused | None = None
+        except ApprovalRefused as exc:
+            owner, owner_error = None, exc
+        with self._guarded() as conn:
+            row = conn.execute(
+                "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is None:
+                raise WorkError(f"unknown approval {approval_id!r}")
+            if row["decision"] != APPROVAL_PENDING:
+                raise ApprovalRefused("APPROVAL_ALREADY_DECIDED",
+                                      f"{approval_id} was already {row['decision']}")
+            expires_at = None
+            if row["scope_digest"] is not None:
+                if owner_error is not None:
+                    raise owner_error
+                decided_by = owner  # type: ignore[assignment]
+                if expires_in_seconds not in (None, ""):
+                    if isinstance(expires_in_seconds, bool):
+                        raise ApprovalRefused("EXPIRY_INVALID",
+                                              "expires_in_seconds must be an integer")
+                    try:
+                        ttl = int(expires_in_seconds)
+                    except (TypeError, ValueError) as exc:
+                        raise ApprovalRefused("EXPIRY_INVALID",
+                                              "expires_in_seconds must be an integer") from exc
+                    if ttl <= 0 or ttl > MAX_APPROVAL_TTL_SECONDS:
+                        raise ApprovalRefused(
+                            "EXPIRY_INVALID",
+                            f"expires_in_seconds must be 1..{MAX_APPROVAL_TTL_SECONDS}")
+                    expires_at = (_utcnow() + timedelta(seconds=ttl)).isoformat()
+            elif identity:
+                decided_by = identity
+            if not decided_by or not str(decided_by).strip():
+                raise WorkError("decided_by is required: an approval must name a decider")
+            if str(decided_by).strip() == str(row["requested_by"]).strip():
+                raise ApprovalRefused(
+                    "SELF_APPROVAL",
+                    f"{decided_by!r} requested this approval and may not also decide it")
+            run = self._read_run(conn, row["work_id"])
+            if row["scope_digest"] is None:
+                if identity and owner is not None:
+                    provenance = LEGACY_OWNER_TOKEN
+                elif identity:
+                    provenance = "legacy-verified"
+                else:
+                    provenance = "legacy-unverified"
+                if release and decision == APPROVAL_APPROVED \
+                        and provenance != LEGACY_OWNER_TOKEN \
+                        and run is not None and run.state in OWNER_RELEASE_STATES:
+                    refusal = ApprovalRefused(
+                        "OWNER_AUTHORITY_REQUIRED",
+                        f"{approval_id} holds dispatch of a {run.state} run; only the "
+                        f"verified owner (or a scoped owner approval) may approve it")
+                    refusal.owner_code = owner_error.code if owner_error else None  # type: ignore[attr-defined]
+                    raise refusal
+                detail = f"{approval_id} {provenance}" + (f" {note}" if note else "")
+            else:
+                detail = f"{approval_id} {row['scope_digest']} expires_at={expires_at}"
+            changed = conn.execute(
                 "UPDATE work_approvals SET decision = ?, decided_by = ?, decided_at = ?, "
                 "decision_note = ?, expires_at = ? WHERE approval_id = ? AND decision = ?",
                 (decision, decided_by, _now(), note, expires_at, approval_id,
                  APPROVAL_PENDING)).rowcount
-            if changed != 1:  # raised inside: nothing is committed, no event
+            if changed != 1:  # raised inside: rolled back, no event
                 raise ApprovalRefused("APPROVAL_ALREADY_DECIDED",
                                       f"{approval_id} was decided concurrently")
             self._insert_event(row["work_id"], work_task_id=row["work_task_id"],
                                kind="approval_decided",
                                summary=f"{decision}: {row['summary']}",
-                               detail=detail, actor=decided_by)
-        return dict(self._connection.execute(
-            "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone())
+                               detail=detail, actor=decided_by, connection=conn)
+            if release and run is not None and run.state == WAITING_APPROVAL:
+                aggregate = self.gate_aggregate(row["work_id"], connection=conn)
+                if aggregate["verdict"] == GATE_PASS:
+                    self._transition_in(conn, run, RUNNING, actor=decided_by, reason=None)
+                elif aggregate["verdict"] == GATE_FAIL:
+                    self._transition_in(
+                        conn, run, BLOCKED, actor=decided_by,
+                        reason="approval rejected" if aggregate["code"] == "APPROVAL_REJECTED"
+                        else f"approval gate {aggregate['code']}")
+            return dict(conn.execute(
+                "SELECT * FROM work_approvals WHERE approval_id = ?", (approval_id,)).fetchone())
 
     def revoke_approval(self, approval_id: str, *, verified_identity: str | None,
                         note: str | None = None,
@@ -940,14 +1214,16 @@ class WorkStore:
                   work_task_id: str | None = None, actor: str | None = None) -> dict[str, Any]:
         """The single pre-action gate: PASS / HOLD / FAIL for exactly this scope.
 
-        PASS  a live owner approval with the same scope digest exists.
-        HOLD  the same scope is waiting for the owner (APPROVAL_PENDING).
+        PASS  the NEWEST row of this GateKey is a live, audited owner approval.
+        HOLD  the newest row is waiting for the owner (APPROVAL_PENDING), or
+              the key's history cannot be ordered (APPROVAL_CHRONOLOGY_AMBIGUOUS).
         FAIL  APPROVAL_REQUIRED, SCOPE_NOT_APPROVED (scope changed/escalated),
               APPROVAL_EXPIRED, APPROVAL_REVOKED, APPROVAL_REJECTED,
               DECISION_UNAUDITED (approved outside decide_approval),
               UNKNOWN_WORK, UNKNOWN_TASK, TASK_NOT_IN_RUN or SCOPE_INVALID.
               Legacy unscoped approvals are never read here: they grant no
-              authority. Every check is a work event."""
+              authority. An older grant never outvotes a newer row of the
+              same key (F01). Every check is a work event."""
         try:
             digest, _canonical = approval_scope_digest(scope)
         except ApprovalRefused as exc:
@@ -962,26 +1238,14 @@ class WorkStore:
                               detail=f"None {digest} task={work_task_id}", actor=actor)
             return {"verdict": "FAIL", "code": exc.code, "work_id": work_id,
                     "work_task_id": work_task_id}
-        now = _utcnow()
-        same = self._scoped_rows(work_id, kind, work_task_id, digest)
         verdict, code, chosen = "FAIL", "APPROVAL_REQUIRED", None
-        live = [r for r in same if _approval_live(r, now)]
-        audited = [r for r in live if self._decision_audited(r)]
-        if audited:
-            verdict, code, chosen = "PASS", None, audited[0]
-        elif any(r["decision"] == APPROVAL_PENDING for r in same):
-            verdict, code = "HOLD", "APPROVAL_PENDING"
-            chosen = next(r for r in same if r["decision"] == APPROVAL_PENDING)
-        elif live:
-            code, chosen = "DECISION_UNAUDITED", live[0]
-        elif same:
-            chosen = same[0]
-            if chosen["decision"] == APPROVAL_REJECTED:
-                code = "APPROVAL_REJECTED"
-            elif chosen["revoked_at"]:
-                code = "APPROVAL_REVOKED"
+        newest, ambiguous = _newest(self._scoped_rows(work_id, kind, work_task_id, digest))
+        if newest is not None:
+            chosen = newest
+            if ambiguous:
+                verdict, code = GATE_HOLD, "APPROVAL_CHRONOLOGY_AMBIGUOUS"
             else:
-                code = "APPROVAL_EXPIRED"
+                verdict, code = self._gate_status(self._connection, newest, _utcnow())
         elif self._scoped_rows(work_id, kind, work_task_id):
             code = "SCOPE_NOT_APPROVED"
         result: dict[str, Any] = {"verdict": verdict, "code": code, "work_id": work_id,
@@ -1043,9 +1307,10 @@ class WorkStore:
 
     def _insert_event(self, work_id: str, *, kind: str, summary: str,
                       detail: str | None = None, actor: str | None = None,
-                      work_task_id: str | None = None) -> None:
+                      work_task_id: str | None = None,
+                      connection: sqlite3.Connection | None = None) -> None:
         """Write an event inside the CALLER's transaction (no commit)."""
-        self._connection.execute(
+        (connection or self._connection).execute(
             "INSERT INTO work_events (work_id, work_task_id, kind, summary, detail, "
             "actor, created_at) VALUES (?,?,?,?,?,?,?)",
             (work_id, work_task_id, kind, summary, detail, actor, _now()))

@@ -378,20 +378,27 @@ def test_p104_mcp_legacy_approval_is_workflow_only(tmp_path, monkeypatch):
         tasks_json=json.dumps([{"title": "a", "prompt": "do a"}]))["work"]["work_id"]
     gate = _tool(server, "work_request_approval")(
         work_id, "owner_scope", "legacy", "chatgpt:mcp")
-    decided = _tool(server, "work_approve")(gate["approval"]["approval_id"], "anyone:claims")
-    # Compatibility: the legacy gate still decides and still unblocks the run...
+    # Owner Decision A (G3): a pending gate holds the lane, so an unverified
+    # MCP APPROVED of it is refused (audited) instead of unblocking the run...
+    refused = _tool(server, "work_approve")(gate["approval"]["approval_id"], "anyone:claims")
+    assert refused["code"] == "OWNER_AUTHORITY_REQUIRED"
+    store = WorkStore(tmp_path / "work.db")
+    assert any(e["kind"] == "approval_release_refused" for e in store.events_for(work_id))
+    # ...and even the verified owner's legacy APPROVED moves only the workflow...
+    decided = WorkService(store).decide_approval(
+        gate["approval"]["approval_id"], decision="APPROVED", decided_by="x",
+        verified_identity=OWNER, owner_identities=OWNERS)
     assert decided["approval"]["decision"] == "APPROVED"
-    assert decided["authority"] == "LEGACY_UNVERIFIED"
+    assert decided["authority"] == "LEGACY_WORKFLOW"
     # ...but grants no authority for any scope of the same kind.
     verdict = _tool(server, "work_authorize")(work_id, "owner_scope", json.dumps(SCOPE))
     assert (verdict["verdict"], verdict["code"]) == ("FAIL", "APPROVAL_REQUIRED")
     scoped = _tool(server, "work_request_approval")(
         work_id, "owner_scope", "now scoped", "chatgpt:mcp", scope_json=json.dumps(SCOPE))
     assert scoped["approval"]["decision"] == "PENDING" and scoped["reused"] is False
-    store = WorkStore(tmp_path / "work.db")
     decided_event = next(e for e in store.events_for(work_id)
                          if e["kind"] == "approval_decided")
-    assert "legacy-unverified" in (decided_event["detail"] or "")
+    assert (decided_event["detail"] or "").split(" ")[1] == ws.LEGACY_OWNER_TOKEN
 
 
 def test_p104_verified_owner_on_a_legacy_gate_is_not_labelled_unverified(tmp_path):

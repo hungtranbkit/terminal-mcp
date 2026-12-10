@@ -177,18 +177,29 @@ def test_legacy_rejection_still_blocks_the_run(h):
     assert not h.enabled_after_tick()
 
 
-def test_legacy_decision_on_a_run_it_does_not_hold_is_unchanged(h):
-    """A gate on a run that is not parked holds back no dispatch, so deciding
-    it releases nothing: the old MCP contract is kept there."""
+def test_legacy_approval_on_a_ready_run_is_refused_and_its_gate_holds_the_lane(h):
+    """Owner Decision A (G3, Approval Gate Invariant V1.1) replaces
+    `test_legacy_decision_on_a_run_it_does_not_hold_is_unchanged`: a PENDING
+    gate vetoes its whole lane even when the run is READY (not parked), so an
+    unverified MCP APPROVED would release dispatch and is refused. A legacy
+    REJECTED still decides over MCP, unverified, without parking or blocking
+    the READY run -- and its FAIL keeps the lane off."""
     work_id = h.tool("work_create")(
         title="T", goal="G", lane=LANE,
         tasks_json=json.dumps([{"title": "a", "prompt": "do a"}]))["work"]["work_id"]
     gate = h.tool("work_request_approval")(work_id, "production_deploy", "s", "chatgpt:mcp")
     assert h.state(work_id) == ws.READY
-    decided = h.tool("work_approve")(gate["approval"]["approval_id"], "human:hung")
-    assert decided["approval"]["decision"] == ws.APPROVAL_APPROVED
+    refused = h.tool("work_approve")(gate["approval"]["approval_id"], "human:hung")
+    assert refused["code"] == "OWNER_AUTHORITY_REQUIRED"
+    assert h.service.store.get_approval(gate["approval"]["approval_id"])["decision"] == \
+        ws.APPROVAL_PENDING
+    assert not h.enabled_after_tick()
+    assert h.state(work_id) == ws.READY
+    decided = h.tool("work_approve")(gate["approval"]["approval_id"], "human:hung", "REJECTED")
+    assert decided["approval"]["decision"] == ws.APPROVAL_REJECTED
     assert decided["authority"] == "LEGACY_UNVERIFIED"
     assert h.state(work_id) == ws.READY
+    assert not h.enabled_after_tick()
 
 
 def test_a_second_open_gate_still_holds_after_an_owner_release(h):
