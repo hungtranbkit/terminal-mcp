@@ -14,6 +14,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .redaction import redact_text
+from .dispatch_principal import DispatchPrincipal
 from .task_labels import title_from
 from .queue_policy import QUEUE_SUBMISSION_ACTIONS, queue_disabled_response, queue_submission_enabled
 
@@ -594,6 +595,7 @@ class CompactTerminalTools:
                 "session": status.get("session"),
                 "state": status.get("state", "UNKNOWN"),
                 "input_required": bool(status.get("input_required", False)),
+                "exists": status.get("exists"),
             }
             # TMCP-SESSION-HEALTH-001: pass the canonical status payload's
             # own `resource` block straight through, in BOTH compact and
@@ -604,6 +606,8 @@ class CompactTerminalTools:
             # the status payload had none, so no existing response changes.
             if isinstance(status.get("resource"), dict):
                 row["resource"] = status["resource"]
+            if status.get("session_instance"):
+                row["session_instance"] = status["session_instance"]
             if not compact:
                 row["reason"] = reason
                 row["tail"] = rendered
@@ -651,7 +655,7 @@ class CompactTerminalTools:
 
     def send_task(self, target: str, text: str, wait_for_accept: bool = True,
                   timeout: float = 20, idempotency_key: str | None = None, *,
-                  require_idle: bool = False) -> dict[str, Any]:
+                  require_idle: bool = False, expected_instance: str | None = None) -> dict[str, Any]:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= MAX_SEND_WAIT_SECONDS:
             return {"status": "FAILED", "error": "INVALID_TIMEOUT", "allowed": "0 < timeout <= 20"}
         kind, value = self._resolve(target)
@@ -666,6 +670,8 @@ class CompactTerminalTools:
             return {"status": "FAILED", "error": "INVALID_IDEMPOTENCY_KEY"}
         effective_key = idempotency_key or f"compact-task:{uuid.uuid4()}"
         idle_guard = {"require_idle": True} if require_idle else {}
+        if expected_instance is not None:
+            idle_guard["expected_instance"] = expected_instance
         result = (self.terminal.terminal_send_bound(
                     value, text, True, False, effective_key, **idle_guard)
                   if kind == "binding" else
@@ -699,6 +705,9 @@ class CompactTerminalTools:
         }
         return {
             "status": status,
+            **({"error": result["error"]} if expected_instance is not None
+               and result.get("error") and result.get("sent") is False
+               and result.get("enter_sent") is False else {}),
             "target": target,
             "target_type": kind,
             "session": result.get("session"),
@@ -846,6 +855,8 @@ class CompactTerminalTools:
             tail_truncated=bool(clipped or tail.get("truncated", False)),
         )
         result["tail_unavailable"] = bool(tail.get("error"))
+        if not final.get("error") and final.get("exists") is not False:
+            result["session_instance"] = final.get("session_instance")
         return result
 
     def wait_for_state(self, target: str, desired_states: list[str], timeout: float = DEFAULT_WAIT_SECONDS,
@@ -916,7 +927,8 @@ class CompactTerminalTools:
              task_ids: list[str] | None = None,
              long_task: bool = False,
              url: str | None = None, args: dict | None = None,
-             confirm: bool | None = None, node_id: str | None = None) -> dict[str, Any]:
+             confirm: bool | None = None, node_id: str | None = None,
+             principal: DispatchPrincipal | None = None) -> dict[str, Any]:
         """One MCP-call surface for one logical terminal turn.
 
         Pane actions, implemented here:
@@ -1067,9 +1079,22 @@ class CompactTerminalTools:
                 result["tail_lines_clamped"] = {"requested": requested_tail_lines,
                                                 "used": tail_lines, "max": MAX_TAIL_LINES}
             for row in result.get("targets", []) if isinstance(result, dict) else []:
-                note = self._supervised_note(row.get("target"))
+                if row.get("error") or row.get("exists") is False:
+                    row["current_task_link"] = "source_unavailable"
+                    continue
+                instance = row.get("session_instance")
+                note = self._supervised_note(row.get("target"), session_instance=instance)
                 if note is not None:
                     row["supervised_task"] = note
+                if note and note.get("current_task_verified"):
+                    row["current_task_id"] = note["task_id"]
+                    row["current_task_link"] = "instance_matched"
+                elif note:
+                    row["current_task_link"] = "receipt_unverified"
+                elif not instance or self.direct_tasks is None:
+                    row["current_task_link"] = "source_unavailable"
+                else:
+                    row["current_task_link"] = "unlinked"
                 lifecycle = self._lifecycle_note(row.get("target"))
                 if lifecycle is not None:
                     row["lifecycle"] = lifecycle
@@ -1080,7 +1105,7 @@ class CompactTerminalTools:
             return self._supervise_turn(normalized, target=target, text=text,
                                         task_id=task_id, args=args,
                                         idempotency_key=idempotency_key,
-                                        title=title)
+                                        title=title, principal=principal)
 
         if normalized == "resume":
             if not resume_token:
@@ -1226,11 +1251,11 @@ class CompactTerminalTools:
         except Exception:  # noqa: BLE001 -- a label never breaks a send
             return None
 
-    def _supervised_note(self, target: Any) -> dict[str, Any] | None:
+    def _supervised_note(self, target: Any, *, session_instance: str | None = None) -> dict[str, Any] | None:
         if self.direct_tasks is None or not isinstance(target, str) or not target:
             return None
         try:
-            return self.direct_tasks.annotation(target.strip())
+            return self.direct_tasks.annotation(target.strip(), session_instance=session_instance)
         except Exception:  # noqa: BLE001 -- an annotation must never break a read
             return None
 
@@ -1244,7 +1269,10 @@ class CompactTerminalTools:
 
     def _annotate(self, response: dict[str, Any], target: Any) -> dict[str, Any]:
         """A matched IDLE must not read as DONE while a supervised task is active."""
-        note = self._supervised_note(target)
+        if response.get("status") not in {"MATCHED", "PENDING"}:
+            return response
+        observation = response.get("result") or response.get("wait") or {}
+        note = self._supervised_note(target, session_instance=observation.get("session_instance"))
         if note is not None:
             response["supervised_task"] = note
             response["business_complete"] = False
@@ -1253,7 +1281,8 @@ class CompactTerminalTools:
     def _supervise_turn(self, action: str, *, target: str | None, text: str | None,
                         task_id: str | None, args: dict | None,
                         idempotency_key: str | None,
-                        title: str | None = None) -> dict[str, Any]:
+                        title: str | None = None,
+                        principal: DispatchPrincipal | None = None) -> dict[str, Any]:
         """Supervised direct task: keep a long task going across turn ends.
 
         - supervise: `target` + `text` (and/or args.steps list). Optional
@@ -1277,9 +1306,10 @@ class CompactTerminalTools:
                 max_continuations=args.get("max_continuations"),
                 continue_text=args.get("continue_text"),
                 mode=str(args.get("mode") or "auto"),
-                idempotency_key=idempotency_key)
+                idempotency_key=idempotency_key, title=title or None, principal=principal)
             if (self.task_labels is not None and isinstance(result, dict)
-                    and not result.get("error") and result.get("status") != "FAILED"):
+                    and not result.get("deduplicated") and not result.get("error")
+                    and result.get("status") != "FAILED"):
                 node_id, name = self.task_labels.split_target(target)
                 try:
                     label = self.task_labels.on_task(

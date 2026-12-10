@@ -14089,6 +14089,27 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
                          "requirements")
         return HTMLResponse(page, headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
 
+    @server.custom_route("/dashboard/api/projectflow/receipt", methods=["GET"], include_in_schema=False)
+    async def projectflow_receipt(request: Request) -> JSONResponse:
+        from .receipt_read import scoped_receipt
+
+        blocked, identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        headers = {"Cache-Control": "private, no-store"}
+        subject = os.getenv("TERMINAL_MCP_PROJECTFLOW_RECEIPT_SUBJECT")
+        if identity is None or not subject or identity.subject != subject:
+            return JSONResponse({"error": "RECEIPT_SCOPE_REQUIRED"}, status_code=403, headers=headers)
+        supervisor = getattr(server, "direct_task_supervisor", None)
+        if supervisor is None:
+            return JSONResponse({"error": "RECEIPT_SOURCE_UNAVAILABLE"}, status_code=503, headers=headers)
+        allowed = frozenset(os.getenv("TERMINAL_MCP_PROJECTFLOW_RECEIPT_IDS", "").split(","))
+        status, payload = await anyio.to_thread.run_sync(lambda: scoped_receipt(
+            supervisor.store, subject=identity.subject, allowed_subject=subject, allowed_ids=allowed,
+            task_id=request.query_params.get("task_id"), instance=request.query_params.get("instance"),
+        ))
+        return JSONResponse(payload, status_code=status, headers=headers)
+
     @server.custom_route("/dashboard", methods=["GET"], include_in_schema=False)
     async def dashboard(request: Request) -> HTMLResponse | JSONResponse:
         blocked, _identity = _read_guard(request)

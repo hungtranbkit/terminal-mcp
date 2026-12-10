@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 
@@ -36,6 +37,8 @@ class SessionInfo:
     # trusted for a Reopen, exactly like any other working_directory
     # input (see lifecycle.py's resolve_cwd).
     pane_current_path: str = ""
+    tmux_server_pid: int = 0
+    tmux_server_start: int = 0
     # Reader-thread health (task: "P0 WINDOWS SESSION STATE-LOSS / STALE
     # STREAM", item 7's own "stream_source, reader_alive... surface
     # STREAM_STALLED instead of pretending healthy"). Only meaningful
@@ -80,6 +83,8 @@ class SessionIdentity:
     pane_id: str
     created_epoch: int
     pane_pid: int = 0
+    tmux_server_pid: int = 0
+    tmux_server_start: int = 0
 
     @property
     def lease_key(self) -> str:
@@ -87,10 +92,14 @@ class SessionIdentity:
         # so a lease for a dead incarnation cannot block its replacement.
         return f"{self.session_id}:{self.pane_id}:{self.created_epoch}:{self.pane_pid}"
 
+    def instance_token(self, node_id: str) -> str:
+        return hashlib.sha256(f"{node_id}\0{self.tmux_server_pid}:{self.tmux_server_start}:{self.lease_key}".encode()).hexdigest()
+
     @classmethod
     def from_session_info(cls, info: SessionInfo) -> "SessionIdentity":
         return cls(name=info.name, session_id=info.session_id, pane_id=info.pane_id,
-                  created_epoch=info.created_epoch, pane_pid=info.pane_pid)
+                  created_epoch=info.created_epoch, pane_pid=info.pane_pid,
+                  tmux_server_pid=info.tmux_server_pid, tmux_server_start=info.tmux_server_start)
 
     def matches(self, other: "SessionIdentity") -> bool:
         # session_id is tmux's own never-reused-while-alive identifier --

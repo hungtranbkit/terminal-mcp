@@ -654,3 +654,107 @@ def test_shell_task_self_completes_via_task_id_placeholder(tmp_path):
     assert pane.sent[-1][0] == f"printf 'TMCP-%s:%s\\n' DONE {task_id}"
     task = sup.get(task_id, refresh=False)["task"]
     assert task["state"] == "DONE" and len(pane.sent) == 4
+
+
+def test_supervised_title_and_instance_persist_before_input(tmp_path):
+    pane = FakePane()
+    clock = Clock()
+    store = DirectTaskStore(tmp_path / "direct.db")
+    instance = "a" * 64
+    current = {"instance": instance}
+
+    def observe(target):
+        return {**pane.status(target), "session_instance": current["instance"]}
+
+    def send(target, text, key):
+        [task] = store.active(target)
+        assert task["title"] == "Exact owner title"
+        assert task["session_instance"] == instance
+        return pane.send(target, text, key)
+
+    sup = DirectTaskSupervisor(store, send=send, status=observe, tail=pane.tail, clock=clock,
+                               pinned_send=lambda target, text, key, token: send(target, text, key))
+    result = sup.start("one", text="objective", title="Exact owner title", mode="agent")
+    task_id = result["task"]["task_id"]
+    assert pane.send_attempts == 1
+    assert sup.annotation("one", session_instance=instance)["task_id"] == task_id
+    assert sup.annotation("one", session_instance="b" * 64) is None
+    current["instance"] = "b" * 64
+    restarted = DirectTaskSupervisor(DirectTaskStore(store.path), send=send, status=observe,
+                                      tail=pane.tail, clock=clock)
+    restarted.tick()
+    assert restarted.get(task_id, refresh=False)["task"]["state"] == "BLOCKED"
+    assert pane.send_attempts == 1
+
+
+def test_failed_inspect_does_not_disclose_supervised_task(tmp_path):
+    pane = FakePane()
+    sup = _supervisor(tmp_path, pane, Clock())
+    assert sup.start("one", text="private work")["status"] == "OK"
+    tools = CompactTerminalTools(_Terminal(), _Controller(pane))
+    tools.direct_tasks = sup
+    tools.batch_inspect = lambda *args, **kwargs: {"targets": [{"target": "one", "error": "READ_RESTRICTED"}]}
+    result = tools.turn(action="inspect", target="one")
+    assert "supervised_task" not in result["result"]["targets"][0]
+
+
+def test_same_supervise_key_cannot_relabel_or_dispatch_a_different_request(tmp_path):
+    pane = FakePane()
+    supervisor = _supervisor(tmp_path, pane, Clock())
+    before = supervisor.start("one", text="objective", title="Original", idempotency_key="owner-1")
+    retry = supervisor.start("one", text="objective", title="Original", idempotency_key="owner-1")
+    assert retry["deduplicated"] is True
+    assert retry["task"]["task_id"] == before["task"]["task_id"]
+    conflict = supervisor.start("one", text="objective", title="Spoofed", idempotency_key="owner-1")
+    assert conflict == {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+    assert pane.send_attempts == 1
+
+
+def test_managed_supervise_never_falls_back_to_unpinned_input(tmp_path):
+    pane = FakePane()
+    sup = _supervisor(tmp_path, pane, Clock(), require_instance=True)
+    result = sup.start("one", text="managed objective")
+    assert result["task"]["receipts"]["submit_confirmed_at"] is None
+    assert result["task"]["receipt"] == "PERSISTED"
+    assert result["task"]["wait_reason"] == "SESSION_INSTANCE_UNAVAILABLE"
+    assert pane.send_attempts == 0
+
+
+def test_supervised_attribution_comes_from_server_context_only(tmp_path):
+    from types import SimpleNamespace
+
+    from terminal_mcp.dispatch_principal import DispatchPrincipal
+
+    pane = FakePane()
+    sup = _supervisor(tmp_path, pane, Clock())
+    tools = CompactTerminalTools(_Terminal(), _Controller(pane))
+    tools.direct_tasks = sup
+    token = SimpleNamespace(client_id="verified-service", subject="could-be-a-service")
+    principal = DispatchPrincipal.from_authenticated_mcp(token)
+    response = tools.turn(action="supervise", target="one", text="managed work",
+                          metadata={"requester": "spoofed", "dispatcher": "spoofed"},
+                          args={"principal": "spoofed"}, principal=principal)
+    row = sup.store.get(response["task"]["task_id"])
+    assert row["dispatch_service"] == "verified-service"
+    assert row["dispatch_channel"] == "mcp"
+    assert row["verified_requester"] is None
+    trusted = DispatchPrincipal.from_authenticated_mcp(token, human_subject=lambda _: "operator-42")
+    assert trusted.requester == "operator-42" and trusted.service == "verified-service"
+
+
+def test_two_route_names_cannot_claim_the_same_managed_instance(tmp_path):
+    pane = FakePane()
+    clock = Clock()
+    instance = "d" * 64
+    store = DirectTaskStore(tmp_path / "direct.db")
+    sup = DirectTaskSupervisor(
+        store, send=pane.send, status=lambda target: {**pane.status(target), "session_instance": instance},
+        tail=pane.tail, clock=clock, require_instance=True,
+        pinned_send=lambda target, text, key, _: pane.send(target, text, key),
+    )
+    first = sup.start("first-alias", text="first")
+    second = sup.start("second-alias", text="second")
+    assert second["task"]["state"] == "BLOCKED"
+    assert second["task"]["reason"] == "SESSION_INSTANCE_CONFLICT"
+    assert sup.annotation("another-alias", session_instance=instance)["task_id"] == first["task"]["task_id"]
+    assert pane.send_attempts == 1

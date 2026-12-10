@@ -595,3 +595,128 @@ def test_ssh_management_route_rejects_arbitrary_target_fields(agent_client):
                                        "host": "169.254.169.254", "command": "id"})
     assert response.status_code == 200
     assert response.json()["error"] == "invalid_request"
+
+
+def test_pinned_send_requires_auth_and_rejects_wrong_instance(agent_client):
+    path = "/v1/sessions/agent-pinned/send-pinned"
+    response = agent_client.post(path, json={"expected_instance": "a" * 64})
+    assert response.status_code == 401
+    assert agent_client.post(path, headers=_auth(), json={}).status_code == 400
+    response = agent_client.post("/v1/sessions", headers=_auth(),
+                                 json={"name": "agent-pinned", "agent_type": "shell"})
+    assert response.status_code == 200
+    agent_client.created.append("agent-pinned")
+    state = agent_client.get("/v1/sessions/agent-pinned/status", headers=_auth()).json()
+    actual = state["session_instance"]
+    assert len(actual) == 64
+    reply = agent_client.post(path, headers=_auth(), json={
+        "expected_instance": "a" * 64, "text": "printf P0_PIN_GUARD", "press_enter": True,
+    }).json()
+    assert reply["error"] == "SESSION_INSTANCE_CHANGED"
+    assert reply["sent"] is False and reply["enter_sent"] is False
+    captured = agent_client.get("/v1/sessions/agent-pinned/tail", headers=_auth()).json()
+    assert "P0_PIN_GUARD" not in captured.get("output", "")
+    reply = agent_client.post(path, headers=_auth(), json={
+        "expected_instance": actual, "text": "printf P0_PIN_OK", "press_enter": True,
+    }).json()
+    assert reply["sent"] is True and reply["enter_sent"] is True
+    captured = agent_client.get("/v1/sessions/agent-pinned/tail", headers=_auth()).json()
+    assert "P0_PIN_OK" in captured.get("output", "")
+
+
+def test_pinned_send_fences_respawn_after_python_preflight(agent_client, monkeypatch):
+    client = agent_client
+    name = "agent-respawn-fence"
+    assert client.post("/v1/sessions", headers=_auth(),
+                       json={"name": name, "agent_type": "shell"}).status_code == 200
+    client.created.append(name)
+    tmux = client.terminal.tmux
+    before = tmux.get_session(name)
+    status = client.get(f"/v1/sessions/{name}/status", headers=_auth()).json()
+    capture = tmux.capture_lines
+    replaced = False
+
+    def respawn_after_capture(*args, **kwargs):
+        nonlocal replaced
+        lines = capture(*args, **kwargs)
+        if not replaced:
+            replaced = True
+            tmux._run(["respawn-pane", "-k", "-t", before.pane_id])
+            after = tmux.get_session(name)
+            assert after.pane_id == before.pane_id and after.pane_pid != before.pane_pid
+        return lines
+
+    monkeypatch.setattr(tmux, "capture_lines", respawn_after_capture)
+    reply = client.post(f"/v1/sessions/{name}/send-pinned", headers=_auth(), json={
+        "expected_instance": status["session_instance"], "text": "printf RESPAWN_FENCE_VIOLATION",
+        "press_enter": True,
+    }).json()
+    assert replaced
+    assert reply["error"] == "SESSION_INSTANCE_CHANGED"
+    assert reply["sent"] is False and reply["enter_sent"] is False
+    assert "RESPAWN_FENCE_VIOLATION" not in "\n".join(capture(name, 20))
+
+
+def test_missing_pinned_ack_is_durable_uncertain_and_not_replayed(agent_client, monkeypatch):
+    client = agent_client
+    name = "agent-pinned-unknown"
+    assert client.post("/v1/sessions", headers=_auth(),
+                       json={"name": name, "agent_type": "shell"}).status_code == 200
+    client.created.append(name)
+    path = f"/v1/sessions/{name}"
+    status = client.get(path + "/status", headers=_auth()).json()
+    tmux = client.terminal.tmux
+    run = tmux._run
+    fenced_calls = 0
+
+    def drop_ack(args, **kwargs):
+        nonlocal fenced_calls
+        result = run(args, **kwargs)
+        if args[0] == "if-shell":
+            fenced_calls += 1
+            assert result.stdout.strip() == "TMCP_INSTANCE_WRITE"
+            result.stdout = ""
+        return result
+
+    monkeypatch.setattr(tmux, "_run", drop_ack)
+    payload = {"expected_instance": status["session_instance"], "text": "printf ACK_UNKNOWN",
+               "press_enter": True, "idempotency_key": "same-attempt"}
+    first = client.post(path + "/send-pinned", headers=_auth(), json=payload).json()
+    retry = client.post(path + "/send-pinned", headers=_auth(), json=payload).json()
+    assert first == retry
+    assert first["error"] == "PINNED_INPUT_OUTCOME_UNKNOWN"
+    assert first.get("sent") is not False
+    assert fenced_calls == 1
+
+
+def test_pinned_enter_fences_respawn_after_text_injection(agent_client, monkeypatch):
+    client = agent_client
+    name = "agent-pinned-enter"
+    assert client.post("/v1/sessions", headers=_auth(),
+                       json={"name": name, "agent_type": "shell"}).status_code == 200
+    client.created.append(name)
+    path = f"/v1/sessions/{name}"
+    tmux = client.terminal.tmux
+    before = tmux.get_session(name)
+    status = client.get(path + "/status", headers=_auth()).json()
+    run = tmux._run
+    replaced = False
+
+    def replace_before_enter(args, **kwargs):
+        nonlocal replaced
+        if args[0] == "if-shell" and "send-keys" in args[-2]:
+            run(["respawn-pane", "-k", "-t", before.pane_id])
+            after = tmux.get_session(name)
+            assert after.pane_id == before.pane_id and after.pane_pid != before.pane_pid
+            replaced = True
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(tmux, "_run", replace_before_enter)
+    reply = client.post(path + "/send-pinned", headers=_auth(), json={
+        "expected_instance": status["session_instance"], "text": "printf SHOULD_NOT_RUN",
+        "press_enter": True, "idempotency_key": "pinned-activation",
+    }).json()
+    assert replaced
+    assert reply["error"] == "SESSION_INSTANCE_CHANGED"
+    assert reply["delivery_state"] == "DELIVERY_UNKNOWN"
+    assert "SHOULD_NOT_RUN" not in "\n".join(tmux.capture_lines(name, 20))
