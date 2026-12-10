@@ -32,6 +32,8 @@
       "paths": [
         "terminal_mcp/permissions.py",
         "terminal_mcp/grants.py",
+        "terminal_mcp/task_grants.py",
+        "terminal_mcp/task_grant_hook.py",
         "terminal_mcp/cf_access.py",
         "terminal_mcp/enrollment.py",
         "terminal_mcp/auth_throttle.py"
