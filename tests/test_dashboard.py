@@ -1659,6 +1659,7 @@ def test_dashboard_mobile_batch_no_unexpected_route_changes(read_config):
         "/dashboard/api/work/continue": {"POST"},
         "/dashboard/api/work/control": {"POST"},
         "/dashboard/api/work/approve": {"POST"},
+        "/dashboard/api/work/revoke": {"POST"},
         # Project Knowledge, runbook registry, Work Policy and telemetry --
         # a later, separate feature. All four are READS: they render status
         # panels on the Work page. None can index the map, run a procedure,

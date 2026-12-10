@@ -289,6 +289,11 @@ class WorkService:
                 return {"error": "ANALYSIS_GATE_REFUSED", "work_id": work_id,
                         "detail": str(exc), "analysis_gate": exc.verdict.as_dict(),
                         "tasks": created}
+            except ws.ApprovalRefused as exc:
+                # A gate that is not PASS keeps the run out of READY; once the
+                # owner has decided, `work_control resume` moves it on.
+                return {"error": "APPROVAL_GATE_NOT_PASS", "work_id": work_id,
+                        "code": exc.code, "detail": str(exc), "tasks": created}
         self.store.record_event(work_id, kind="planned",
                                 summary=f"{len(created)} task(s) queued on {run.lane}",
                                 actor=actor)
@@ -429,6 +434,12 @@ class WorkService:
         for approval in pending:
             unmet.append({"reason": "APPROVAL_PENDING", "approval_id": approval["approval_id"],
                           "summary": approval["summary"]})
+        # Completion needs the gate aggregate to be PASS: a REJECTED, REVOKED,
+        # EXPIRED, unaudited or untrusted gate is as unmet as a pending one.
+        for gate in self.store.gate_aggregate(work_id)["gates"]:
+            if gate["verdict"] != ws.GATE_PASS and gate["code"] != "APPROVAL_PENDING":
+                unmet.append({"reason": "APPROVAL_NOT_PASS", "approval_id": gate["approval_id"],
+                              "verdict": gate["verdict"], "code": gate["code"]})
 
         return {"work_id": work_id, "satisfied": not unmet, "unmet": unmet,
                 "done_criteria": list(run.done_criteria),
@@ -596,9 +607,24 @@ class WorkService:
         if action not in mapping:
             return {"error": "UNKNOWN_ACTION", "action": action,
                     "known": sorted(mapping)}
+        if action == "resume" and run.lane:
+            # Before the transition and before queue.resume: a lane that any
+            # active run vetoes (its gate is not PASS, or it waits for an
+            # approval) is not resumed -- by anyone, the owner included. The
+            # owner releases a gate by deciding it, never by resuming past it.
+            try:
+                veto = self.store.lane_veto(run.lane, exclude_work_id=work_id)
+            except Exception as exc:  # noqa: BLE001 -- unknown is not "no veto"
+                return {"error": "RESUME_REFUSED", "code": "LANE_VETO_UNKNOWN",
+                        "detail": f"{type(exc).__name__}: {exc}"}
+            if veto["vetoed"]:
+                return {"error": "RESUME_REFUSED", "code": "LANE_VETOED",
+                        "reasons": veto["reasons"]}
         try:
             updated = self.store.transition_run(work_id, mapping[action], actor=actor,
                                                 reason=reason)
+        except ws.ApprovalRefused as exc:
+            return {"error": "TRANSITION_REFUSED", "code": exc.code, "detail": str(exc)}
         except ws.WorkError as exc:
             return {"error": "INVALID_TRANSITION", "detail": str(exc)}
         if self.queue is not None and run.lane:
@@ -617,44 +643,90 @@ class WorkService:
 
     def request_approval(self, work_id: str, *, kind: str, summary: str,
                          requested_by: str, work_task_id: str | None = None,
-                         detail: str | None = None) -> dict[str, Any]:
+                         detail: str | None = None,
+                         scope: dict[str, Any] | None = None) -> dict[str, Any]:
         run = self.store.get_run(work_id)
         if run is None:
             return {"error": "UNKNOWN_WORK", "work_id": work_id}
-        approval = self.store.request_approval(
-            work_id, kind=kind, summary=summary, requested_by=requested_by,
-            work_task_id=work_task_id, detail=detail)
-        # The RUN waits, but only if it was running: independent branches are
-        # allowed to continue, which is why the gate lives on the approval
-        # record rather than on the whole lane.
-        if run.state in (ws.RUNNING, ws.VERIFYING):
-            try:
-                self.store.transition_run(work_id, ws.WAITING_APPROVAL, actor=requested_by,
-                                          reason=summary)
-            except ws.WorkError:
-                pass
-        return {"approval": approval}
+        try:
+            # A RUNNING/VERIFYING run is parked in the gate's own transaction.
+            # A run in another state is not parked, but its pending gate still
+            # vetoes the whole lane (coordinator) and every release transition
+            # (store). A reused approval (same scope, still live) is not a new
+            # gate, so nothing waits.
+            approval = self.store.request_approval(
+                work_id, kind=kind, summary=summary, requested_by=requested_by,
+                work_task_id=work_task_id, detail=detail, scope=scope, park=True)
+        except ws.ApprovalRefused as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        reused = bool(approval.pop("reused", False))
+        result: dict[str, Any] = {"approval": approval}
+        if scope is not None:
+            result["reused"] = reused
+        return result
 
     def decide_approval(self, approval_id: str, *, decision: str, decided_by: str,
-                        note: str | None = None) -> dict[str, Any]:
+                        note: str | None = None, verified_identity: str | None = None,
+                        expires_in_seconds: Any = None,
+                        owner_identities: Any = None) -> dict[str, Any]:
+        # The store does the refusal, the decision, its audit event and the
+        # release/block of a parked run in ONE transaction under the write
+        # lock (F04). A pending gate holds its lane's dispatch, so an APPROVED
+        # without owner authority -- a scoped owner approval or a verified
+        # identity the owner policy accepts -- is refused (P1-04, Decision A).
         try:
             approval = self.store.decide_approval(approval_id, decision=decision,
-                                                  decided_by=decided_by, note=note)
+                                                  decided_by=decided_by, note=note,
+                                                  verified_identity=verified_identity,
+                                                  expires_in_seconds=expires_in_seconds,
+                                                  owner_identities=owner_identities,
+                                                  release=True)
+        except ws.ApprovalRefused as exc:
+            if exc.code != "OWNER_AUTHORITY_REQUIRED":
+                return {"error": "APPROVAL_REFUSED", "code": exc.code, "detail": str(exc)}
+            owner_code = getattr(exc, "owner_code", None)
+            pending = self.store.get_approval(approval_id)
+            if pending is not None:
+                self.store.record_event(
+                    pending["work_id"], work_task_id=pending["work_task_id"],
+                    kind="approval_release_refused",
+                    summary=f"OWNER_AUTHORITY_REQUIRED: {pending['summary']}",
+                    detail=f"{approval_id} {owner_code}", actor=decided_by)
+            return {"error": "APPROVAL_REFUSED", "code": "OWNER_AUTHORITY_REQUIRED",
+                    "owner_code": owner_code,
+                    "detail": "this gate holds a run's dispatch; only the verified owner "
+                              "(or a scoped owner approval) may approve it"}
         except ws.WorkError as exc:
-            return {"error": "APPROVAL_REFUSED", "detail": str(exc)}
-        work_id = approval["work_id"]
-        run = self.store.get_run(work_id)
-        if run and run.state == ws.WAITING_APPROVAL:
-            still_pending = self.store.approvals_for(work_id, pending_only=True)
-            if not still_pending:
-                target = ws.RUNNING if decision == ws.APPROVAL_APPROVED else ws.BLOCKED
-                try:
-                    self.store.transition_run(work_id, target, actor=decided_by,
-                                              reason=None if target == ws.RUNNING
-                                              else "approval rejected")
-                except ws.WorkError:
-                    pass
-        return {"approval": approval, "work": (self.store.get_run(work_id) or run).as_dict()}
+            return {"error": "APPROVAL_REFUSED",
+                    "code": getattr(exc, "code", "APPROVAL_REFUSED"), "detail": str(exc)}
+        # What this decision is worth: an owner-scoped approval can satisfy
+        # authorize(); a legacy one only moves the run's workflow, never
+        # authority -- and says whether its decider was even verified.
+        if approval.get("scope_digest") is not None:
+            authority = "OWNER_SCOPED"
+        elif verified_identity and str(verified_identity).strip():
+            authority = "LEGACY_WORKFLOW"
+        else:
+            authority = "LEGACY_UNVERIFIED"
+        run = self.store.get_run(approval["work_id"])
+        return {"approval": approval, "work": run.as_dict() if run else None,
+                "authority": authority}
+
+    def revoke_approval(self, approval_id: str, *, verified_identity: str | None,
+                        note: str | None = None,
+                        owner_identities: Any = None) -> dict[str, Any]:
+        try:
+            return {"approval": self.store.revoke_approval(
+                approval_id, verified_identity=verified_identity, note=note,
+                owner_identities=owner_identities)}
+        except ws.ApprovalRefused as exc:
+            return {"error": "REVOKE_REFUSED", "code": exc.code, "detail": str(exc)}
+
+    def authorize(self, work_id: str, *, kind: str, scope: Any,
+                  work_task_id: str | None = None, actor: str | None = None) -> dict[str, Any]:
+        """Pre-action gate shared by every surface; see WorkStore.authorize."""
+        return self.store.authorize(work_id, kind=kind, scope=scope,
+                                    work_task_id=work_task_id, actor=actor)
 
     # -- observability ---------------------------------------------------------
 

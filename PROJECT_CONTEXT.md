@@ -1,3 +1,79 @@
+## 2026-12-09 (re-review) — PR #177 P1-04 residual: a legacy approval cannot release a parked run (same branch, DEV only)
+
+The Codex re-review of `d0829e89` closed P1-01, P1-02, P1-03 and P2-01. It left P1-04 open: `WorkService.decide_approval` released a WAITING_APPROVAL run to RUNNING on a self-named MCP legacy approval, and `work_loop._advance` then re-enabled the lane's auto-dispatch.
+
+- **Classification map:**
+  - No trusted "protected vs safe" classification exists.
+  - `work_service.HIGH_RISK_APPROVALS` is defined but has no consumer, and the gate `kind` is a free caller string, so `kind` is **not** used to call anything safe.
+  - The trusted signal is the run being parked in `WAITING_APPROVAL`. `work_loop._advance` (`should_run` = READY/RUNNING/VERIFYING) is the only entrypoint that enables dispatch, and it never does so for a parked run.
+- **Fix:** `WorkService.decide_approval` plus `_owner_authority`, which reuses `work_store._authorized_owner` and `dashboard.approval_owner_emails`.
+  - An APPROVED legacy decision on a gate whose run is parked is refused with `OWNER_AUTHORITY_REQUIRED` (plus `owner_code`) unless the verified identity is an authorized owner. The gate stays PENDING for the owner, and an `approval_release_refused` event is written.
+  - A race where the run gets parked after that check is also covered: the release is withheld.
+  - Scoped approvals and owner-decided legacy gates release as before.
+  - Rejection (the run goes to BLOCKED) and decisions on runs the gate does not hold are unchanged.
+  - New `WorkStore.get_approval`.
+- **Test contract change:** `tests/test_work_runtime.py::test_a_pending_approval_stops_the_run_completing` now releases with a verified owner. It previously asserted the very behaviour P1-04 forbids.
+- **Tests:** `tests/test_work_legacy_release.py` drives MCP and the real `WorkCoordinatorLoop` with a spy on `queue.set_auto_dispatch`; no send happens. Evidence: `~/workspace/task-artifacts/owner-driven-orchestration-v1-p104-20261209/`.
+- **Residual, found while mapping and not fixed (out of the approved scope):** `work_control` pause then resume (WAITING_APPROVAL→PAUSED→READY) lets any MCP caller un-park a run while its gate is still PENDING, after which the coordinator re-enables dispatch. This bypass predates the legacy approval change and applies to scoped gates too. It needs its own owner-approved fix, for example refusing `resume` while a gate is pending without owner authority.
+
+## 2026-12-09 (later) — PR #177 Codex review closure: P1-01..P1-04, P2-01 (same branch, DEV only)
+
+Codex review of `aef630e5` (CHANGES_REQUIRED) asked for five fixes. All five are now closed with targeted tests in `tests/test_work_approval_hardening.py`. Evidence: `~/workspace/task-artifacts/owner-driven-orchestration-v1-review-fix-20261209/`.
+
+- **P1-01 owner policy, not just authentication:**
+  - New `DashboardConfig.approval_owner_emails` (loader `_load_dashboard_config`, lower-cased, default `()`).
+  - `work_store._authorized_owner` makes scoped decide and revoke require a verified identity **and** membership. The codes are `OWNER_IDENTITY_UNVERIFIED` → `OWNER_POLICY_UNCONFIGURED` → `OWNER_NOT_AUTHORIZED`.
+  - The dashboard approve and revoke routes pass server config, never request data.
+  - **Production impact:** no production config was changed, so scoped decisions fail closed until the owner sets `dashboard.approval_owner_emails` themselves.
+- **P1-02 DB integrity (migration 4 `_harden_approvals`):**
+  - Drops `trg_work_approvals_immutable` and adds the triggers `trg_work_approvals_insert` (rows are born PENDING and bound to a task of their own run), `trg_work_approvals_update` (legal transitions only, immutable request/scope/final/revoke fields, no pending pre-fill, no self-decider, expiry only on APPROVED scoped rows) and `trg_work_approvals_no_delete` (a cascade from deleting a run is also refused).
+  - **Limit:** a trigger cannot authenticate a raw writer; anyone who can write the file can drop triggers. As defence in depth, `authorize` and same-scope reuse honour a decision only if its `approval_decided` event (same transaction) exists (`_decision_audited`). A shape-valid raw `UPDATE` therefore gives `FAIL DECISION_UNAUDITED`. A writer who also forges the event is not detectable at this layer.
+- **P1-03:** `_check_task_binding` (`UNKNOWN_TASK` / `TASK_NOT_IN_RUN`) runs in `request_approval`, on both the legacy and the scoped path, and in `authorize`, which records a FAIL event. The insert trigger enforces the same relation in storage. Existing rows are not rewritten.
+- **P1-04 legacy:**
+  - Unscoped approvals stay readable and keep their **workflow** effect: they resume the run and clear done-criteria.
+  - They grant **no authority**: `authorize` reads only scoped rows.
+  - `WorkService.decide_approval` returns `authority` = `OWNER_SCOPED` | `LEGACY_WORKFLOW` (decided by a verified identity) | `LEGACY_UNVERIFIED` (MCP or self-declared). The `approval_decided` event detail is now `"<approval_id> legacy-(un)verified [note]"` (it used to be the bare note).
+  - No existing rows were backfilled.
+- **P2-01:** approval create, decide and revoke now write their state and their event (`WorkStore._insert_event`, which does not commit) in one transaction. A losing CAS or dedup writes no event.
+
+**Still HOLD (integration, not claimed closed):**
+- Revocation can race between `authorize` PASS and dispatch. That needs a dispatch-time check or fence once `authorize` is wired into start/queue (#164/#176/#172/#173).
+- The Durable Task ID null on fb3cd9d5 remains unexplained.
+- Golden SPEC Waiting Event V1.2 F01–F10 has not been located.
+
+## 2026-12-09 — Owner-Driven Orchestration V1: scope-bound owner approval (branch `agent/claude/owner-scoped-approval-20261209`, DEV only, not merged/deployed)
+
+**Why:** the owner approved V1 for DEV/code/test only. The G0 inventory found the approval path was the gap. `work_approvals` had no scope, expiry or revocation. MCP `work_approve` trusted a self-declared `decided_by`. A retry after approval opened a new gate. Inventory: `~/workspace/task-artifacts/owner-driven-orchestration-v1-20261209/G0-INVENTORY.md`.
+
+**Change (one canonical path, no new DB/queue/daemon):**
+- `terminal_mcp/work_store.py`:
+  - Migration 3 `_add_approval_scope` adds the columns `scope_digest`, `scope_json` (redacted), `expires_at`, `revoked_*`.
+  - A unique pending index on (work, kind, task, digest) makes duplicate concurrent asks collapse into one gate.
+  - Trigger `trg_work_approvals_immutable` makes identity, scope, a final decision and a revocation immutable.
+  - Functions: `approval_scope_digest`, `request_approval(scope=)` (reuses a live same-scope approval as `reused: true`), `decide_approval(verified_identity=, expires_in_seconds=)`, `revoke_approval`, `authorize` (PASS/HOLD/FAIL, with every check written as an `approval_checked` work event).
+- `work_service.py`: the same functions. A reused approval does not park the run in WAITING_APPROVAL.
+- `mcp_app.py`:
+  - `work_request_approval(scope_json=)`;
+  - new tool `work_authorize`;
+  - `work_approve` passes `verified_identity=None`, so a scoped gate can't be decided over MCP (`OWNER_IDENTITY_UNVERIFIED`).
+- `dashboard.py`:
+  - `/dashboard/api/work/approve` passes the CF Access email as `verified_identity` plus `expires_in_seconds`;
+  - new `/dashboard/api/work/revoke` (owner-only, behind the mutation guard).
+- Legacy unscoped approvals are unchanged, including the self-declared MCP decider. This is a known residual risk: changing it would break existing callers.
+
+**Must preserve:**
+- Only a server-verified identity decides or revokes a scoped approval. Today that means CF Access on the dashboard, so it needs `dashboard.cloudflare_access_team_domain`/`audience` configured.
+- The digest is the binding; constraint key order does not matter.
+- Expiry is set by the decider (1 s to 30 d).
+- Revocation never kills running work; the next `authorize` fails closed.
+
+**Not done (HOLD, other owners):**
+- `authorize` is not yet wired into `terminal_turn start`/queue dispatch. compact_tools/direct_task belong to #164/#176/#172/#173, so wire it after they land.
+- No push to ChatGPT exists. Delivery is the durable receipt plus `work_events_since`/`work_recover`.
+- Golden SPEC Waiting Event V1.2 F01–F10 text was not found in any repo, GitHub thread or node, so it is unmapped.
+
+**Tests:** see the PR body for exact counts. New file: `tests/test_work_scoped_approval.py`. Inventory guards updated: `tests/test_server.py`, `tests/test_dashboard.py`.
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.

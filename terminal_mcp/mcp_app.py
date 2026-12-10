@@ -2596,24 +2596,69 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         service = _work_service()
         if service is None:
             return {"error": "WORK_RUNTIME_UNAVAILABLE"}
+        # MCP has no server-verified owner identity, so verified_identity is
+        # None: a SCOPED approval cannot be decided here (fails closed with
+        # OWNER_IDENTITY_UNVERIFIED); the owner decides it on the dashboard.
+        # An unscoped (legacy) gate still decides here for compatibility, but
+        # the result says authority=LEGACY_UNVERIFIED: it moves the run's
+        # workflow and is never accepted by work_authorize.
         return service.decide_approval(approval_id, decision=decision.upper(),
-                                       decided_by=decided_by, note=note or None)
+                                       decided_by=decided_by, note=note or None,
+                                       verified_identity=None)
+
+    def _scope_from_json(scope_json: str) -> tuple[dict | None, dict | None]:
+        import json as _json
+
+        if not scope_json:
+            return None, None
+        try:
+            return _json.loads(scope_json), None
+        except (TypeError, ValueError) as exc:
+            return None, {"error": "SCOPE_INVALID", "code": "SCOPE_INVALID",
+                          "verdict": "FAIL", "detail": f"scope_json: {exc}"}
 
     @server.tool()
     def work_request_approval(work_id: str, kind: str, summary: str, requested_by: str,
-                              detail: str = "") -> dict:
+                              detail: str = "", scope_json: str = "") -> dict:
         """Open an approval gate on a Work run -- production deploy, a
         destructive change, a credential change, or anything else irreversible
         enough that a human should see it first.
 
         Independent tasks keep running: the gate lives on the approval record,
         not on the whole lane.
+
+        `scope_json` ({"action","target","constraints"}) binds the gate to
+        exactly that scope: asking again with the same scope after the owner
+        approved returns the same approval (`reused: true`), never a new ask.
         """
         service = _work_service()
         if service is None:
             return {"error": "WORK_RUNTIME_UNAVAILABLE"}
+        scope, error = _scope_from_json(scope_json)
+        if error is not None:
+            return error
         return service.request_approval(work_id, kind=kind, summary=summary,
-                                        requested_by=requested_by, detail=detail or None)
+                                        requested_by=requested_by, detail=detail or None,
+                                        scope=scope)
+
+    @server.tool()
+    def work_authorize(work_id: str, kind: str, scope_json: str,
+                       work_task_id: str = "", actor: str = "") -> dict:
+        """Check BEFORE acting whether the owner approved exactly this scope.
+
+        verdict PASS (approval_id to cite), HOLD (APPROVAL_PENDING) or FAIL
+        (APPROVAL_REQUIRED, SCOPE_NOT_APPROVED, APPROVAL_EXPIRED,
+        APPROVAL_REVOKED, APPROVAL_REJECTED). Same server check as the
+        dashboard; each call is an audited work event.
+        """
+        service = _work_service()
+        if service is None:
+            return {"error": "WORK_RUNTIME_UNAVAILABLE"}
+        scope, error = _scope_from_json(scope_json)
+        if error is not None:
+            return error
+        return service.authorize(work_id, kind=kind, scope=scope,
+                                 work_task_id=work_task_id or None, actor=actor or None)
 
     @server.tool()
     def work_control(work_id: str, action: str, actor: str = "", reason: str = "") -> dict:
