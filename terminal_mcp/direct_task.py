@@ -567,6 +567,17 @@ RECOVERY_KEY_PREFIX = "dt-recovery:"
 SUCCESSOR_READY_TIMEOUT_SECONDS = 120.0
 
 
+def repo_snapshot(evidence: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The comparable part of a node repo-evidence answer, or None if unknown."""
+    if not isinstance(evidence, dict) or evidence.get("exists") is not True:
+        return None
+    if evidence.get("repo_valid") is not True:
+        return {"repo_valid": False}
+    if not evidence.get("head"):
+        return None
+    return {"repo_valid": True, "head": evidence.get("head"), "branch": evidence.get("branch")}
+
+
 def _nothing_sent(task: dict[str, Any]) -> bool:
     """True only when no input can have reached the agent for this task."""
     return (not task.get("dispatches") and task.get("input_sent_at") is None
@@ -644,6 +655,7 @@ class DirectTaskSupervisor:
                  status: Callable[[str], dict], tail: Callable[[str, int], dict],
                  activate: Callable[[str, str], dict] | None = None,
                  admit: Callable[[dict[str, Any]], dict] | None = None,
+                 repo_probe: Callable[[str, str], dict | None] | None = None,
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
@@ -654,6 +666,7 @@ class DirectTaskSupervisor:
         self._tail = tail
         self._activate = activate
         self._admit = admit
+        self._repo_probe = repo_probe
         self.clock = clock
         self.settle_seconds = float(settle_seconds)
         self.accept_wait_seconds = float(accept_wait_seconds)
@@ -813,6 +826,10 @@ class DirectTaskSupervisor:
         key = _CONTEXT_META + task["task_id"]
         node = task["target"].rpartition("/")[0] or None
         value = {"cwd": cwd, "agent": agent, "node": node}
+        if self.store.get_meta(key) is None and cwd and node:
+            # Pin the repository state the task was bound to (read-only node
+            # probe, once). Recovery later requires the SAME head/branch.
+            value["repo"] = repo_snapshot(self._repo_probe(node, cwd) if self._repo_probe else None)
         if self.store.claim_meta(key, json.dumps(value, sort_keys=True)):
             return
         try:

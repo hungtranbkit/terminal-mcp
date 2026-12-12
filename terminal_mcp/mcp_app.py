@@ -382,7 +382,10 @@ def build_mcp(service: TerminalService | None = None,
                 controller.terminal_create_session,
                 ownership=lambda session, node_id: controller.ownership.get(session, node_id),
                 input_allowed=lambda name: terminal._input_authorized_with_grant(
-                    name, None, revalidate_identity=False)[0]),
+                    name, None, revalidate_identity=False)[0],
+                repo_probe=controller.node_repo_evidence),
+            # Pins the original target's repository head/branch once, read-only.
+            repo_probe=controller.node_repo_evidence,
             # In-call look for execution evidence so a fast start can say
             # RUNNING honestly; the loop carries the rest.
             accept_wait_seconds=float(os.environ.get("TERMINAL_MCP_SUPERVISE_ACCEPT_WAIT", "6")),

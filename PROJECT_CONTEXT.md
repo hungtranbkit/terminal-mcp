@@ -7,11 +7,16 @@
   4. Context: the original target's observed cwd/agent/node is pinned in `recovery_context:<id>` at first observation (status already returns `cwd`). Unknown gives CONTEXT_UNKNOWN; a changed cwd gives CONTEXT_AMBIGUOUS. Create uses the same cwd and the SAME node only (no auto placement).
   5. Readiness: the successor (key prefix dt-recovery:) sends nothing until the pane shows the expected agent IDLE at its composer. Otherwise wait_reason READINESS_UNVERIFIED, and FAILED after 120s with nothing sent.
   6. Permission: the static input policy is checked for the recovery name BEFORE create (INPUT_NOT_AUTHORIZED, nothing created). grant_mode stays "none".
+  7. Repository context (review cycle 1 finding P1-3):
+     - At first observation the supervisor pins `repo` = {repo_valid, head, branch} from the read-only node probe `ControllerService.node_repo_evidence(node, cwd)` (the existing /v1/repo-evidence).
+     - Admission re-probes and requires an exact match. Otherwise: CONTEXT_CHANGED; or CONTEXT_UNVERIFIED when the probe is unavailable or nothing was pinned. Nothing is created in either case.
 - Tests:
-  - tests/test_direct_task_admission.py: 17 cases.
-  - Behavioral RED on ed6d37ca: 13 failed / 4 passed, all assertion failures.
-  - GREEN: 17/17; with test_direct_task_recovery, 28/28 across 3 runs.
-  - Scoped regression (22 files): 788 passed / 0 failed.
+  - tests/test_direct_task_admission.py: 20 cases.
+  - Behavioral RED:
+    - cycle 1 on ed6d37ca: 13 failed / 4 passed;
+    - cycle 2 on 0e3b239e: B15-B17 + W01 failed, 16 passed.
+  - GREEN: with test_direct_task_recovery, 31/31 across 3 runs.
+  - Scoped regression (22 files): 791 passed / 0 failed.
 - Evidence: ~/workspace/task-artifacts/self-healing-v160-final-20261212/. Task dt_91ddea5672f548f8.
 - Residual: remote nodes running an older agent may not report `cwd`, so their tasks stay CONTEXT_UNKNOWN (fail closed). Per-send incarnation binding (session_generation) remains V1.4 scope.
 

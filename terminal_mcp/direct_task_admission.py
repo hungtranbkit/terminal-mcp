@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from .direct_task import repo_snapshot
+
 RECOVERY_SESSION_PREFIX = "recover-"
 _USABLE_STATES = {"READY", "CREATED"}
 _LIVE_OWNERSHIP = {"ACTIVE"}
@@ -35,7 +37,8 @@ def recovery_session_name(task_id: str) -> str:
 
 def make_recovery_admitter(create_session: Callable[..., dict[str, Any]], *,
                            ownership: Callable[[str, str], Any] | None = None,
-                           input_allowed: Callable[[str], bool] | None = None
+                           input_allowed: Callable[[str], bool] | None = None,
+                           repo_probe: Callable[[str, str], dict | None] | None = None
                            ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def pending(reason: str, **extra: Any) -> dict[str, Any]:
         return {"status": "PENDING", "reason": reason, **extra}
@@ -58,6 +61,15 @@ def make_recovery_admitter(create_session: Callable[..., dict[str, Any]], *,
             return pending("NODE_UNKNOWN: the original node is not recorded")
         if ownership is None:
             return pending("IDENTITY_SOURCE_UNAVAILABLE: no controller ownership registry")
+        pinned = context.get("repo")
+        if not pinned:
+            return pending("CONTEXT_UNVERIFIED: no repository snapshot was pinned for the "
+                           "original target; the path alone does not prove the code context")
+        current = repo_snapshot(repo_probe(node, cwd) if repo_probe else None)
+        if current is None:
+            return pending("CONTEXT_UNVERIFIED: the node could not prove the directory/repository now")
+        if current != pinned:
+            return pending(f"CONTEXT_CHANGED: pinned {pinned} != current {current}")
         name = recovery_session_name(task["task_id"])
         if input_allowed is None or not input_allowed(name):
             return pending("INPUT_NOT_AUTHORIZED: the recovery session would not accept input "
@@ -83,7 +95,7 @@ def make_recovery_admitter(create_session: Callable[..., dict[str, Any]], *,
         session = result.get("session") or name
         return {"status": "ADMITTED", "target": f"{where}/{session}", "agent": agent,
                 "evidence": {"created": True, "state": state, "node_id": where, "session": session,
-                             "cwd": cwd, "instance_id": owned["instance_id"],
+                             "cwd": cwd, "repo": current, "instance_id": owned["instance_id"],
                              "generation": owned["generation"]}}
 
     def verify(evidence: dict[str, Any]) -> bool:

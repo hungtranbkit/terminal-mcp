@@ -98,19 +98,40 @@ class Controller:
     def ownership_get(self, session, node_id):
         return self.rows.get((session, node_id))
 
+    #: Read-only node repo evidence by cwd; None = the node cannot answer.
+    repos: dict = {}
+
+    def repo(self, node_id, cwd):
+        if self.repos is None:
+            return None
+        return self.repos.get(cwd, {"exists": True, "repo_valid": True,
+                                    "head": "a" * 40, "branch": "feat/lane"})
+
 
 def _admitter(ctl, allowed=True):
-    kw = {"ownership": ctl.ownership_get, "input_allowed": lambda name: allowed}
-    try:
-        return make_recovery_admitter(ctl.terminal_create_session, **kw)
-    except TypeError:  # G1.1 signature (RED baseline): no identity/permission inputs
-        return make_recovery_admitter(ctl.terminal_create_session)
+    kw = {"ownership": ctl.ownership_get, "input_allowed": lambda name: allowed,
+          "repo_probe": ctl.repo}
+    # Older signatures are tried in turn so a RED run against an earlier
+    # candidate exercises that candidate's real behavior, not a TypeError.
+    for drop in ((), ("repo_probe",), ("repo_probe", "ownership", "input_allowed")):
+        try:
+            return make_recovery_admitter(ctl.terminal_create_session,
+                                          **{k: v for k, v in kw.items() if k not in drop})
+        except TypeError:
+            continue
+    raise AssertionError("no compatible make_recovery_admitter signature")
 
 
 def _sup(tmp_path, fleet, clock, ctl, allowed=True):
-    return DirectTaskSupervisor(DirectTaskStore(tmp_path / "direct.db"), send=fleet.send,
-                                status=fleet.status, tail=fleet.tail, clock=clock, settle_seconds=5,
-                                admit=_admitter(ctl, allowed))
+    kw = {"admit": _admitter(ctl, allowed)}
+    try:
+        return DirectTaskSupervisor(DirectTaskStore(tmp_path / "direct.db"), send=fleet.send,
+                                    status=fleet.status, tail=fleet.tail, clock=clock,
+                                    settle_seconds=5, repo_probe=ctl.repo, **kw)
+    except TypeError:  # pre-G1.3 signature (RED baseline)
+        return DirectTaskSupervisor(DirectTaskStore(tmp_path / "direct.db"), send=fleet.send,
+                                    status=fleet.status, tail=fleet.tail, clock=clock,
+                                    settle_seconds=5, **kw)
 
 
 def _ticks(sup, clock, n=40, step=70.0):
@@ -390,11 +411,17 @@ def test_w01_mcp_app_wires_admit_to_controller(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(ControllerService, "terminal_create_session",
                         lambda self, *a, **kw: calls.append((a, kw)) or {"error": "NO_ELIGIBLE_NODE"})
+    evidence = {"exists": True, "repo_valid": True, "head": "c" * 40, "branch": "feat/lane"}
+    monkeypatch.setattr(ControllerService, "node_repo_evidence",
+                        lambda self, node_id, cwd: dict(evidence))
     mcp_app.build_mcp()
     admit = captured["admit"]
+    assert captured["repo_probe"](NODE, CWD)["head"] == "c" * 40
     task = {"task_id": "dt_0123456789abcdef", "target": f"{NODE}/old", "mode": "agent",
             "agent": "claude", "dispatches": 0, "input_sent_at": None,
-            "recovery_context": {"cwd": CWD, "agent": "claude", "node": NODE}}
+            "recovery_context": {"cwd": CWD, "agent": "claude", "node": NODE,
+                                 "repo": {"repo_valid": True, "head": "c" * 40,
+                                          "branch": "feat/lane"}}}
     decision = admit(task)
     # the static policy in an empty test config denies input -> nothing created
     assert decision["status"] == "PENDING"
@@ -405,3 +432,57 @@ def test_w01_mcp_app_wires_admit_to_controller(tmp_path, monkeypatch):
     assert callable(getattr(admit, "verify", None))
     assert admit.verify({"session": "recover-0123456789abcdef", "node_id": NODE,
                          "instance_id": "$1@1", "generation": 1}) is False
+
+
+# B15 same path, different commit at admission -> CONTEXT_CHANGED, nothing created.
+def test_b15_head_changed_at_same_path_is_not_admitted(tmp_path):
+    fleet, clock = Fleet(), Clock()
+    ctl = Controller(fleet)
+    ctl.repos = {}
+    sup = _sup(tmp_path, fleet, clock, ctl)
+    target = f"{NODE}/orig"
+    fleet.add(target, state="RUNNING")
+    fleet.panes[target]["busy"] = 10**6
+    tid = sup.start(target, text="x", mode="agent", idempotency_key="k15")["task"]["task_id"]
+    for _ in range(3):
+        clock.now += 3
+        sup.tick()
+    # the worktree at the SAME path is now checked out at another commit
+    ctl.repos = {CWD: {"exists": True, "repo_valid": True, "head": "b" * 40, "branch": "feat/lane"}}
+    fleet.panes.pop(target)
+    for _ in range(60):
+        clock.now += 70
+        sup.tick()
+        if sup.store.get(tid)["state"] == "FAILED":
+            break
+    assert ctl.calls == [] and fleet.sent == []
+    assert _rec(sup, tid)["readmission"].startswith("PENDING:1:CONTEXT_CHANGED")
+
+
+# B16 node cannot prove the repository at admission -> CONTEXT_UNVERIFIED, nothing created.
+def test_b16_repo_evidence_unavailable_at_admission(tmp_path):
+    fleet, clock = Fleet(), Clock()
+    ctl = Controller(fleet)
+    ctl.repos = {}
+    sup = _sup(tmp_path, fleet, clock, ctl)
+    real_readmit = sup.readmit
+
+    def readmit(task):
+        ctl.repos = None  # node agent stopped answering repo evidence
+        return real_readmit(task)
+
+    sup.readmit = readmit
+    tid = _lose(sup, fleet, clock)
+    assert ctl.calls == []
+    assert _rec(sup, tid)["readmission"].startswith("PENDING:1:CONTEXT_UNVERIFIED")
+
+
+# B17 no repository snapshot could be pinned for the original -> never admitted.
+def test_b17_no_pinned_repo_snapshot_is_unverified(tmp_path):
+    fleet, clock = Fleet(), Clock()
+    ctl = Controller(fleet)
+    ctl.repos = None
+    sup = _sup(tmp_path, fleet, clock, ctl)
+    tid = _lose(sup, fleet, clock)
+    assert ctl.calls == []
+    assert _rec(sup, tid)["readmission"].startswith("PENDING:1:CONTEXT_UNVERIFIED")
