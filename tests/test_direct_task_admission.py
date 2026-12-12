@@ -539,3 +539,38 @@ def test_b20_clean_identical_repo_is_admitted_with_evidence(tmp_path):
     assert rec["readmission"].startswith("ADMITTED:")
     assert rec["admission"]["repo"]["head"] == "a" * 40 and rec["admission"]["repo"]["clean"] is True
     assert len(ctl.calls) == 1 and ctl.calls[0]["cwd"] == CWD
+
+
+@pytest.mark.parametrize("evidence", [
+    {"exists": True, "repo_valid": True, "clean": True, "head": "a" * 40, "branch": "feat/lane"},
+    {"exists": True, "repo_valid": True, "clean": True, "status_lines": None,
+     "head": "a" * 40, "branch": "feat/lane"},
+    {"exists": True, "repo_valid": True, "clean": True, "status_lines": "",
+     "head": "a" * 40, "branch": "feat/lane"},
+    {"exists": True, "repo_valid": True, "clean": True, "status_lines": [" M x.py"],
+     "head": "a" * 40, "branch": "feat/lane"},
+    {"exists": True, "repo_valid": True, "clean": True, "status_lines": [], "dirty": True,
+     "head": "a" * 40, "branch": "feat/lane"},
+    {"exists": True, "repo_valid": True, "clean": "yes", "status_lines": [],
+     "head": "a" * 40, "branch": "feat/lane"},
+], ids=["missing", "null", "malformed", "clean_with_lines", "dirty_flag_conflict", "clean_not_bool"])
+# B21 absent/malformed/contradictory status evidence is UNKNOWN, never clean.
+def test_b21_untrusted_status_evidence_is_unknown_not_clean(tmp_path, evidence):
+    fleet, clock = Fleet(), Clock()
+    ctl = Controller(fleet)
+    ctl.repos = {CWD: evidence}  # untrusted from the very first observation onward
+    sup = _sup(tmp_path, fleet, clock, ctl)
+    tid = _lose(sup, fleet, clock)
+    assert ctl.calls == [] and fleet.sent == []
+    assert _rec(sup, tid)["readmission"].startswith("PENDING:1:CONTEXT_UNVERIFIED")
+
+
+# B22 explicit empty status on both sides still admits (positive control for B21).
+def test_b22_explicit_empty_status_is_trusted(tmp_path):
+    fleet, clock = Fleet(), Clock()
+    ctl = Controller(fleet)
+    ctl.repos = {CWD: {"exists": True, "repo_valid": True, "clean": True, "dirty": False,
+                       "status_lines": [], "head": "a" * 40, "branch": "feat/lane"}}
+    sup = _sup(tmp_path, fleet, clock, ctl)
+    tid = _lose(sup, fleet, clock)
+    assert _rec(sup, tid)["readmission"].startswith("ADMITTED:")

@@ -578,10 +578,19 @@ def repo_snapshot(evidence: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     if evidence.get("repo_valid") is not True:
         return {"repo_valid": False}
-    if not evidence.get("head") or not isinstance(evidence.get("clean"), bool):
+    head, branch, clean = evidence.get("head"), evidence.get("branch"), evidence.get("clean")
+    lines = evidence.get("status_lines")
+    # Absent, malformed or self-contradictory evidence is UNKNOWN (None),
+    # never an empty/clean status: only an explicit list counts, and a tree
+    # that claims to be clean must report exactly zero status lines.
+    if (not isinstance(head, str) or not head or not isinstance(clean, bool)
+            or not isinstance(lines, list) or not all(isinstance(line, str) for line in lines)
+            or (branch is not None and not isinstance(branch, str))
+            or (clean and lines) or (not clean and not lines)
+            or ("dirty" in evidence and evidence["dirty"] is not (not clean))):
         return None
-    return {"repo_valid": True, "head": evidence.get("head"), "branch": evidence.get("branch"),
-            "clean": evidence["clean"], "status_lines": list(evidence.get("status_lines") or [])}
+    return {"repo_valid": True, "head": head, "branch": branch, "clean": clean,
+            "status_lines": list(lines)}
 
 
 def _nothing_sent(task: dict[str, Any]) -> bool:
