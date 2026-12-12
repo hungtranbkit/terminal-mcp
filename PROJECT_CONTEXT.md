@@ -1,3 +1,17 @@
+## 2026-12-12: Self-healing v1.6.0 MERGED (PR #178); canary deploy on HOLD
+- Merge: PR #178 merged as 1ae1f212532f3bcc6e629f31bbd48d55167ed0a3 (tree 7d9bff97, identical to reviewed candidate 467375db).
+  - 6/6 PR checks passed.
+  - Independent Codex review cycle 4 is GO (all four P1s closed, 0 new P0/P1).
+  - Evidence: ~/workspace/task-artifacts/self-healing-v160-closure-20261212/.
+- Runtime: HP terminal-mcp-http still runs release 591b411 (drop-in pr143-591b411). Self-healing is NOT live.
+- Why deploy is held:
+  - Main is 48 commits / ~10 PRs ahead of 591b411 (#138, #141, #142, #148-#152, #157, #158). #142 must follow newer node agents (see the node-agent ordering note).
+  - The established mechanism (release worktree + last-sorting drop-in + restart) replaces the single LIVE controller; the runbook has no isolated canary instance.
+- Next (AI):
+  - an isolated staging canary of 1ae1f212 on Dell, with separate XDG state and a separate tmux socket, exercising re-admission, fencing and uncertain-replay denial;
+  - prepare a release packet covering the backlog with a node-agent-first order and a rollback drop-in.
+- Next (owner): authorize the release train that includes the 591b411..0f3d2e4d backlog (not only self-healing), and a controller restart window.
+
 ## 2026-12-12: G1.2 recovery re-admission, independent-review P1s closed (local DEV, on G1.1 ed6d37ca; not pushed or deployed)
 - Wiring: `mcp_app.py` wires `admit=make_recovery_admitter(controller.terminal_create_session, ownership=controller.ownership.get, input_allowed=<static input policy, no grant>)`.
 - Invariants (preserve them):
