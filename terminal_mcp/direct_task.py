@@ -543,6 +543,69 @@ _NEXT_ACTIONS = {
 }
 
 
+RECOVERY_AI_RESOLVABLE = "AI_RESOLVABLE"
+RECOVERY_UNCERTAIN_EFFECT = "UNCERTAIN_EFFECT"
+RECOVERY_ADMIN_BLOCKED = "ADMIN_BLOCKED"
+#: Re-admissions per original task (deduped by a derived idempotency key).
+MAX_READMISSIONS = 1
+_READMIT_META = "recovery_readmit:"
+
+
+def _nothing_sent(task: dict[str, Any]) -> bool:
+    """True only when no input can have reached the agent for this task."""
+    return (not task.get("dispatches") and task.get("input_sent_at") is None
+            and task.get("receipt") in (None, RECEIPT_PERSISTED, RECEIPT_NOT_SENT))
+
+
+def _admin(what: str, where: str, how: str) -> dict[str, str]:
+    return {"what": _clip(what, 300) or "", "where": _clip(where, 200) or "",
+            "how": _clip(how, 300) or ""}
+
+
+def classify_recovery(task: dict[str, Any], readmission: str | None = None) -> dict[str, Any]:
+    """Policy 1.6.0 FAILURE RECOVERY class of a task, derived only from stored fields.
+
+    AI_RESOLVABLE: the server already recovers it (observe backoff, Enter-only
+    composer recovery) or nothing was sent, so a deduped re-admission is safe.
+    UNCERTAIN_EFFECT: input may have reached the agent: read back first, never
+    replay. ADMIN_BLOCKED: only a demonstrated human decision, with what/where/how.
+    ``readmission`` is the stored re-admission record for a FAILED task.
+    """
+    state, target = task.get("state"), task.get("target") or ""
+    if state in ("DONE", "CANCELLED"):
+        return {"class": None, "action": "NONE", "replay_allowed": False, "admin": None}
+    uncertain = (state == "DISPATCH_UNCERTAIN" or task.get("receipt") == RECEIPT_UNCERTAIN
+                 or (state == "FAILED" and not _nothing_sent(task)))
+    if uncertain:
+        return {"class": RECOVERY_UNCERTAIN_EFFECT, "action": "READ_BACK_FIRST",
+                "replay_allowed": False, "admin": None,
+                "detail": "input may have reached the agent: reconcile from the target's own "
+                          "output; never resend or re-admit automatically"}
+    if state == "BLOCKED":
+        return {"class": RECOVERY_ADMIN_BLOCKED, "action": "OWNER_DECISION", "replay_allowed": False,
+                "admin": _admin(task.get("reason") or "the agent reported TMCP-BLOCKED",
+                                target, "read the agent's reason in the target and decide; then "
+                                "supervise again with a NEW idempotency_key if approved")}
+    if state == "WAITING_INPUT":
+        return {"class": RECOVERY_ADMIN_BLOCKED, "action": "OWNER_DECISION", "replay_allowed": False,
+                "admin": _admin("a prompt/dialog in the session needs an authorization decision",
+                                target, "inspect the target pane and answer it; never auto-trust")}
+    if state == "STUCK_COMPOSER":
+        if (task.get("recovery_attempts") or 0) < MAX_RECOVERY_ATTEMPTS:
+            return {"class": RECOVERY_AI_RESOLVABLE, "action": "ENTER_ONLY_RECOVERY",
+                    "replay_allowed": False, "admin": None}
+        return {"class": RECOVERY_ADMIN_BLOCKED, "action": "OWNER_DECISION", "replay_allowed": False,
+                "admin": _admin("bounded Enter-only recovery exhausted; prompt still unsent",
+                                target, "press Enter in the session, or supervise_cancel")}
+    if state == "FAILED":  # nothing sent (uncertain handled above)
+        return {"class": RECOVERY_AI_RESOLVABLE, "action": "READMIT", "replay_allowed": True,
+                "admin": None, "readmission": readmission or "NOT_ATTEMPTED"}
+    if task.get("last_error_hop"):
+        return {"class": RECOVERY_AI_RESOLVABLE, "action": "OBSERVE_BACKOFF", "replay_allowed": False,
+                "admin": None, "next_observe_at": task.get("next_observe_at")}
+    return {"class": None, "action": "NONE", "replay_allowed": False, "admin": None}
+
+
 class DirectTaskSupervisor:
     """Drives supervised tasks. All I/O goes through injected, guarded callables.
 
@@ -564,6 +627,7 @@ class DirectTaskSupervisor:
     def __init__(self, store: DirectTaskStore, *, send: Callable[[str, str, str], dict],
                  status: Callable[[str], dict], tail: Callable[[str, int], dict],
                  activate: Callable[[str, str], dict] | None = None,
+                 admit: Callable[[dict[str, Any]], dict] | None = None,
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
@@ -573,6 +637,7 @@ class DirectTaskSupervisor:
         self._status = status
         self._tail = tail
         self._activate = activate
+        self._admit = admit
         self.clock = clock
         self.settle_seconds = float(settle_seconds)
         self.accept_wait_seconds = float(accept_wait_seconds)
@@ -707,7 +772,54 @@ class DirectTaskSupervisor:
                 _log.exception("direct task tick failed for %s", task.get("task_id"))
                 continue
             counts[task["state"]] = counts.get(task["state"], 0) + 1
+            if task["state"] == "FAILED":
+                try:  # outside the lock: re-admission persists through start()
+                    self.readmit(task)
+                except Exception:  # noqa: BLE001
+                    _log.exception("direct task re-admission failed for %s", task.get("task_id"))
         return counts
+
+    def readmit(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Bounded, deduped re-admission of a FAILED task that never sent input.
+
+        The successor is a NEW task created through start() (same admission,
+        exclusive-target and dedup gates) under a key derived from the
+        original, so a concurrent or repeated call returns the same successor.
+        The outcome, ADMITTED or PENDING with its reason, is stored durably.
+        """
+        task = self.store.get(task["task_id"]) or task
+        meta_key = _READMIT_META + task["task_id"]
+        prior = self.store.get_meta(meta_key)
+        if prior and prior.startswith("ADMITTED:"):
+            return {"status": "ADMITTED", "deduplicated": True, "successor": prior.split(":", 2)[1]}
+        cls = classify_recovery(task, prior)
+        if cls["action"] != "READMIT":
+            return {"status": "NOT_ELIGIBLE", "recovery": cls}
+        if ":readmit-" in (task.get("idempotency_key") or ""):
+            # A successor is never re-admitted again: the chain is bounded to one hop.
+            return {"status": "NOT_ELIGIBLE", "reason": "SUCCESSOR_NOT_READMITTED", "recovery": cls}
+        attempts = int(prior.split(":", 2)[1]) if prior and prior.startswith("PENDING:") else 0
+        if attempts >= MAX_READMISSIONS:
+            return {"status": "PENDING", "reason": prior}
+        def pending(reason: str) -> dict[str, Any]:
+            self.store.set_meta(meta_key, f"PENDING:{attempts + 1}:{_clip(reason, 300)}")
+            return {"status": "PENDING", "reason": reason}
+        if self._admit is None:
+            return pending("NO_ADMISSION_ADAPTER: no official session admission is wired here")
+        decision = self._admit(dict(task)) or {}
+        target = decision.get("target")
+        if decision.get("status") != "ADMITTED" or not isinstance(target, str) or not target:
+            return pending(str(decision.get("reason") or decision.get("error") or "NOT_ADMITTED"))
+        steps = [step.replace(task["task_id"], TASK_ID_PLACEHOLDER) for step in task["steps"]]
+        result = self.start(target, steps=steps, max_continuations=task["max_continuations"],
+                            continue_text=task.get("continue_text"), mode="auto",
+                            idempotency_key=f"{task.get('idempotency_key') or task['task_id']}:readmit-1")
+        successor = (result.get("task") or {}).get("task_id")
+        if result.get("status") == "FAILED" or not successor:
+            return pending(f"ADMISSION_REFUSED: {result.get('error') or result.get('status')}")
+        self.store.set_meta(meta_key, f"ADMITTED:{successor}:{target}")
+        return {"status": "ADMITTED", "successor": successor, "target": target,
+                "successor_state": (result.get("task") or {}).get("state")}
 
     def watcher_health(self) -> dict[str, Any]:
         raw = None
@@ -759,6 +871,8 @@ class DirectTaskSupervisor:
             "created_at": task["created_at"], "updated_at": task["updated_at"],
             "completed_at": task["completed_at"],
             "next_action": next_action,
+            "recovery": classify_recovery(
+                task, self.store.get_meta(_READMIT_META + task["task_id"]) if state == "FAILED" else None),
             "watcher": self.watcher_health(),
             "marker_format": "TMCP-DONE:<task_id> | TMCP-BLOCKED:<task_id> <reason>",
         }

@@ -1,3 +1,21 @@
+## 2026-12-12: G1 self-healing recovery classes (policy 1.6.0). Local DEV candidate, not committed or deployed
+- What changed:
+  - `orchestration_policy.py`: v1.6.0. FAILURE_RECOVERY gains AI_RESOLVABLE / UNCERTAIN_EFFECT / ADMIN_BLOCKED, plus 4 new CRITICAL_INVARIANTS. `docs/CHATGPT_ORCHESTRATION_POLICY.md` was regenerated.
+  - `direct_task.py`: pure `classify_recovery(task)`, exposed as `recovery` in the supervise_status view, derived from stored fields only (no schema change).
+  - `DirectTaskSupervisor(admit=...)` gains an optional injected admission callable, and a new `readmit(task)` method.
+- Re-admission rules:
+  - Only a FAILED task that sent nothing (dispatches=0, no input_sent_at, receipt PERSISTED/NOT_SENT) is re-admitted.
+  - It is re-admitted ONCE, as a NEW successor task through `start()` (same exclusive-target and dedup gates), under key `<orig key>:readmit-1`.
+  - The outcome is stored in the existing `direct_task_meta` table as `recovery_readmit:<task_id>`: ADMITTED:<succ>:<target>, or PENDING:<n>:<reason>.
+  - A successor is never re-admitted. tick() calls readmit outside the lock.
+  - Anything that may have sent input is UNCERTAIN_EFFECT: READ_BACK_FIRST, no replay, admit never called.
+- Residual: `mcp_app.py` does NOT wire `admit` yet. In production, a re-admission stays durable `PENDING:1:NO_ADMISSION_ADAPTER`; that is honest, not success.
+  - Next: an admission adapter that picks an existing IDLE, unclaimed session of the same agent type on an online node through the existing capacity/lease gates (or terminal_create_session under owner lane policy), with an owner GO.
+- Tests:
+  - new `tests/test_direct_task_recovery.py`: 11 cases. RED on base 0f3d2e4d is an ImportError at collection; GREEN is 11/11.
+  - Scoped regression (19 files + new): base 686 passed / 0 failed; candidate 701 passed / 0 failed.
+- Evidence: ~/workspace/task-artifacts/self-healing-ai-first-g1-20261212/. Task dt_c4192a0ea8a1428a.
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.
