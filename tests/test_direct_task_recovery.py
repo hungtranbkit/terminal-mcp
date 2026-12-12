@@ -58,6 +58,18 @@ class Fleet:
         return {"output": "\n".join(self._p(target)["out"][-lines:] + ["❯ "])}
 
 
+def _fixed(target, calls=None, agent="claude"):
+    """Admitter fixture honouring the G1.2 contract (identity evidence + verify)."""
+    def admit(task):
+        if calls is not None:
+            calls.append(task)
+        return {"status": "ADMITTED", "target": target, "agent": agent,
+                "evidence": {"instance_id": "$1@1", "generation": 1, "session": target,
+                             "node_id": None}}
+    admit.verify = lambda evidence: True
+    return admit
+
+
 def _sup(tmp_path: Path, fleet: Fleet, clock: Clock, **kw) -> DirectTaskSupervisor:
     return DirectTaskSupervisor(DirectTaskStore(tmp_path / "direct.db"), send=fleet.send,
                                 status=fleet.status, tail=fleet.tail, clock=clock,
@@ -79,6 +91,7 @@ def _fail_unsent(tmp_path, admit=None, key="k-orig"):
         calls.append(task)
         return admit(task) if admit else None
 
+    counted.verify = getattr(admit, "verify", None)
     sup = _sup(tmp_path, fleet, clock, admit=counted if admit else None)
     started = sup.start("gone", text=f"do it {TASK_ID_PLACEHOLDER}", mode="agent", idempotency_key=key)
     tid = started["task"]["task_id"]
@@ -89,7 +102,7 @@ def _fail_unsent(tmp_path, admit=None, key="k-orig"):
 # R01 successor is itself lost: bounded to one hop, no re-admission chain.
 def test_r01_successor_is_never_readmitted_again(tmp_path):
     sup, fleet, clock, tid, calls = _fail_unsent(
-        tmp_path, admit=lambda t: {"status": "ADMITTED", "target": "also-gone"})
+        tmp_path, admit=_fixed("also-gone"))
     view = sup.get(tid, refresh=False)["task"]
     assert view["state"] == "FAILED" and view["recovery"]["class"] == RECOVERY_AI_RESOLVABLE
     successor = view["recovery"]["readmission"].split(":")[1]
@@ -101,7 +114,7 @@ def test_r01_successor_is_never_readmitted_again(tmp_path):
 
 def test_r01b_successor_receives_prompt_with_its_own_id(tmp_path):
     fleet, clock = Fleet(spare={"exists": True, "busy": 0, "out": [], "error": None}), Clock()
-    sup = _sup(tmp_path, fleet, clock, admit=lambda t: {"status": "ADMITTED", "target": "spare"})
+    sup = _sup(tmp_path, fleet, clock, admit=_fixed("spare"))
     tid = sup.start("gone", text=f"do it {TASK_ID_PLACEHOLDER}", mode="agent",
                     idempotency_key="k1")["task"]["task_id"]
     _run(sup, clock)
@@ -112,7 +125,7 @@ def test_r01b_successor_receives_prompt_with_its_own_id(tmp_path):
     successor = rec.split(":")[1]
     succ = sup.get(successor, refresh=False)["task"]
     assert succ["target"] == "spare" and succ["dispatches"] >= 1
-    assert sup.store.get(successor)["idempotency_key"] == "k1:readmit-1"
+    assert sup.store.get(successor)["idempotency_key"] == "dt-recovery:" + tid
     assert {t for t, *_ in fleet.sent} == {"spare"}
     assert all(successor in k for *_, k in fleet.sent)
     assert successor in fleet.sent[0][1] and tid not in fleet.sent[0][1]
@@ -121,10 +134,10 @@ def test_r01b_successor_receives_prompt_with_its_own_id(tmp_path):
 # R02 dedup: repeated and concurrent re-admission yields exactly one successor.
 def test_r02_repeated_and_concurrent_readmit_one_successor(tmp_path):
     fleet, clock = Fleet(spare={"exists": True, "busy": 0, "out": [], "error": None}), Clock()
-    sup = _sup(tmp_path, fleet, clock, admit=lambda t: {"status": "ADMITTED", "target": "spare"})
+    sup = _sup(tmp_path, fleet, clock, admit=_fixed("spare"))
     tid = sup.start("gone", text="x", mode="agent", idempotency_key="k2")["task"]["task_id"]
     _run(sup, clock)
-    other = _sup(tmp_path, fleet, clock, admit=lambda t: {"status": "ADMITTED", "target": "spare"})
+    other = _sup(tmp_path, fleet, clock, admit=_fixed("spare"))
     results = []
     threads = [threading.Thread(target=lambda s=s: results.append(s.readmit(s.store.get(tid))))
                for s in (sup, other, sup)]
@@ -163,7 +176,7 @@ def test_r05_sent_then_lost_is_uncertain_never_replayed(tmp_path):
                   spare={"exists": True, "busy": 0, "out": [], "error": None})
     clock, admitted = Clock(), []
     sup = _sup(tmp_path, fleet, clock,
-               admit=lambda t: admitted.append(t) or {"status": "ADMITTED", "target": "spare"})
+               admit=_fixed("spare", admitted))
     tid = sup.start("a", text="write once", mode="agent", idempotency_key="k5")["task"]["task_id"]
     _run(sup, clock, ticks=2, step=3)
     assert len(fleet.sent) == 1
@@ -187,7 +200,7 @@ def test_r06_dispatch_uncertain_classified_read_back_first():
 def test_r07_admitted_target_with_active_task_is_refused(tmp_path):
     fleet = Fleet(spare={"exists": True, "busy": 0, "out": [], "error": None})
     clock = Clock()
-    sup = _sup(tmp_path, fleet, clock, admit=lambda t: {"status": "ADMITTED", "target": "spare"})
+    sup = _sup(tmp_path, fleet, clock, admit=_fixed("spare"))
     lane = sup.start("spare", text="other lane", mode="agent", idempotency_key="lane")
     tid = sup.start("gone", text="x", mode="agent", idempotency_key="k7")["task"]["task_id"]
     _run(sup, clock, ticks=40, step=70)

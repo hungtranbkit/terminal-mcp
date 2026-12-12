@@ -1,19 +1,19 @@
-## 2026-12-12: G1.1 closes NO_ADMISSION_ADAPTER (local DEV, on top of G1 9054d78f; not pushed or deployed)
-- New `terminal_mcp/direct_task_admission.py`: `make_recovery_admitter(create_session)`. `mcp_app.py` wires it as `admit=make_recovery_admitter(controller.terminal_create_session)`, the controller's own guarded admission (placement/capacity/cwd/protected-name/permission rules unchanged).
-- Rules:
-  - It creates only this task's deterministic session `recover-<task hex>`, with grant_mode="none" and the default cwd.
-  - It never claims another IDLE session, since nothing proves one is unclaimed by another lane.
-  - SESSION_ALREADY_EXISTS on that own name means the same task's earlier or concurrent attempt, so it is reused.
-  - Placement: same node first, then `auto` once, only for node/capacity errors. Authorization errors are recorded, with no fallback.
-  - Unknown agent type gives PENDING AGENT_TYPE_UNKNOWN. Any sent input gives REFUSED (uncertain effect).
-- Durable evidence uses the existing `direct_task_meta`:
-  - `recovery_readmit:<id>`, ADMITTED or PENDING;
-  - `recovery_admission:<id>`, a created/reused evidence JSON.
-  - supervise_status `recovery.successor` reports input_sent and execution_confirmed separately.
-- Race fix: a losing concurrent admitter re-checks the successor key and never overwrites ADMITTED with PENDING.
+## 2026-12-12: G1.2 recovery re-admission, independent-review P1s closed (local DEV, on G1.1 ed6d37ca; not pushed or deployed)
+- Wiring: `mcp_app.py` wires `admit=make_recovery_admitter(controller.terminal_create_session, ownership=controller.ownership.get, input_allowed=<static input policy, no grant>)`.
+- Invariants (preserve them):
+  1. Identity: success needs the controller ownership row's instance_id + generation. SESSION_ALREADY_EXISTS is never ownership (PENDING NAME_COLLISION_UNPROVEN). Resume after a crash re-verifies the recorded instance/generation against `controller.ownership` (state ACTIVE), else IDENTITY_UNVERIFIED.
+  2. Fence: `DirectTaskStore.claim_meta` (INSERT OR IGNORE into the existing direct_task_meta) grants one exclusive claim per task. Only the holder calls create. A crash between create and evidence leaves CLAIM_UNRESOLVED (no second create, no send).
+  3. Successor binding: the successor key is the internal `dt-recovery:<task_id>`. ADMITTED is recorded only if the successor row matches target, steps, continuations and agent (else SUCCESSOR_BINDING_MISMATCH).
+  4. Context: the original target's observed cwd/agent/node is pinned in `recovery_context:<id>` at first observation (status already returns `cwd`). Unknown gives CONTEXT_UNKNOWN; a changed cwd gives CONTEXT_AMBIGUOUS. Create uses the same cwd and the SAME node only (no auto placement).
+  5. Readiness: the successor (key prefix dt-recovery:) sends nothing until the pane shows the expected agent IDLE at its composer. Otherwise wait_reason READINESS_UNVERIFIED, and FAILED after 120s with nothing sent.
+  6. Permission: the static input policy is checked for the recovery name BEFORE create (INPUT_NOT_AUTHORIZED, nothing created). grant_mode stays "none".
 - Tests:
-  - tests/test_direct_task_admission.py, 10 cases, including a W01 real build_mcp wiring check. RED on 9054d78 is an ImportError at collection; GREEN passes.
-  - Scoped regression (G1's 19 files + both recovery files + test_access_policy): 781 passed, 0 failed.
+  - tests/test_direct_task_admission.py: 17 cases.
+  - Behavioral RED on ed6d37ca: 13 failed / 4 passed, all assertion failures.
+  - GREEN: 17/17; with test_direct_task_recovery, 28/28 across 3 runs.
+  - Scoped regression (22 files): 788 passed / 0 failed.
+- Evidence: ~/workspace/task-artifacts/self-healing-v160-final-20261212/. Task dt_91ddea5672f548f8.
+- Residual: remote nodes running an older agent may not report `cwd`, so their tasks stay CONTEXT_UNKNOWN (fail closed). Per-send incarnation binding (session_generation) remains V1.4 scope.
 
 ## 2026-12-12: G1 self-healing recovery classes (policy 1.6.0). Local DEV candidate, not committed or deployed
 - What changed:
