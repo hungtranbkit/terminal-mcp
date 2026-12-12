@@ -1,3 +1,20 @@
+## 2026-12-12: G1.1 closes NO_ADMISSION_ADAPTER (local DEV, on top of G1 9054d78f; not pushed or deployed)
+- New `terminal_mcp/direct_task_admission.py`: `make_recovery_admitter(create_session)`. `mcp_app.py` wires it as `admit=make_recovery_admitter(controller.terminal_create_session)`, the controller's own guarded admission (placement/capacity/cwd/protected-name/permission rules unchanged).
+- Rules:
+  - It creates only this task's deterministic session `recover-<task hex>`, with grant_mode="none" and the default cwd.
+  - It never claims another IDLE session, since nothing proves one is unclaimed by another lane.
+  - SESSION_ALREADY_EXISTS on that own name means the same task's earlier or concurrent attempt, so it is reused.
+  - Placement: same node first, then `auto` once, only for node/capacity errors. Authorization errors are recorded, with no fallback.
+  - Unknown agent type gives PENDING AGENT_TYPE_UNKNOWN. Any sent input gives REFUSED (uncertain effect).
+- Durable evidence uses the existing `direct_task_meta`:
+  - `recovery_readmit:<id>`, ADMITTED or PENDING;
+  - `recovery_admission:<id>`, a created/reused evidence JSON.
+  - supervise_status `recovery.successor` reports input_sent and execution_confirmed separately.
+- Race fix: a losing concurrent admitter re-checks the successor key and never overwrites ADMITTED with PENDING.
+- Tests:
+  - tests/test_direct_task_admission.py, 10 cases, including a W01 real build_mcp wiring check. RED on 9054d78 is an ImportError at collection; GREEN passes.
+  - Scoped regression (G1's 19 files + both recovery files + test_access_policy): 781 passed, 0 failed.
+
 ## 2026-12-12: G1 self-healing recovery classes (policy 1.6.0). Local DEV candidate, not committed or deployed
 - What changed:
   - `orchestration_policy.py`: v1.6.0. FAILURE_RECOVERY gains AI_RESOLVABLE / UNCERTAIN_EFFECT / ADMIN_BLOCKED, plus 4 new CRITICAL_INVARIANTS. `docs/CHATGPT_ORCHESTRATION_POLICY.md` was regenerated.

@@ -549,6 +549,7 @@ RECOVERY_ADMIN_BLOCKED = "ADMIN_BLOCKED"
 #: Re-admissions per original task (deduped by a derived idempotency key).
 MAX_READMISSIONS = 1
 _READMIT_META = "recovery_readmit:"
+_ADMISSION_META = "recovery_admission:"
 
 
 def _nothing_sent(task: dict[str, Any]) -> bool:
@@ -801,7 +802,18 @@ class DirectTaskSupervisor:
         attempts = int(prior.split(":", 2)[1]) if prior and prior.startswith("PENDING:") else 0
         if attempts >= MAX_READMISSIONS:
             return {"status": "PENDING", "reason": prior}
+        successor_key = f"{task.get('idempotency_key') or task['task_id']}:readmit-1"
+
         def pending(reason: str) -> dict[str, Any]:
+            # A concurrent admitter may already have won: report its successor
+            # instead of overwriting a durable ADMITTED record with PENDING.
+            won = self.store.by_idempotency_key(successor_key)
+            current = self.store.get_meta(meta_key) or ""
+            if won is not None or current.startswith("ADMITTED:"):
+                if won is not None and not current.startswith("ADMITTED:"):
+                    self.store.set_meta(meta_key, f"ADMITTED:{won['task_id']}:{won['target']}")
+                return {"status": "ADMITTED", "deduplicated": True,
+                        "successor": won["task_id"] if won else current.split(":", 2)[1]}
             self.store.set_meta(meta_key, f"PENDING:{attempts + 1}:{_clip(reason, 300)}")
             return {"status": "PENDING", "reason": reason}
         if self._admit is None:
@@ -813,11 +825,13 @@ class DirectTaskSupervisor:
         steps = [step.replace(task["task_id"], TASK_ID_PLACEHOLDER) for step in task["steps"]]
         result = self.start(target, steps=steps, max_continuations=task["max_continuations"],
                             continue_text=task.get("continue_text"), mode="auto",
-                            idempotency_key=f"{task.get('idempotency_key') or task['task_id']}:readmit-1")
+                            idempotency_key=successor_key)
         successor = (result.get("task") or {}).get("task_id")
         if result.get("status") == "FAILED" or not successor:
             return pending(f"ADMISSION_REFUSED: {result.get('error') or result.get('status')}")
         self.store.set_meta(meta_key, f"ADMITTED:{successor}:{target}")
+        self.store.set_meta(_ADMISSION_META + task["task_id"],
+                            json.dumps(decision.get("evidence") or {}, sort_keys=True))
         return {"status": "ADMITTED", "successor": successor, "target": target,
                 "successor_state": (result.get("task") or {}).get("state")}
 
@@ -871,11 +885,27 @@ class DirectTaskSupervisor:
             "created_at": task["created_at"], "updated_at": task["updated_at"],
             "completed_at": task["completed_at"],
             "next_action": next_action,
-            "recovery": classify_recovery(
-                task, self.store.get_meta(_READMIT_META + task["task_id"]) if state == "FAILED" else None),
+            "recovery": self._recovery_view(task),
             "watcher": self.watcher_health(),
             "marker_format": "TMCP-DONE:<task_id> | TMCP-BLOCKED:<task_id> <reason>",
         }
+
+    def _recovery_view(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Recovery class plus, once re-admitted, the successor's own receipts:
+        admitted, input sent and execution-confirmed are reported separately."""
+        readmission = (self.store.get_meta(_READMIT_META + task["task_id"])
+                       if task["state"] == "FAILED" else None)
+        view = classify_recovery(task, readmission)
+        if readmission and readmission.startswith("ADMITTED:"):
+            successor = self.store.get(readmission.split(":", 2)[1])
+            evidence = self.store.get_meta(_ADMISSION_META + task["task_id"])
+            view["admission"] = json.loads(evidence) if evidence else None
+            view["successor"] = None if successor is None else {
+                "task_id": successor["task_id"], "target": successor["target"],
+                "state": successor["state"], "receipt": successor.get("receipt"),
+                "input_sent": successor.get("input_sent_at") is not None,
+                "execution_confirmed": successor.get("accepted_at") is not None}
+        return view
 
     def _finish(self, task_id: str, state: str, reason: str) -> dict[str, Any]:
         if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):

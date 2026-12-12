@@ -358,6 +358,7 @@ def build_mcp(service: TerminalService | None = None,
     # Supervised direct tasks (direct_task.py). Every dispatch/observation
     # goes through compact_tools' own guarded, bounded send/status/tail.
     from .direct_task import DirectTaskStore, DirectTaskSupervisor
+    from .direct_task_admission import make_recovery_admitter
     try:
         direct_tasks = DirectTaskSupervisor(
             DirectTaskStore(),
@@ -372,6 +373,10 @@ def build_mcp(service: TerminalService | None = None,
             # text + Enter) submits the composer's OWN content and refuses on
             # an empty composer -- it can never retype or duplicate a prompt.
             activate=lambda target, key: compact_tools.send_task(target, "", idempotency_key=key),
+            # Policy 1.6.0 re-admission of a FAILED never-sent task: only the
+            # controller's own guarded create-session admission, grant_mode
+            # none, no takeover of other sessions (direct_task_admission.py).
+            admit=make_recovery_admitter(controller.terminal_create_session),
             # In-call look for execution evidence so a fast start can say
             # RUNNING honestly; the loop carries the rest.
             accept_wait_seconds=float(os.environ.get("TERMINAL_MCP_SUPERVISE_ACCEPT_WAIT", "6")),
