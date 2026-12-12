@@ -104,8 +104,8 @@ class Controller:
     def repo(self, node_id, cwd):
         if self.repos is None:
             return None
-        return self.repos.get(cwd, {"exists": True, "repo_valid": True,
-                                    "head": "a" * 40, "branch": "feat/lane"})
+        return self.repos.get(cwd, {"exists": True, "repo_valid": True, "clean": True,
+                                    "status_lines": [], "head": "a" * 40, "branch": "feat/lane"})
 
 
 def _admitter(ctl, allowed=True):
@@ -411,7 +411,8 @@ def test_w01_mcp_app_wires_admit_to_controller(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(ControllerService, "terminal_create_session",
                         lambda self, *a, **kw: calls.append((a, kw)) or {"error": "NO_ELIGIBLE_NODE"})
-    evidence = {"exists": True, "repo_valid": True, "head": "c" * 40, "branch": "feat/lane"}
+    evidence = {"exists": True, "repo_valid": True, "clean": True, "status_lines": [],
+                "head": "c" * 40, "branch": "feat/lane"}
     monkeypatch.setattr(ControllerService, "node_repo_evidence",
                         lambda self, node_id, cwd: dict(evidence))
     mcp_app.build_mcp()
@@ -421,7 +422,8 @@ def test_w01_mcp_app_wires_admit_to_controller(tmp_path, monkeypatch):
             "agent": "claude", "dispatches": 0, "input_sent_at": None,
             "recovery_context": {"cwd": CWD, "agent": "claude", "node": NODE,
                                  "repo": {"repo_valid": True, "head": "c" * 40,
-                                          "branch": "feat/lane"}}}
+                                          "branch": "feat/lane", "clean": True,
+                                          "status_lines": []}}}
     decision = admit(task)
     # the static policy in an empty test config denies input -> nothing created
     assert decision["status"] == "PENDING"
@@ -448,7 +450,8 @@ def test_b15_head_changed_at_same_path_is_not_admitted(tmp_path):
         clock.now += 3
         sup.tick()
     # the worktree at the SAME path is now checked out at another commit
-    ctl.repos = {CWD: {"exists": True, "repo_valid": True, "head": "b" * 40, "branch": "feat/lane"}}
+    ctl.repos = {CWD: {"exists": True, "repo_valid": True, "clean": True, "status_lines": [],
+                       "head": "b" * 40, "branch": "feat/lane"}}
     fleet.panes.pop(target)
     for _ in range(60):
         clock.now += 70
@@ -486,3 +489,53 @@ def test_b17_no_pinned_repo_snapshot_is_unverified(tmp_path):
     tid = _lose(sup, fleet, clock)
     assert ctl.calls == []
     assert _rec(sup, tid)["readmission"].startswith("PENDING:1:CONTEXT_UNVERIFIED")
+
+
+def _run_with_repo_change(tmp_path, change):
+    """Pin a clean repo on the original, apply `change` to the node's answer, lose the target."""
+    fleet, clock = Fleet(), Clock()
+    ctl = Controller(fleet)
+    ctl.repos = {}
+    sup = _sup(tmp_path, fleet, clock, ctl)
+    target = f"{NODE}/orig"
+    fleet.add(target, state="RUNNING")
+    fleet.panes[target]["busy"] = 10**6
+    tid = sup.start(target, text="x", mode="agent", idempotency_key="kr")["task"]["task_id"]
+    for _ in range(3):
+        clock.now += 3
+        sup.tick()
+    ctl.repos = {CWD: change}
+    fleet.panes.pop(target)
+    for _ in range(60):
+        clock.now += 70
+        sup.tick()
+        if sup.store.get(tid)["state"] == "FAILED":
+            break
+    return sup, ctl, fleet, tid
+
+
+# B18 same head/branch but uncommitted edits appeared -> never admitted.
+def test_b18_dirty_worktree_at_same_head_is_not_admitted(tmp_path):
+    sup, ctl, fleet, tid = _run_with_repo_change(tmp_path, {
+        "exists": True, "repo_valid": True, "clean": False, "status_lines": [" M app.py"],
+        "head": "a" * 40, "branch": "feat/lane"})
+    assert ctl.calls == [] and fleet.sent == []
+    assert _rec(sup, tid)["readmission"].startswith("PENDING:1:CONTEXT_DIRTY_UNPROVEN")
+
+
+# B19 a non-git directory cannot prove content -> never admitted.
+def test_b19_non_repo_directory_is_unverified(tmp_path):
+    sup, ctl, fleet, tid = _run_with_repo_change(tmp_path, {"exists": True, "repo_valid": False})
+    assert ctl.calls == [] and fleet.sent == []
+    assert _rec(sup, tid)["readmission"].startswith("PENDING:1:CONTEXT_")
+
+
+# B20 positive control: clean, identical head/branch -> admitted with repo evidence recorded.
+def test_b20_clean_identical_repo_is_admitted_with_evidence(tmp_path):
+    sup, ctl, fleet, tid = _run_with_repo_change(tmp_path, {
+        "exists": True, "repo_valid": True, "clean": True, "status_lines": [],
+        "head": "a" * 40, "branch": "feat/lane"})
+    rec = _rec(sup, tid)
+    assert rec["readmission"].startswith("ADMITTED:")
+    assert rec["admission"]["repo"]["head"] == "a" * 40 and rec["admission"]["repo"]["clean"] is True
+    assert len(ctl.calls) == 1 and ctl.calls[0]["cwd"] == CWD

@@ -568,14 +568,20 @@ SUCCESSOR_READY_TIMEOUT_SECONDS = 120.0
 
 
 def repo_snapshot(evidence: dict[str, Any] | None) -> dict[str, Any] | None:
-    """The comparable part of a node repo-evidence answer, or None if unknown."""
+    """The comparable part of a node repo-evidence answer, or None if unknown.
+
+    ``clean`` is kept with the status lines: the probe reports file status,
+    not content, so only a CLEAN tree at an identical head/branch proves the
+    code a recovery would run against (admission refuses anything else).
+    """
     if not isinstance(evidence, dict) or evidence.get("exists") is not True:
         return None
     if evidence.get("repo_valid") is not True:
         return {"repo_valid": False}
-    if not evidence.get("head"):
+    if not evidence.get("head") or not isinstance(evidence.get("clean"), bool):
         return None
-    return {"repo_valid": True, "head": evidence.get("head"), "branch": evidence.get("branch")}
+    return {"repo_valid": True, "head": evidence.get("head"), "branch": evidence.get("branch"),
+            "clean": evidence["clean"], "status_lines": list(evidence.get("status_lines") or [])}
 
 
 def _nothing_sent(task: dict[str, Any]) -> bool:

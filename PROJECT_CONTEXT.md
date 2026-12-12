@@ -10,13 +10,15 @@
   7. Repository context (review cycle 1 finding P1-3):
      - At first observation the supervisor pins `repo` = {repo_valid, head, branch} from the read-only node probe `ControllerService.node_repo_evidence(node, cwd)` (the existing /v1/repo-evidence).
      - Admission re-probes and requires an exact match. Otherwise: CONTEXT_CHANGED; or CONTEXT_UNVERIFIED when the probe is unavailable or nothing was pinned. Nothing is created in either case.
+     - Review cycle 2: file status does not prove content, so only a CLEAN git worktree at an identical head/branch/status is admitted. A dirty tree gives CONTEXT_DIRTY_UNPROVEN; a non-git directory gives CONTEXT_UNVERIFIED (fail closed).
 - Tests:
-  - tests/test_direct_task_admission.py: 20 cases.
+  - tests/test_direct_task_admission.py: 23 cases.
   - Behavioral RED:
     - cycle 1 on ed6d37ca: 13 failed / 4 passed;
-    - cycle 2 on 0e3b239e: B15-B17 + W01 failed, 16 passed.
-  - GREEN: with test_direct_task_recovery, 31/31 across 3 runs.
-  - Scoped regression (22 files): 791 passed / 0 failed.
+    - cycle 2 on 0e3b239e: B15-B17 + W01 failed, 16 passed;
+    - cycle 3 on db3d257e: B18, B20 + W01 failed, 20 passed.
+  - GREEN: with test_direct_task_recovery, 34/34 across 3 runs.
+  - Scoped regression (22 files): 794 passed / 0 failed.
 - Evidence: ~/workspace/task-artifacts/self-healing-v160-final-20261212/. Task dt_91ddea5672f548f8.
 - Residual: remote nodes running an older agent may not report `cwd`, so their tasks stay CONTEXT_UNKNOWN (fail closed). Per-send incarnation binding (session_generation) remains V1.4 scope.
 

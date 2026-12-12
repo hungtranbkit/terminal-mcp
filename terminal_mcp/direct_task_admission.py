@@ -68,6 +68,12 @@ def make_recovery_admitter(create_session: Callable[..., dict[str, Any]], *,
         current = repo_snapshot(repo_probe(node, cwd) if repo_probe else None)
         if current is None:
             return pending("CONTEXT_UNVERIFIED: the node could not prove the directory/repository now")
+        if pinned.get("repo_valid") is not True or current.get("repo_valid") is not True:
+            return pending("CONTEXT_UNVERIFIED: the directory is not a git worktree, so its "
+                           "content cannot be proven unchanged")
+        if not (pinned.get("clean") is True and current.get("clean") is True):
+            return pending("CONTEXT_DIRTY_UNPROVEN: uncommitted changes in the worktree; file "
+                           "status does not prove content, so the exact state cannot be preserved")
         if current != pinned:
             return pending(f"CONTEXT_CHANGED: pinned {pinned} != current {current}")
         name = recovery_session_name(task["task_id"])
