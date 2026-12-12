@@ -1,3 +1,47 @@
+## 2026-12-12: G1.2 recovery re-admission, independent-review P1s closed (local DEV, on G1.1 ed6d37ca; not pushed or deployed)
+- Wiring: `mcp_app.py` wires `admit=make_recovery_admitter(controller.terminal_create_session, ownership=controller.ownership.get, input_allowed=<static input policy, no grant>)`.
+- Invariants (preserve them):
+  1. Identity: success needs the controller ownership row's instance_id + generation. SESSION_ALREADY_EXISTS is never ownership (PENDING NAME_COLLISION_UNPROVEN). Resume after a crash re-verifies the recorded instance/generation against `controller.ownership` (state ACTIVE), else IDENTITY_UNVERIFIED.
+  2. Fence: `DirectTaskStore.claim_meta` (INSERT OR IGNORE into the existing direct_task_meta) grants one exclusive claim per task. Only the holder calls create. A crash between create and evidence leaves CLAIM_UNRESOLVED (no second create, no send).
+  3. Successor binding: the successor key is the internal `dt-recovery:<task_id>`. ADMITTED is recorded only if the successor row matches target, steps, continuations and agent (else SUCCESSOR_BINDING_MISMATCH).
+  4. Context: the original target's observed cwd/agent/node is pinned in `recovery_context:<id>` at first observation (status already returns `cwd`). Unknown gives CONTEXT_UNKNOWN; a changed cwd gives CONTEXT_AMBIGUOUS. Create uses the same cwd and the SAME node only (no auto placement).
+  5. Readiness: the successor (key prefix dt-recovery:) sends nothing until the pane shows the expected agent IDLE at its composer. Otherwise wait_reason READINESS_UNVERIFIED, and FAILED after 120s with nothing sent.
+  6. Permission: the static input policy is checked for the recovery name BEFORE create (INPUT_NOT_AUTHORIZED, nothing created). grant_mode stays "none".
+  7. Repository context (review cycle 1 finding P1-3):
+     - At first observation the supervisor pins `repo` = {repo_valid, head, branch} from the read-only node probe `ControllerService.node_repo_evidence(node, cwd)` (the existing /v1/repo-evidence).
+     - Admission re-probes and requires an exact match. Otherwise: CONTEXT_CHANGED; or CONTEXT_UNVERIFIED when the probe is unavailable or nothing was pinned. Nothing is created in either case.
+     - Review cycle 2: file status does not prove content, so only a CLEAN git worktree at an identical head/branch/status is admitted. A dirty tree gives CONTEXT_DIRTY_UNPROVEN; a non-git directory gives CONTEXT_UNVERIFIED (fail closed).
+     - Review cycle 3 (`repo_snapshot`): absent, null or malformed `status_lines`, a non-bool `clean`, clean-with-lines or not-clean-without-lines, or a `dirty` flag that contradicts `clean` all mean UNKNOWN (None, so CONTEXT_UNVERIFIED), never an empty/clean status.
+- Tests:
+  - tests/test_direct_task_admission.py: 30 cases.
+  - Behavioral RED:
+    - cycle 1 on ed6d37ca: 13 failed / 4 passed;
+    - cycle 2 on 0e3b239e: B15-B17 + W01 failed, 16 passed;
+    - cycle 3 on db3d257e: B18, B20 + W01 failed, 20 passed;
+    - cycle 4 on 9e59ea46: 5 of B21's 6 cases failed (the clean_not_bool case already failed closed), 25 passed.
+  - GREEN: with test_direct_task_recovery, 41/41 across 3 runs.
+  - Scoped regression (22 files): 801 passed / 0 failed.
+- Evidence: ~/workspace/task-artifacts/self-healing-v160-final-20261212/. Task dt_91ddea5672f548f8.
+- Residual: remote nodes running an older agent may not report `cwd`, so their tasks stay CONTEXT_UNKNOWN (fail closed). Per-send incarnation binding (session_generation) remains V1.4 scope.
+
+## 2026-12-12: G1 self-healing recovery classes (policy 1.6.0). Local DEV candidate, not committed or deployed
+- What changed:
+  - `orchestration_policy.py`: v1.6.0. FAILURE_RECOVERY gains AI_RESOLVABLE / UNCERTAIN_EFFECT / ADMIN_BLOCKED, plus 4 new CRITICAL_INVARIANTS. `docs/CHATGPT_ORCHESTRATION_POLICY.md` was regenerated.
+  - `direct_task.py`: pure `classify_recovery(task)`, exposed as `recovery` in the supervise_status view, derived from stored fields only (no schema change).
+  - `DirectTaskSupervisor(admit=...)` gains an optional injected admission callable, and a new `readmit(task)` method.
+- Re-admission rules:
+  - Only a FAILED task that sent nothing (dispatches=0, no input_sent_at, receipt PERSISTED/NOT_SENT) is re-admitted.
+  - It is re-admitted ONCE, as a NEW successor task through `start()` (same exclusive-target and dedup gates), under key `<orig key>:readmit-1`.
+  - The outcome is stored in the existing `direct_task_meta` table as `recovery_readmit:<task_id>`: ADMITTED:<succ>:<target>, or PENDING:<n>:<reason>.
+  - A successor is never re-admitted. tick() calls readmit outside the lock.
+  - Anything that may have sent input is UNCERTAIN_EFFECT: READ_BACK_FIRST, no replay, admit never called.
+- Residual: `mcp_app.py` does NOT wire `admit` yet. In production, a re-admission stays durable `PENDING:1:NO_ADMISSION_ADAPTER`; that is honest, not success.
+  - Next: an admission adapter that picks an existing IDLE, unclaimed session of the same agent type on an online node through the existing capacity/lease gates (or terminal_create_session under owner lane policy), with an owner GO.
+- Tests:
+  - new `tests/test_direct_task_recovery.py`: 11 cases. RED on base 0f3d2e4d is an ImportError at collection; GREEN is 11/11.
+  - Scoped regression (19 files + new): base 686 passed / 0 failed; candidate 701 passed / 0 failed.
+- Evidence: ~/workspace/task-artifacts/self-healing-ai-first-g1-20261212/. Task dt_c4192a0ea8a1428a.
+
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
 - `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.

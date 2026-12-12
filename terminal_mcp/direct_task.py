@@ -514,6 +514,13 @@ class DirectTaskStore:
             connection.execute("INSERT INTO direct_task_meta (key, value) VALUES (?, ?) "
                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
+    def claim_meta(self, key: str, value: str) -> bool:
+        """Insert only if absent; True for the single caller that inserted."""
+        with self._connection() as connection:
+            cursor = connection.execute("INSERT OR IGNORE INTO direct_task_meta (key, value) "
+                                        "VALUES (?, ?)", (key, value))
+            return cursor.rowcount == 1
+
     def get_meta(self, key: str) -> str | None:
         with self._connection() as connection:
             row = connection.execute("SELECT value FROM direct_task_meta WHERE key = ?",
@@ -543,6 +550,104 @@ _NEXT_ACTIONS = {
 }
 
 
+RECOVERY_AI_RESOLVABLE = "AI_RESOLVABLE"
+RECOVERY_UNCERTAIN_EFFECT = "UNCERTAIN_EFFECT"
+RECOVERY_ADMIN_BLOCKED = "ADMIN_BLOCKED"
+_READMIT_META = "recovery_readmit:"
+_ADMISSION_META = "recovery_admission:"
+#: Exclusive per-task admission claim (INSERT-if-absent in direct_task_meta):
+#: only its holder may ask the controller to create a recovery session.
+_CLAIM_META = "recovery_claim:"
+#: Execution context observed on the ORIGINAL target (cwd/agent/node).
+_CONTEXT_META = "recovery_context:"
+#: Internal, immutable successor key namespace (never the caller's key).
+RECOVERY_KEY_PREFIX = "dt-recovery:"
+#: A successor never sends until its pane shows the expected agent idle at
+#: its composer; this long without that evidence -> FAILED, nothing sent.
+SUCCESSOR_READY_TIMEOUT_SECONDS = 120.0
+
+
+def repo_snapshot(evidence: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The comparable part of a node repo-evidence answer, or None if unknown.
+
+    ``clean`` is kept with the status lines: the probe reports file status,
+    not content, so only a CLEAN tree at an identical head/branch proves the
+    code a recovery would run against (admission refuses anything else).
+    """
+    if not isinstance(evidence, dict) or evidence.get("exists") is not True:
+        return None
+    if evidence.get("repo_valid") is not True:
+        return {"repo_valid": False}
+    head, branch, clean = evidence.get("head"), evidence.get("branch"), evidence.get("clean")
+    lines = evidence.get("status_lines")
+    # Absent, malformed or self-contradictory evidence is UNKNOWN (None),
+    # never an empty/clean status: only an explicit list counts, and a tree
+    # that claims to be clean must report exactly zero status lines.
+    if (not isinstance(head, str) or not head or not isinstance(clean, bool)
+            or not isinstance(lines, list) or not all(isinstance(line, str) for line in lines)
+            or (branch is not None and not isinstance(branch, str))
+            or (clean and lines) or (not clean and not lines)
+            or ("dirty" in evidence and evidence["dirty"] is not (not clean))):
+        return None
+    return {"repo_valid": True, "head": head, "branch": branch, "clean": clean,
+            "status_lines": list(lines)}
+
+
+def _nothing_sent(task: dict[str, Any]) -> bool:
+    """True only when no input can have reached the agent for this task."""
+    return (not task.get("dispatches") and task.get("input_sent_at") is None
+            and task.get("receipt") in (None, RECEIPT_PERSISTED, RECEIPT_NOT_SENT))
+
+
+def _admin(what: str, where: str, how: str) -> dict[str, str]:
+    return {"what": _clip(what, 300) or "", "where": _clip(where, 200) or "",
+            "how": _clip(how, 300) or ""}
+
+
+def classify_recovery(task: dict[str, Any], readmission: str | None = None) -> dict[str, Any]:
+    """Policy 1.6.0 FAILURE RECOVERY class of a task, derived only from stored fields.
+
+    AI_RESOLVABLE: the server already recovers it (observe backoff, Enter-only
+    composer recovery) or nothing was sent, so a deduped re-admission is safe.
+    UNCERTAIN_EFFECT: input may have reached the agent: read back first, never
+    replay. ADMIN_BLOCKED: only a demonstrated human decision, with what/where/how.
+    ``readmission`` is the stored re-admission record for a FAILED task.
+    """
+    state, target = task.get("state"), task.get("target") or ""
+    if state in ("DONE", "CANCELLED"):
+        return {"class": None, "action": "NONE", "replay_allowed": False, "admin": None}
+    uncertain = (state == "DISPATCH_UNCERTAIN" or task.get("receipt") == RECEIPT_UNCERTAIN
+                 or (state == "FAILED" and not _nothing_sent(task)))
+    if uncertain:
+        return {"class": RECOVERY_UNCERTAIN_EFFECT, "action": "READ_BACK_FIRST",
+                "replay_allowed": False, "admin": None,
+                "detail": "input may have reached the agent: reconcile from the target's own "
+                          "output; never resend or re-admit automatically"}
+    if state == "BLOCKED":
+        return {"class": RECOVERY_ADMIN_BLOCKED, "action": "OWNER_DECISION", "replay_allowed": False,
+                "admin": _admin(task.get("reason") or "the agent reported TMCP-BLOCKED",
+                                target, "read the agent's reason in the target and decide; then "
+                                "supervise again with a NEW idempotency_key if approved")}
+    if state == "WAITING_INPUT":
+        return {"class": RECOVERY_ADMIN_BLOCKED, "action": "OWNER_DECISION", "replay_allowed": False,
+                "admin": _admin("a prompt/dialog in the session needs an authorization decision",
+                                target, "inspect the target pane and answer it; never auto-trust")}
+    if state == "STUCK_COMPOSER":
+        if (task.get("recovery_attempts") or 0) < MAX_RECOVERY_ATTEMPTS:
+            return {"class": RECOVERY_AI_RESOLVABLE, "action": "ENTER_ONLY_RECOVERY",
+                    "replay_allowed": False, "admin": None}
+        return {"class": RECOVERY_ADMIN_BLOCKED, "action": "OWNER_DECISION", "replay_allowed": False,
+                "admin": _admin("bounded Enter-only recovery exhausted; prompt still unsent",
+                                target, "press Enter in the session, or supervise_cancel")}
+    if state == "FAILED":  # nothing sent (uncertain handled above)
+        return {"class": RECOVERY_AI_RESOLVABLE, "action": "READMIT", "replay_allowed": True,
+                "admin": None, "readmission": readmission or "NOT_ATTEMPTED"}
+    if task.get("last_error_hop"):
+        return {"class": RECOVERY_AI_RESOLVABLE, "action": "OBSERVE_BACKOFF", "replay_allowed": False,
+                "admin": None, "next_observe_at": task.get("next_observe_at")}
+    return {"class": None, "action": "NONE", "replay_allowed": False, "admin": None}
+
+
 class DirectTaskSupervisor:
     """Drives supervised tasks. All I/O goes through injected, guarded callables.
 
@@ -564,6 +669,8 @@ class DirectTaskSupervisor:
     def __init__(self, store: DirectTaskStore, *, send: Callable[[str, str, str], dict],
                  status: Callable[[str], dict], tail: Callable[[str, int], dict],
                  activate: Callable[[str, str], dict] | None = None,
+                 admit: Callable[[dict[str, Any]], dict] | None = None,
+                 repo_probe: Callable[[str, str], dict | None] | None = None,
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
@@ -573,6 +680,8 @@ class DirectTaskSupervisor:
         self._status = status
         self._tail = tail
         self._activate = activate
+        self._admit = admit
+        self._repo_probe = repo_probe
         self.clock = clock
         self.settle_seconds = float(settle_seconds)
         self.accept_wait_seconds = float(accept_wait_seconds)
@@ -583,7 +692,8 @@ class DirectTaskSupervisor:
 
     def start(self, target: str, *, text: str | None = None, steps: list[str] | None = None,
               max_continuations: int | None = None, continue_text: str | None = None,
-              mode: str = "auto", idempotency_key: str | None = None) -> dict[str, Any]:
+              mode: str = "auto", idempotency_key: str | None = None,
+              expect_agent: str | None = None) -> dict[str, Any]:
         items = [item for item in ([text] if text else []) + list(steps or [])]
         if not items:
             return {"status": "FAILED", "error": "TEXT_OR_STEPS_REQUIRED"}
@@ -631,6 +741,7 @@ class DirectTaskSupervisor:
             "receipt": RECEIPT_PERSISTED, "steps": items, "continue_text": continue_text,
             "max_continuations": max_continuations, "idempotency_key": idempotency_key,
             "created_at": now, "updated_at": now,
+            **({"agent": expect_agent} if expect_agent else {}),
         }, exclusive_target=True)
         if task.get("conflict"):
             return {"status": "FAILED", "error": "TARGET_HAS_ACTIVE_SUPERVISED_TASK",
@@ -707,7 +818,146 @@ class DirectTaskSupervisor:
                 _log.exception("direct task tick failed for %s", task.get("task_id"))
                 continue
             counts[task["state"]] = counts.get(task["state"], 0) + 1
+            if task["state"] == "FAILED":
+                try:  # outside the lock: re-admission persists through start()
+                    self.readmit(task)
+                except Exception:  # noqa: BLE001
+                    _log.exception("direct task re-admission failed for %s", task.get("task_id"))
         return counts
+
+    def _record_context(self, task: dict[str, Any], observed: dict[str, Any]) -> None:
+        """Pin the original target's execution context at first observation.
+
+        Never for a successor (its context is inherited, not re-learned). A
+        later, different cwd marks the context AMBIGUOUS, so recovery fails
+        closed instead of guessing which directory the task meant.
+        """
+        if (task.get("idempotency_key") or "").startswith(RECOVERY_KEY_PREFIX):
+            return
+        cwd = observed.get("cwd")
+        agent = agent_of(observed)
+        if not cwd and not agent:
+            return
+        key = _CONTEXT_META + task["task_id"]
+        node = task["target"].rpartition("/")[0] or None
+        value = {"cwd": cwd, "agent": agent, "node": node}
+        if self.store.get_meta(key) is None and cwd and node:
+            # Pin the repository state the task was bound to (read-only node
+            # probe, once). Recovery later requires the SAME head/branch.
+            value["repo"] = repo_snapshot(self._repo_probe(node, cwd) if self._repo_probe else None)
+        if self.store.claim_meta(key, json.dumps(value, sort_keys=True)):
+            return
+        try:
+            stored = json.loads(self.store.get_meta(key) or "{}")
+        except ValueError:
+            stored = {}
+        if stored.get("ambiguous"):
+            return
+        changed = {k: v for k, v in value.items()
+                   if v and stored.get(k) and stored[k] != v}
+        if changed or (cwd and not stored.get("cwd")) or (agent and not stored.get("agent")):
+            merged = {**stored, **{k: v for k, v in value.items() if v and not stored.get(k)}}
+            if changed:
+                merged["ambiguous"] = sorted(changed)
+            self.store.set_meta(key, json.dumps(merged, sort_keys=True))
+
+    def readmit(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Bounded, fenced, payload-bound re-admission of a FAILED never-sent task.
+
+        * one exclusive claim per task (INSERT-if-absent); only the holder
+          asks the controller to create a session, so concurrent callers can
+          never create twice;
+        * the admitter must return a controller-recorded session identity
+          (instance + generation); a crash after create is resumed only by
+          re-verifying that exact identity, never by name;
+        * the successor uses an internal key derived from the immutable
+          task id and must match the full expected binding (target, steps,
+          mode, agent) before ADMITTED is recorded;
+        * the successor itself waits for verified agent readiness.
+        """
+        task = self.store.get(task["task_id"]) or task
+        tid = task["task_id"]
+        meta_key = _READMIT_META + tid
+        prior = self.store.get_meta(meta_key)
+        if prior and prior.startswith("ADMITTED:"):
+            return {"status": "ADMITTED", "deduplicated": True, "successor": prior.split(":", 2)[1]}
+        cls = classify_recovery(task, prior)
+        if cls["action"] != "READMIT":
+            return {"status": "NOT_ELIGIBLE", "recovery": cls}
+        if (task.get("idempotency_key") or "").startswith(RECOVERY_KEY_PREFIX):
+            return {"status": "NOT_ELIGIBLE", "reason": "SUCCESSOR_NOT_READMITTED", "recovery": cls}
+        successor_key = RECOVERY_KEY_PREFIX + tid
+        expected_steps = [step.replace(tid, TASK_ID_PLACEHOLDER) for step in task["steps"]]
+
+        def record_pending(reason: str) -> dict[str, Any]:
+            current = self.store.get_meta(meta_key) or ""
+            if current.startswith("ADMITTED:"):
+                return {"status": "ADMITTED", "deduplicated": True,
+                        "successor": current.split(":", 2)[1]}
+            if current.startswith("PENDING:") and current.split(":", 2)[2] == _clip(reason, 300):
+                return {"status": "PENDING", "reason": reason}  # unchanged: nothing re-recorded
+            count = int(current.split(":", 2)[1]) + 1 if current.startswith("PENDING:") else 1
+            self.store.set_meta(meta_key, f"PENDING:{count}:{_clip(reason, 300)}")
+            return {"status": "PENDING", "reason": reason}
+
+        try:
+            context = json.loads(self.store.get_meta(_CONTEXT_META + tid) or "null")
+        except ValueError:
+            context = None
+        evidence_raw = self.store.get_meta(_ADMISSION_META + tid)
+        evidence = json.loads(evidence_raw) if evidence_raw else None
+        if evidence is None and self._admit is None:
+            return record_pending("NO_ADMISSION_ADAPTER: no official session admission is wired here")
+        claimed = self.store.claim_meta(_CLAIM_META + tid, json.dumps({"claimed_at": self.clock()}))
+        if not claimed:
+            # Another caller holds (or held) the claim. Continue ONLY from a
+            # durably recorded, re-verified identity; otherwise UNKNOWN.
+            if not evidence:
+                try:
+                    outcome = json.loads(self.store.get_meta(_CLAIM_META + tid) or "{}").get("outcome")
+                except ValueError:
+                    outcome = None
+                current = self.store.get_meta(meta_key) or ""
+                if outcome == "PENDING" and current.startswith("PENDING:"):
+                    # The single admission attempt already ended without a
+                    # session; keep its exact reason (bounded: no retry).
+                    return {"status": "PENDING", "reason": current.split(":", 2)[2]}
+                return record_pending("CLAIM_UNRESOLVED: another admission holds the claim and "
+                                      "no verified session identity is recorded")
+        if evidence is None:
+            decision = self._admit({**task, "recovery_context": context}) or {}
+            if decision.get("status") != "ADMITTED" or not decision.get("target") \
+                    or not (decision.get("evidence") or {}).get("instance_id"):
+                out = record_pending(str(decision.get("reason") or decision.get("error")
+                                         or "NOT_ADMITTED"))
+                self.store.set_meta(_CLAIM_META + tid, json.dumps(
+                    {"claimed_at": self.clock(), "outcome": "PENDING"}))
+                return out
+            evidence = {**decision["evidence"], "target": decision["target"],
+                        "agent": decision.get("agent")}
+            self.store.set_meta(_ADMISSION_META + tid, json.dumps(evidence, sort_keys=True))
+        verify = getattr(self._admit, "verify", None)
+        if verify is None or not verify(evidence):
+            return record_pending("IDENTITY_UNVERIFIED: recorded recovery session instance/"
+                                  "generation is not the controller's current one")
+        target = evidence["target"]
+        result = self.start(target, steps=expected_steps, max_continuations=task["max_continuations"],
+                            continue_text=task.get("continue_text"), mode="agent",
+                            idempotency_key=successor_key, expect_agent=evidence.get("agent"))
+        successor = self.store.by_idempotency_key(successor_key)
+        if successor is None:
+            return record_pending(f"ADMISSION_REFUSED: {result.get('error') or result.get('status')}")
+        bound = (successor["target"] == target and successor["steps"] == [
+                     step.replace(TASK_ID_PLACEHOLDER, successor["task_id"]) for step in expected_steps]
+                 and successor["max_continuations"] == task["max_continuations"]
+                 and successor.get("continue_text") == task.get("continue_text")
+                 and successor.get("agent") == evidence.get("agent"))
+        if not bound:
+            return record_pending("SUCCESSOR_BINDING_MISMATCH: the successor key names a task "
+                                  "with a different payload/target")
+        self.store.set_meta(meta_key, f"ADMITTED:{successor['task_id']}:{target}")
+        return {"status": "ADMITTED", "successor": successor["task_id"], "target": target,
+                "successor_state": successor["state"]}
 
     def watcher_health(self) -> dict[str, Any]:
         raw = None
@@ -759,9 +1009,27 @@ class DirectTaskSupervisor:
             "created_at": task["created_at"], "updated_at": task["updated_at"],
             "completed_at": task["completed_at"],
             "next_action": next_action,
+            "recovery": self._recovery_view(task),
             "watcher": self.watcher_health(),
             "marker_format": "TMCP-DONE:<task_id> | TMCP-BLOCKED:<task_id> <reason>",
         }
+
+    def _recovery_view(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Recovery class plus, once re-admitted, the successor's own receipts:
+        admitted, input sent and execution-confirmed are reported separately."""
+        readmission = (self.store.get_meta(_READMIT_META + task["task_id"])
+                       if task["state"] == "FAILED" else None)
+        view = classify_recovery(task, readmission)
+        if readmission and readmission.startswith("ADMITTED:"):
+            successor = self.store.get(readmission.split(":", 2)[1])
+            evidence = self.store.get_meta(_ADMISSION_META + task["task_id"])
+            view["admission"] = json.loads(evidence) if evidence else None
+            view["successor"] = None if successor is None else {
+                "task_id": successor["task_id"], "target": successor["target"],
+                "state": successor["state"], "receipt": successor.get("receipt"),
+                "input_sent": successor.get("input_sent_at") is not None,
+                "execution_confirmed": successor.get("accepted_at") is not None}
+        return view
 
     def _finish(self, task_id: str, state: str, reason: str) -> dict[str, Any]:
         if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
@@ -930,6 +1198,7 @@ class DirectTaskSupervisor:
         if "error" in observed or observed.get("exists") is False:
             return self._observe_failed(task, observed, now)
         turn_state = str(observed.get("state") or "UNKNOWN").upper()
+        self._record_context(task, observed)
         base = {"observe_failures": 0, "last_turn_state": turn_state, "unreachable_since": None,
                 "next_observe_at": None}
         if task.get("last_error_hop"):
@@ -1002,6 +1271,18 @@ class DirectTaskSupervisor:
             return self.store.update(task["task_id"], **base, state="WAITING_INPUT",
                                      wait_reason="SESSION_INPUT_BEFORE_DISPATCH", idle_since=None,
                                      reason=_clip(observed.get("reason")))
+        if (task.get("idempotency_key") or "").startswith(RECOVERY_KEY_PREFIX) and not (
+                turn_state == "IDLE" and task.get("agent")
+                and agent_of(observed) == task["agent"]):
+            # Recovery successor: CREATED/UNKNOWN/startup shell is not READY.
+            # Send nothing until the expected agent is idle at its composer.
+            if now - task["created_at"] >= SUCCESSOR_READY_TIMEOUT_SECONDS:
+                return self.store.update(
+                    task["task_id"], **base, state="FAILED", completed_at=now,
+                    reason="READINESS_UNVERIFIED: expected agent never observed idle at its "
+                           "composer; nothing was sent")
+            return self.store.update(task["task_id"], **base, state="DISPATCHING",
+                                     wait_reason="READINESS_UNVERIFIED", idle_since=None)
         if turn_state == "RUNNING":
             # Busy with something else: wait for it rather than queueing
             # text into a working agent.
