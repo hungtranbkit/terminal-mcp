@@ -1,3 +1,35 @@
+## 2026-12-13: #164 ← #170 ← #176 main-compatible successor (merge of main e6236d2 into #176 7be20696); NOT deployed
+- Why: P0 recurrence on an IDLE Claude target (diagnosis in PR #180, `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`). Live HP is 591b411 without #158 or this stack.
+- Merge conflict was PROJECT_CONTEXT.md only; code merged cleanly. Successor keeps main's self-healing v1.6.0 (#178) and B02 (#141) code intact.
+- Deployment is owned by the existing release train (dt_6ed0ac58 → dt_2f2144ab → Admin Action Pack dt_27089fee); its gates A1/A2 (macbook/nec1 `/v1/resolve-cwd` 404) and B (HP disk floor) still FAIL on 2026-12-13, so nothing was deployed.
+
+## 2026-12-03: start-time STATUS_PROBE_TIMEOUT despite inspect IDLE (branch `fix/direct-start-persist-before-probe-20261203`, stacked on #158, not deployed)
+
+- **Evidence.**
+  - Live HP 591b411 `direct_tasks.db` has no row for any start that returned `STATUS_PROBE_TIMEOUT dispatched=false`. The only matches are reasons quoting it.
+  - `_codex_direct_start` probed before it claimed its idempotency key or wrote anything.
+- **Causes, each reproduced by a test that fails on #158's `e48a325`:**
+  1. **Probe before persist:** a timeout left no durable trace and was returned as final.
+  2. **Own reader refused:** `_bounded_read` refused the SAME request's in-flight reader after its first wait expired. A cold bare-name read (2.9–4.1 s live) therefore could never be observed in one request, while `inspect` (its own key) showed IDLE.
+  3. **Inline owner health probe:** `terminal_status_bounded` and the qualified `resolve_session` ran the owner node's due health probe inline (`/v1/health` plus the execution probe, multi-second HTTP timeouts) regardless of budget. Before the fix this produced exactly `STATUS_PROBE_TIMEOUT`.
+- **Fix:**
+  - `compact_tools.py`: the key is claimed and a `phase=PREFLIGHT, input_sent=false` record stored before the first probe.
+  - The pre-send probe retries `STATUS_PROBE_TIMEOUT` and `NODE_UNREACHABLE` inside `timeout - min(6 s, timeout/2)` and waits on its own reader (`_bounded_read(owner=...)`).
+  - A failed preflight is stored `retryable=true`. A same-key retry re-claims it by compare-and-swap (`AuditStore.reclaim_idempotent_result`), as does a crashed PREFLIGHT older than 60 s. A SEND-phase receipt is never reclaimed.
+  - Non-Codex delegation is recorded, and the receipt carries `preflight.{attempts,elapsed_ms}`.
+  - `controller.py` `node_status_bounded`: the owner health check waits at most `min(1 s, 25 %)`, then uses last-known state while the probe finishes in the background.
+- **Verified on Dell:**
+  - `tests/test_codex_direct_dispatch.py` 29/29, of which 7 new tests are RED on `e48a325`.
+  - New controller tests are RED pre-fix.
+  - 36 related suites: 1155 passed, 0 failed.
+- **Review fixes (`724b8af`):** PREFLIGHT→SEND is a compare-and-swap from the call's own record; keyless starts write no pre-probe rows. The independent review found nothing else important.
+- **Staging canary** (Dell loopback, dedicated tmux socket `tmcp-canary-pb`, 3 s cold-read and NODE_UNREACHABLE injection; scripts in `~/.cache/terminal-mcp/staging-probe164-20261203/`):
+  - main: 2/10 started on the first try, and the same-key retry also failed;
+  - #158: 8/10;
+  - this PR: 10/10, 0 duplicate submits.
+- **Final regression:** 1157 passed across 36 suites.
+- **Next:** merge #158, then this. Release it with the next HP packet revision; HP is still on 591b411, and #152 also awaits release. After release, run the five-node canary described in the PR #164 comment.
+
 ## 2026-12-12: Self-healing v1.6.0 MERGED (PR #178); canary deploy on HOLD
 - Merge: PR #178 merged as 1ae1f212532f3bcc6e629f31bbd48d55167ed0a3 (tree 7d9bff97, identical to reviewed candidate 467375db).
   - 6/6 PR checks passed.
