@@ -387,6 +387,19 @@ class ControllerService:
         self.node_health.set_policy(node_id, NodeHealthPolicy(
             self_heal_enabled=self_heal_enabled, self_heal_action=self_heal_action))
 
+    def node_repo_evidence(self, node_id: str, cwd: str) -> dict[str, Any] | None:
+        """Read-only repo evidence for ``cwd`` on ``node_id`` through that node's
+        own client (the same /v1/repo-evidence probe create_session uses).
+        None when the node has no client or cannot answer -- never a guess."""
+        client = self._clients.get(node_id)
+        if client is None:
+            return None
+        try:
+            result = client.repo_evidence(cwd)
+        except Exception:  # noqa: BLE001 -- unavailable evidence is None, not a value
+            return None
+        return result if isinstance(result, dict) else None
+
     def _note_transport_failure(self, node_id: str, client: Any, exc: NodeClientError) -> None:
         """Feed a routed operation's network failure into node health so the
         next list_nodes agrees with what create/send just saw. HTTP-level
