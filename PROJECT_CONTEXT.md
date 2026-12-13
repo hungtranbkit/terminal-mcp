@@ -1,3 +1,33 @@
+## 2026-12-13: P0 STATUS_PROBE_TIMEOUT fix stack MERGED (main 234b800); HP NOT deployed (release-train gates FAIL). Task dt_b53cf40b475c4ff3
+- **Incident and RCA (PR #180, `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`):**
+  - `start` on an IDLE dell-linux Claude target returned `STATUS_PROBE_TIMEOUT dispatched=false` twice with key `zgh-consolidated-pr-closure-v310-20261213`.
+  - Live HP 591b411 has a fixed 2.0 s preflight wait. That wait runs before the agent check and before anything is persisted, while a cold bare-name resolution takes more than 2 s.
+  - The same-key retry was then refused by the orphan reader.
+  - Nothing was stored, so the key is NOT poisoned on 591b411.
+- **Merged (owner-approved, gated):**
+  - #176 into the #164 branch as 7060be9;
+  - #164 into main as **234b800**, tree **1d3ce517**, the exact reviewed tree;
+  - #170 had been merged into #164 earlier; #158 was already on main.
+  - Successor commits on #176, fast-forward only: 3d49b3e (main merge, PROJECT_CONTEXT-only conflict), 6a96ae9 and 95bf875 (Codex fixes).
+- **Gates passed:**
+  - **Independent Codex review** (inline diff, codex-cli 0.171.0): R1 CHANGES_REQUESTED, then R2 CHANGES_REQUESTED, then R3 **PASS** on exact 95bf875.
+    - R1 P1a fix: a post-send receipt CAS failure now returns `DIRECT_RECEIPT_UNCERTAIN` with dispatched/input_sent None.
+    - R2 P1 fix: bare legacy NULL claims (`pending`, `DIRECT_START_LEGACY_CLAIM_HOLD`, `current_receipt` with no outcome) now report dispatched/input_sent **None, not False**. This is an API change: `dispatched: null` means unknown.
+    - R1 P1b (a reader can outlive its request on a stalled node) and P1c (delegation goes through the request_key-deduplicated legacy path) were accepted as same-as-main.
+  - **CI:** 5/5 on 95bf875 and 4/4 on 7060be9. Branch protection: none.
+  - **Full suite:** successor 42 failed / 10045 passed; main baseline 60 failed / 9976 passed. The only new failure, `test_session_registry_integration::test_create_session_reconciles_into_an_active_registry_record`, passes 3/3 in isolation and 26/26 for its file. It is a load flake (load ~20), and create_session is untouched.
+- **Isolated staging canary** (`~/.cache/terminal-mcp/staging-probe164-20261203/run.sh`, 3 s cold-read injection, dedicated tmux socket):
+  - main 234b800: **10/10 first-try TASK_STARTED, 0 STATUS_PROBE_TIMEOUT, 0 duplicate submits**;
+  - live-equivalent 591b411: 0/10 first try, 8 STATUS_PROBE_TIMEOUT, 2/10 after one retry.
+- **Deployment: NOT done.** HP still runs 591b411. The release train is owned by the `pf-owner-driven-v1-claude-20261209` lane (dt_6ed0ac58, then dt_2f2144ab, then the Admin Action Pack dt_27089fee). Its gates were re-checked on 12-13 and still fail:
+  - A1/A2: macbook and nec1 return `/v1/resolve-cwd` 404, so their node owners must run kits r2/r3;
+  - B: HP has 7,545,483,264 B free against a 10,804,527,104 B floor (deficit ~3.26 GB, worse than 12-12), so the owner must decide on disk reclaim.
+  - The release packet pinned 1ae1f212 must be rebuilt for main ≥ 234b800 so that it includes this fix.
+- **Handoff:**
+  - Zalo Hub release owner: after HP runs ≥ 234b800, re-issue with the SAME key `zgh-consolidated-pr-closure-v310-20261213` (no row exists, so it is not poisoned), preferably with the qualified target `dell-linux/zgh-v300-backup-claude-dell-20261208`.
+  - This lane never dispatches that request.
+- **Evidence:** `~/workspace/task-artifacts/tmcp-status-probe-timeout-20261213/` (REPORT.md, MERGE-GATE-RECEIPT.md, DEPLOY-GATE-RECHECK.md, codex-r1..r3, full-*.txt, canary-*.txt, SHA256SUMS).
+
 ## 2026-12-13: #164 ← #170 ← #176 main-compatible successor (merge of main e6236d2 into #176 7be20696); NOT deployed
 - Why: P0 recurrence on an IDLE Claude target (diagnosis in PR #180, `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`). Live HP is 591b411 without #158 or this stack.
 - Merge conflict was PROJECT_CONTEXT.md only; code merged cleanly. Successor keeps main's self-healing v1.6.0 (#178) and B02 (#141) code intact.
