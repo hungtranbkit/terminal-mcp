@@ -1,3 +1,29 @@
+## 2026-12-13: P0 STATUS_PROBE_TIMEOUT dispatched=false on an IDLE Claude target. Diagnosis only, no code change (branch `docs/status-probe-timeout-diagnosis-20261213`)
+- **Incident:** `terminal_turn start` on a dell-linux Claude session (inspect IDLE) failed `STATUS_PROBE_TIMEOUT dispatched=false` twice with the same request key.
+- **Live runtime:** HP is still on **591b411**. Neither #158 nor #164/#170/#176 is live. The connector f85356b only proxies to :8766/mcp.
+- **Root cause (591b411 `compact_tools._codex_direct_start`):**
+  - the preflight `observe()` waits a fixed `min(remaining, 2.0)` s, but its reader gets the whole request timeout;
+  - it runs for EVERY agent type, before the codex check, and before anything is persisted;
+  - a cold bare-name `resolve_session` takes longer than 2 s: the 20 s location-cache TTL misses, then the `list_nodes()` fan-out runs, then serial `list_sessions` on the 5 online nodes;
+  - the same-key retry then hits the still-running orphan reader `("direct-start", target)` and fails instantly without probing.
+  - `inspect` succeeds because `batch_inspect` → `_status()` is unbounded.
+  - `attached=true` is irrelevant.
+- **Evidence:**
+  - HP `direct_tasks.db` has no row for the key, and `audit.db` has 0 rows (`idempotent_sends` included), so the key is not poisoned.
+  - The Dell agent answered 7,502 `/status` calls for the session today, all 200.
+- **Tests (exported trees, scoped):**
+  - #158 incident tests on 591b411: 3 failed with the production error;
+  - incident-shaped Claude test: reproduces on 591b411, GREEN on main and on the candidate;
+  - #164-stack tests on main e6236d2: 9 failed;
+  - candidate main ⊕ #176 (merge-tree 6a800313, conflict only in PROJECT_CONTEXT): 182 passed, plus the expected RED reproducer.
+  - Report: `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`. Evidence: `~/workspace/task-artifacts/tmcp-status-probe-timeout-20261213/`.
+- **Decision:** no duplicate fix. The fix is the existing stack (#164 ← #170 ← #176) plus the release train.
+- **Next:**
+  - owner: merge #164/#170/#176 (update #176 with main first; PROJECT_CONTEXT-only conflict) and authorize the 591b411 → main release train, node agents first;
+  - AI: independent Codex review of the merged tree, then the staging canary (`staging-probe164` rig), then the five-node canary after release.
+  - Interim, for the client-side lane owner only: retry later than the first call's timeout, using the qualified `dell-linux/<session>` target.
+- **Gap:** 591b411 logs no pre-dispatch start failures, so their exact latency is unobservable (#164 persists before probing).
+
 ## 2026-12-12: Self-healing v1.6.0 MERGED (PR #178); canary deploy on HOLD
 - Merge: PR #178 merged as 1ae1f212532f3bcc6e629f31bbd48d55167ed0a3 (tree 7d9bff97, identical to reviewed candidate 467375db).
   - 6/6 PR checks passed.
