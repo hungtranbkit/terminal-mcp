@@ -649,6 +649,11 @@ def test_write_failure_after_send_never_reports_nothing_sent(rig, monkeypatch):
     result = go(tools, "final-fail")
     assert len(controller.send_calls) == 1
     assert result.get("input_sent") is not False and result.get("retryable") is not True, result
+    # Codex review 2026-12-13 P1: the text reached the terminal, so the answer
+    # must not say dispatched=False either (it used to echo the stored SEND
+    # pending record); it must say the receipt is uncertain.
+    assert result.get("dispatched") is not False, result
+    assert result["error"] == "DIRECT_RECEIPT_UNCERTAIN", result
     assert result["status"] == "FAILED" and "do not resend" in result["next_action"].lower()
     assert json.loads(raw_row(terminal, cache_key)[0])["result"]["phase"] == "SEND"
 

@@ -1433,11 +1433,27 @@ class CompactTerminalTools:
             held["record"] = record(result)
             return True
 
+        # Set just before send_task: from then on input may have reached the
+        # target, and SEND is never reclaimed by another call.
+        send_attempted = {"value": False}
+
         def finish(result: dict[str, Any]) -> dict[str, Any]:
             if not persist_preflight:  # keyless start: the key is unique to this call
                 audit.store_idempotent_result(cache_key, record(result))
                 return result
-            return result if owned_write(result) else current_receipt()
+            if owned_write(result):
+                return result
+            if send_attempted["value"]:
+                # The receipt could not be stored after the send. The stored
+                # record is still the SEND pending one (dispatched=False), so
+                # echoing it would wrongly say nothing was sent.
+                return {**base, "status": "FAILED", "error": "DIRECT_RECEIPT_UNCERTAIN",
+                        "dispatched": None, "input_sent": None,
+                        "observed_status": result.get("status"),
+                        "observed_error": result.get("error"),
+                        "next_action": ("Input may have been sent but its receipt could not be "
+                                        "stored. Inspect the target; do not resend.")}
+            return current_receipt()
 
         # PERSIST BEFORE PROBE. The key is claimed and a PREFLIGHT record is
         # durable before any status read, so a probe that times out leaves a
@@ -1563,6 +1579,7 @@ class CompactTerminalTools:
                     or before.get("exists") is False or before.get("allowed") is False):
                 return finish({**base, "status": "FAILED", "error": "DIRECT_TARGET_NOT_IDLE",
                                "task_state": before.get("state", "UNKNOWN")})
+            send_attempted["value"] = True
             sent = self.send_task(target, text, timeout=float(timeout), idempotency_key=cache_key + ":send",
                                   require_idle=True)
             base = {**base, "send": sent, "submission_id": sent.get("submission_id")}
