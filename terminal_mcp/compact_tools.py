@@ -1408,7 +1408,8 @@ class CompactTerminalTools:
                 return uncertain("DIRECT_START_STATE_UNCERTAIN")
             latest = (saved or {}).get("result")
             if not latest:
-                return pending
+                # No stored outcome (bare claim): whether anything was sent is unknown.
+                return {**pending, "dispatched": None, "input_sent": None}
             if saved.get("request_digest") != digest:
                 # Not this request's record: never echo another request's receipt.
                 return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
@@ -1494,9 +1495,13 @@ class CompactTerminalTools:
                 held["record"] = claim["committed"]  # owned only now, after commit
             elif claim["state"] == "NULL":
                 age = claim["age"]
+                # A bare NULL claim records no outcome: an older writer may
+                # already have sent, so dispatch is unknown, never False.
                 if age is not None and 0 <= age <= DIRECT_START_LEGACY_NULL_FRESH_SECONDS:
-                    return pending  # claimed by a concurrent call that has not stored yet
+                    # claimed by a concurrent call that has not stored yet
+                    return {**pending, "dispatched": None, "input_sent": None}
                 return {**base, "status": "FAILED", "error": "DIRECT_START_LEGACY_CLAIM_HOLD",
+                        "dispatched": None,
                         "prior_dispatch": "UNKNOWN", "operator_gate": "verified legacy recovery",
                         "next_action": ("An older writer claimed this key and recorded no "
                                         "outcome, so whether it sent is unknown. An operator "

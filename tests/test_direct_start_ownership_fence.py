@@ -451,6 +451,9 @@ def test_fresh_legacy_null_claim_is_in_progress(rig, monkeypatch, clock, age):
     probes = counting_probe(controller, monkeypatch)
     result = go(tools, f"fresh-null-{age}")
     assert result["error"] == "DIRECT_DISPATCH_IN_PROGRESS", result
+    # Codex review 2026-12-13 round 2 P1: the older writer may already have
+    # sent, so this answer must not claim dispatched=False.
+    assert result.get("dispatched") is None and result.get("input_sent") is None, result
     assert probes == [] and controller.send_calls == []
     assert raw_row(terminal, cache_key) == before
 
@@ -468,7 +471,7 @@ def test_stale_legacy_null_claim_is_held_not_taken_over(rig, monkeypatch, clock,
     result = go(tools, f"stale-null-{age}")
     assert result["error"] == "DIRECT_START_LEGACY_CLAIM_HOLD", result
     assert result.get("input_sent") is not False   # unknown: never claimed as nothing-sent
-    assert result["dispatched"] is False
+    assert result["dispatched"] is None            # unknown too (Codex round 2 P1)
     assert probes == [] and controller.send_calls == []
     assert raw_row(terminal, cache_key) == before
     clock[0] += 10 ** 6   # still held however old it gets
