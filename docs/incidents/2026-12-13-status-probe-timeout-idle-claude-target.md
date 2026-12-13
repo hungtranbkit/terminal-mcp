@@ -75,3 +75,14 @@ The merge of #176 onto main e6236d2 conflicts **only** in `PROJECT_CONTEXT.md`. 
 ## Approvals required (owner)
 - Merging #164, #170 and #176. Agent merges are denied by policy, and a distinct-account review is unavailable.
 - The release-train window for the HP controller (591b411 → main), plus the node-agent order.
+
+## Outcome (2026-12-13, later the same day)
+- **Merged:** #176 then #164 into main **234b800** (tree 1d3ce517). The fixes come from independent Codex review R1 and R2, and R3 is PASS on exact 95bf875. CI is green.
+- **Full suite:** no new deterministic failures against the main baseline.
+- **Staging canary** with a 3 s cold read:
+  - main 234b800: 10/10 first-try starts, 0 STATUS_PROBE_TIMEOUT, 0 duplicates;
+  - 591b411: 0/10, with 8 STATUS_PROBE_TIMEOUT.
+- **Not deployed.** HP still runs 591b411. The release-train gates still fail:
+  - macbook and nec1 node agents are missing `/v1/resolve-cwd`;
+  - HP disk is 7.55 GB free against a 10.80 GB floor.
+- **Owner actions** are in the release-train Admin Action Pack. See PROJECT_CONTEXT 2026-12-13.
