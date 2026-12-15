@@ -715,6 +715,8 @@ def test_live_agent_under_a_non_shell_process_name_is_not_blocked(tmp_path, comm
     ({"state": "IDLE", "current_command": "bash"}, True),
     ({"state": "IDLE", "reason": "shell prompt is back"}, True),
     ({"state": "IDLE", "reason": "idle; current command is 'zsh'"}, True),
+    # Codex review of 14dcd49: reason-only shell signal from a pre-d744260 node status.
+    ({"state": "IDLE", "reason": "shell pane has no tmux activity for 900s"}, True),
     ({"state": "IDLE", "agent_type": "generic", "reason": "idle; current command is 'node'"}, False),
     ({"state": "IDLE", "agent_type": "claude", "current_command": "bash"}, False),
 ])

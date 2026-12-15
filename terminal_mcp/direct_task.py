@@ -348,7 +348,10 @@ def pane_is_plain_shell(observed: dict[str, Any]) -> bool:
     match = _COMMAND_IN_REASON.search(reason)
     if match and normalize_command(match.group(1)) in SHELL_COMMANDS:
         return True
-    return "shell prompt is back" in reason.lower()
+    lowered = reason.lower()
+    # Older node agents (before d744260) still report a quiet shell pane with
+    # this reason and no command field; agent_of() already reads it as shell.
+    return "shell prompt is back" in lowered or "shell pane has no tmux activity" in lowered
 
 
 def _error_hop(observed: dict[str, Any]) -> str:
