@@ -4957,7 +4957,8 @@ class TerminalService:
         references = self._session_delete_local_references(name)
         result = self.lifecycle.delete(
             name, protected_sessions=self.config.session_lifecycle.protected_sessions,
-            expected_session_id=(getattr(info, "session_id", None) or None)
+            expected_instance={key: getattr(info, key, None) or None
+                               for key in ("session_id", "created_epoch", "pane_pid")}
             if scope is not None and info is not None else None)
         ok = "error" not in result
         if ok:
