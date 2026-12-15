@@ -103,7 +103,7 @@ def test_webterm_smoke_attach_type_output_detach_reconnect(tmp_path, tmux_sessio
     # creates one; `name` already exists purely via the fixture above.
     with client.websocket_connect(f"/dashboard/ws/terminal?session={name}") as ws:
         ready = ws.receive_json()
-        assert ready == {"type": "ready", "session": name, "readonly": False, "attached": False}
+        assert ready == {"type": "ready", "session": name, "readonly": False, "attached": False, "input_ack": True}
 
         # 2) Type one harmless command, see its output -- a real,
         # interactive, read-WRITE attach to the actual pane, not a
