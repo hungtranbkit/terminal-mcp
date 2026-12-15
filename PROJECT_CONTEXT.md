@@ -1,11 +1,122 @@
-## 2026-12-06 — #142 admission: stalled host reported as NODE_UNREACHABLE + stale fake nodes (branch `test/r7-142-fake-node-admission-fixtures-20261206`)
-- **Found by the R7 (#128) release triage** of exact main `5af5c0a`: 25 failures new versus live `591b411`, all first red at #142 `1d5ffe3`. CI is path-filtered and never ran these files.
-- **24 were stale fakes**, with no `resolve_cwd`/statvfs and an all-None heartbeat.
-- **1 was a genuine runtime regression.** The #142 volume probe swallowed a transport failure as `TARGET_VOLUME_UNVERIFIED/NodeClientError` and never recorded it, so a stalled node stayed `online` in `list_nodes`. That is the 2026-10-06 flapping bug.
-- **Fix** (controller admission loop): a transport-level `NodeClientError` (no `http_status`) is recorded through `_note_transport_failure` and returned as `NODE_UNREACHABLE` (`stage: target_volume_admission`) for an explicit target. HTTP-level answers (old-agent 404, missing statvfs) are unchanged: `TARGET_VOLUME_UNVERIFIED`. Fixtures now speak the current contract; no assertion changed. Negatives were added, including old-agent refusal through dashboard, ownership and scheduler.
-- **RED/GREEN** (8 related files): original controller 2 failed / 178 passed; fixed 180 passed.
-- **Full suite at e256963:** 17 failed / 9971 passed. That is 16 pre-existing at live 591b411, plus `test_transports::test_http_real_node_tools_full_lifecycle_round_trip`, which is environmental: Dell disk free 9% < 10% overload guard, and it fails identically at 591b411 and 5af5c0a.
-- **Not merged or deployed.** The R7 packet remains pinned to exact 5af5c0a and does not contain this fix; shipping it needs merge + a new packet. #164 is a separate lane (merge-tree clean).
+## 2026-12-13: P0 STATUS_PROBE_TIMEOUT fix stack MERGED (main 234b800); HP NOT deployed (release-train gates FAIL). Task dt_b53cf40b475c4ff3
+- **Incident and RCA (PR #180, `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`):**
+  - `start` on an IDLE dell-linux Claude target returned `STATUS_PROBE_TIMEOUT dispatched=false` twice with key `zgh-consolidated-pr-closure-v310-20261213`.
+  - Live HP 591b411 has a fixed 2.0 s preflight wait. That wait runs before the agent check and before anything is persisted, while a cold bare-name resolution takes more than 2 s.
+  - The same-key retry was then refused by the orphan reader.
+  - Nothing was stored, so the key is NOT poisoned on 591b411.
+- **Merged (owner-approved, gated):**
+  - #176 into the #164 branch as 7060be9;
+  - #164 into main as **234b800**, tree **1d3ce517**, the exact reviewed tree;
+  - #170 had been merged into #164 earlier; #158 was already on main.
+  - Successor commits on #176, fast-forward only: 3d49b3e (main merge, PROJECT_CONTEXT-only conflict), 6a96ae9 and 95bf875 (Codex fixes).
+- **Gates passed:**
+  - **Independent Codex review** (inline diff, codex-cli 0.171.0): R1 CHANGES_REQUESTED, then R2 CHANGES_REQUESTED, then R3 **PASS** on exact 95bf875.
+    - R1 P1a fix: a post-send receipt CAS failure now returns `DIRECT_RECEIPT_UNCERTAIN` with dispatched/input_sent None.
+    - R2 P1 fix: bare legacy NULL claims (`pending`, `DIRECT_START_LEGACY_CLAIM_HOLD`, `current_receipt` with no outcome) now report dispatched/input_sent **None, not False**. This is an API change: `dispatched: null` means unknown.
+    - R1 P1b (a reader can outlive its request on a stalled node) and P1c (delegation goes through the request_key-deduplicated legacy path) were accepted as same-as-main.
+  - **CI:** 5/5 on 95bf875 and 4/4 on 7060be9. Branch protection: none.
+  - **Full suite:** successor 42 failed / 10045 passed; main baseline 60 failed / 9976 passed. The only new failure, `test_session_registry_integration::test_create_session_reconciles_into_an_active_registry_record`, passes 3/3 in isolation and 26/26 for its file. It is a load flake (load ~20), and create_session is untouched.
+- **Isolated staging canary** (`~/.cache/terminal-mcp/staging-probe164-20261203/run.sh`, 3 s cold-read injection, dedicated tmux socket):
+  - main 234b800: **10/10 first-try TASK_STARTED, 0 STATUS_PROBE_TIMEOUT, 0 duplicate submits**;
+  - live-equivalent 591b411: 0/10 first try, 8 STATUS_PROBE_TIMEOUT, 2/10 after one retry.
+- **Deployment: NOT done.** HP still runs 591b411. The release train is owned by the `pf-owner-driven-v1-claude-20261209` lane (dt_6ed0ac58, then dt_2f2144ab, then the Admin Action Pack dt_27089fee). Its gates were re-checked on 12-13 and still fail:
+  - A1/A2: macbook and nec1 return `/v1/resolve-cwd` 404, so their node owners must run kits r2/r3;
+  - B: HP has 7,545,483,264 B free against a 10,804,527,104 B floor (deficit ~3.26 GB, worse than 12-12), so the owner must decide on disk reclaim.
+  - The release packet pinned 1ae1f212 must be rebuilt for main ≥ 234b800 so that it includes this fix.
+- **Handoff:**
+  - Zalo Hub release owner: after HP runs ≥ 234b800, re-issue with the SAME key `zgh-consolidated-pr-closure-v310-20261213` (no row exists, so it is not poisoned), preferably with the qualified target `dell-linux/zgh-v300-backup-claude-dell-20261208`.
+  - This lane never dispatches that request.
+- **Evidence:** `~/workspace/task-artifacts/tmcp-status-probe-timeout-20261213/` (REPORT.md, MERGE-GATE-RECEIPT.md, DEPLOY-GATE-RECHECK.md, codex-r1..r3, full-*.txt, canary-*.txt, SHA256SUMS).
+
+## 2026-12-13: #164 ← #170 ← #176 main-compatible successor (merge of main e6236d2 into #176 7be20696); NOT deployed
+- Why: P0 recurrence on an IDLE Claude target (diagnosis in PR #180, `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`). Live HP is 591b411 without #158 or this stack.
+- Merge conflict was PROJECT_CONTEXT.md only; code merged cleanly. Successor keeps main's self-healing v1.6.0 (#178) and B02 (#141) code intact.
+- Deployment is owned by the existing release train (dt_6ed0ac58 → dt_2f2144ab → Admin Action Pack dt_27089fee); its gates A1/A2 (macbook/nec1 `/v1/resolve-cwd` 404) and B (HP disk floor) still FAIL on 2026-12-13, so nothing was deployed.
+
+## 2026-12-03: start-time STATUS_PROBE_TIMEOUT despite inspect IDLE (branch `fix/direct-start-persist-before-probe-20261203`, stacked on #158, not deployed)
+
+- **Evidence.**
+  - Live HP 591b411 `direct_tasks.db` has no row for any start that returned `STATUS_PROBE_TIMEOUT dispatched=false`. The only matches are reasons quoting it.
+  - `_codex_direct_start` probed before it claimed its idempotency key or wrote anything.
+- **Causes, each reproduced by a test that fails on #158's `e48a325`:**
+  1. **Probe before persist:** a timeout left no durable trace and was returned as final.
+  2. **Own reader refused:** `_bounded_read` refused the SAME request's in-flight reader after its first wait expired. A cold bare-name read (2.9–4.1 s live) therefore could never be observed in one request, while `inspect` (its own key) showed IDLE.
+  3. **Inline owner health probe:** `terminal_status_bounded` and the qualified `resolve_session` ran the owner node's due health probe inline (`/v1/health` plus the execution probe, multi-second HTTP timeouts) regardless of budget. Before the fix this produced exactly `STATUS_PROBE_TIMEOUT`.
+- **Fix:**
+  - `compact_tools.py`: the key is claimed and a `phase=PREFLIGHT, input_sent=false` record stored before the first probe.
+  - The pre-send probe retries `STATUS_PROBE_TIMEOUT` and `NODE_UNREACHABLE` inside `timeout - min(6 s, timeout/2)` and waits on its own reader (`_bounded_read(owner=...)`).
+  - A failed preflight is stored `retryable=true`. A same-key retry re-claims it by compare-and-swap (`AuditStore.reclaim_idempotent_result`), as does a crashed PREFLIGHT older than 60 s. A SEND-phase receipt is never reclaimed.
+  - Non-Codex delegation is recorded, and the receipt carries `preflight.{attempts,elapsed_ms}`.
+  - `controller.py` `node_status_bounded`: the owner health check waits at most `min(1 s, 25 %)`, then uses last-known state while the probe finishes in the background.
+- **Verified on Dell:**
+  - `tests/test_codex_direct_dispatch.py` 29/29, of which 7 new tests are RED on `e48a325`.
+  - New controller tests are RED pre-fix.
+  - 36 related suites: 1155 passed, 0 failed.
+- **Review fixes (`724b8af`):** PREFLIGHT→SEND is a compare-and-swap from the call's own record; keyless starts write no pre-probe rows. The independent review found nothing else important.
+- **Staging canary** (Dell loopback, dedicated tmux socket `tmcp-canary-pb`, 3 s cold-read and NODE_UNREACHABLE injection; scripts in `~/.cache/terminal-mcp/staging-probe164-20261203/`):
+  - main: 2/10 started on the first try, and the same-key retry also failed;
+  - #158: 8/10;
+  - this PR: 10/10, 0 duplicate submits.
+- **Final regression:** 1157 passed across 36 suites.
+- **Next:** merge #158, then this. Release it with the next HP packet revision; HP is still on 591b411, and #152 also awaits release. After release, run the five-node canary described in the PR #164 comment.
+
+## 2026-12-12: Self-healing v1.6.0 MERGED (PR #178); canary deploy on HOLD
+- Merge: PR #178 merged as 1ae1f212532f3bcc6e629f31bbd48d55167ed0a3 (tree 7d9bff97, identical to reviewed candidate 467375db).
+  - 6/6 PR checks passed.
+  - Independent Codex review cycle 4 is GO (all four P1s closed, 0 new P0/P1).
+  - Evidence: ~/workspace/task-artifacts/self-healing-v160-closure-20261212/.
+- Runtime: HP terminal-mcp-http still runs release 591b411 (drop-in pr143-591b411). Self-healing is NOT live.
+- Why deploy is held:
+  - Main is 48 commits / ~10 PRs ahead of 591b411 (#138, #141, #142, #148-#152, #157, #158). #142 must follow newer node agents (see the node-agent ordering note).
+  - The established mechanism (release worktree + last-sorting drop-in + restart) replaces the single LIVE controller; the runbook has no isolated canary instance.
+- Next (AI):
+  - an isolated staging canary of 1ae1f212 on Dell, with separate XDG state and a separate tmux socket, exercising re-admission, fencing and uncertain-replay denial;
+  - prepare a release packet covering the backlog with a node-agent-first order and a rollback drop-in.
+- Next (owner): authorize the release train that includes the 591b411..0f3d2e4d backlog (not only self-healing), and a controller restart window.
+
+## 2026-12-12: G1.2 recovery re-admission, independent-review P1s closed (local DEV, on G1.1 ed6d37ca; not pushed or deployed)
+- Wiring: `mcp_app.py` wires `admit=make_recovery_admitter(controller.terminal_create_session, ownership=controller.ownership.get, input_allowed=<static input policy, no grant>)`.
+- Invariants (preserve them):
+  1. Identity: success needs the controller ownership row's instance_id + generation. SESSION_ALREADY_EXISTS is never ownership (PENDING NAME_COLLISION_UNPROVEN). Resume after a crash re-verifies the recorded instance/generation against `controller.ownership` (state ACTIVE), else IDENTITY_UNVERIFIED.
+  2. Fence: `DirectTaskStore.claim_meta` (INSERT OR IGNORE into the existing direct_task_meta) grants one exclusive claim per task. Only the holder calls create. A crash between create and evidence leaves CLAIM_UNRESOLVED (no second create, no send).
+  3. Successor binding: the successor key is the internal `dt-recovery:<task_id>`. ADMITTED is recorded only if the successor row matches target, steps, continuations and agent (else SUCCESSOR_BINDING_MISMATCH).
+  4. Context: the original target's observed cwd/agent/node is pinned in `recovery_context:<id>` at first observation (status already returns `cwd`). Unknown gives CONTEXT_UNKNOWN; a changed cwd gives CONTEXT_AMBIGUOUS. Create uses the same cwd and the SAME node only (no auto placement).
+  5. Readiness: the successor (key prefix dt-recovery:) sends nothing until the pane shows the expected agent IDLE at its composer. Otherwise wait_reason READINESS_UNVERIFIED, and FAILED after 120s with nothing sent.
+  6. Permission: the static input policy is checked for the recovery name BEFORE create (INPUT_NOT_AUTHORIZED, nothing created). grant_mode stays "none".
+  7. Repository context (review cycle 1 finding P1-3):
+     - At first observation the supervisor pins `repo` = {repo_valid, head, branch} from the read-only node probe `ControllerService.node_repo_evidence(node, cwd)` (the existing /v1/repo-evidence).
+     - Admission re-probes and requires an exact match. Otherwise: CONTEXT_CHANGED; or CONTEXT_UNVERIFIED when the probe is unavailable or nothing was pinned. Nothing is created in either case.
+     - Review cycle 2: file status does not prove content, so only a CLEAN git worktree at an identical head/branch/status is admitted. A dirty tree gives CONTEXT_DIRTY_UNPROVEN; a non-git directory gives CONTEXT_UNVERIFIED (fail closed).
+     - Review cycle 3 (`repo_snapshot`): absent, null or malformed `status_lines`, a non-bool `clean`, clean-with-lines or not-clean-without-lines, or a `dirty` flag that contradicts `clean` all mean UNKNOWN (None, so CONTEXT_UNVERIFIED), never an empty/clean status.
+- Tests:
+  - tests/test_direct_task_admission.py: 30 cases.
+  - Behavioral RED:
+    - cycle 1 on ed6d37ca: 13 failed / 4 passed;
+    - cycle 2 on 0e3b239e: B15-B17 + W01 failed, 16 passed;
+    - cycle 3 on db3d257e: B18, B20 + W01 failed, 20 passed;
+    - cycle 4 on 9e59ea46: 5 of B21's 6 cases failed (the clean_not_bool case already failed closed), 25 passed.
+  - GREEN: with test_direct_task_recovery, 41/41 across 3 runs.
+  - Scoped regression (22 files): 801 passed / 0 failed.
+- Evidence: ~/workspace/task-artifacts/self-healing-v160-final-20261212/. Task dt_91ddea5672f548f8.
+- Residual: remote nodes running an older agent may not report `cwd`, so their tasks stay CONTEXT_UNKNOWN (fail closed). Per-send incarnation binding (session_generation) remains V1.4 scope.
+
+## 2026-12-12: G1 self-healing recovery classes (policy 1.6.0). Local DEV candidate, not committed or deployed
+- What changed:
+  - `orchestration_policy.py`: v1.6.0. FAILURE_RECOVERY gains AI_RESOLVABLE / UNCERTAIN_EFFECT / ADMIN_BLOCKED, plus 4 new CRITICAL_INVARIANTS. `docs/CHATGPT_ORCHESTRATION_POLICY.md` was regenerated.
+  - `direct_task.py`: pure `classify_recovery(task)`, exposed as `recovery` in the supervise_status view, derived from stored fields only (no schema change).
+  - `DirectTaskSupervisor(admit=...)` gains an optional injected admission callable, and a new `readmit(task)` method.
+- Re-admission rules:
+  - Only a FAILED task that sent nothing (dispatches=0, no input_sent_at, receipt PERSISTED/NOT_SENT) is re-admitted.
+  - It is re-admitted ONCE, as a NEW successor task through `start()` (same exclusive-target and dedup gates), under key `<orig key>:readmit-1`.
+  - The outcome is stored in the existing `direct_task_meta` table as `recovery_readmit:<task_id>`: ADMITTED:<succ>:<target>, or PENDING:<n>:<reason>.
+  - A successor is never re-admitted. tick() calls readmit outside the lock.
+  - Anything that may have sent input is UNCERTAIN_EFFECT: READ_BACK_FIRST, no replay, admit never called.
+- Residual: `mcp_app.py` does NOT wire `admit` yet. In production, a re-admission stays durable `PENDING:1:NO_ADMISSION_ADAPTER`; that is honest, not success.
+  - Next: an admission adapter that picks an existing IDLE, unclaimed session of the same agent type on an online node through the existing capacity/lease gates (or terminal_create_session under owner lane policy), with an owner GO.
+- Tests:
+  - new `tests/test_direct_task_recovery.py`: 11 cases. RED on base 0f3d2e4d is an ImportError at collection; GREEN is 11/11.
+  - Scoped regression (19 files + new): base 686 passed / 0 failed; candidate 701 passed / 0 failed.
+- Evidence: ~/workspace/task-artifacts/self-healing-ai-first-g1-20261212/. Task dt_c4192a0ea8a1428a.
 
 ## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
 - Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
