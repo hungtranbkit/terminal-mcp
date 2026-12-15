@@ -165,7 +165,7 @@ _LEGACY_TRANSLATIONS: dict[str, dict[str, Any]] = {
     "terminal_create_session": {
         "action": "create_session", "rename": {"name": "target"},
         "keep": ("agent_type", "working_directory", "initial_prompt", "grant_mode",
-                 "binding", "node"),
+                 "binding", "node", "required_tools"),
         "required": ("target",),
     },
     "terminal_delete_session": {
@@ -273,6 +273,12 @@ def compact_instructions() -> str:
         "tool per verb -- there is "
         "none, and calling terminal_turn repeatedly for one step is the thing "
         "this surface exists to avoid.\n"
+        "MANAGED NODE SSH reuses that same tool and the registered node channel: "
+        "call terminal_turn with action=node_ssh, top-level `node_id`, and "
+        "`args.operation` set to status, setup, verify, connect, revoke, or exec. "
+        "For exec, `args.argv` is a bounded string list and `args.timeout` is at "
+        "most 30 seconds. Never pass an address, username, credential, or shell "
+        "string; missing admin capability and offline nodes are real blockers.\n"
         "GIVING A SESSION A TASK YOU WILL TRACK: the legacy queue is OFF -- any queue "
         "action returns QUEUE_DISABLED_USE_DIRECT_SESSION and creates NO task. Use "
         "create_session WITHOUT initial_prompt, then "

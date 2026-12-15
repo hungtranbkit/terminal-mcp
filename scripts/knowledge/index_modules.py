@@ -104,7 +104,7 @@ GROUPS: dict[str, list[str]] = {
     "node_onboarding": ["node_agent.py", "node_onboarding.py", "node_profile.py",
                         "remote_connect.py", "lan_discovery.py",
                         "bootstrap_protocol.py", "helper_artifact.py",
-                        "rescue_gateway.py"],
+                        "rescue_gateway.py", "linux_onboarding.py"],
     "windows": ["windows_backend.py", "windows_agent.py", "windows_onboarding.py",
                 "windows_visible_console.py"],
     "http_api": ["server.py", "server_http.py", "health.py", "contract.py",
@@ -125,7 +125,7 @@ GROUPS: dict[str, list[str]] = {
 # Files recovered from the fleet branch consolidation, indexed by subsystem.
 GROUPS.setdefault('auth', []).extend(['auth_throttle.py'])
 GROUPS.setdefault('backlog', []).extend(['notes_service.py', 'notes_store.py', 'project_analyzer.py', 'project_coordinator.py', 'project_dispatch_bridge.py', 'project_runtime.py', 'project_task_feeder.py', 'project_workflows.py'])
-GROUPS.setdefault('browser', []).extend(['browser_compat.py', 'browser_gateway.py', 'browser_network.py', 'browser_safety.py', 'browser_script.py', 'browser_tools.py', 'browser_worker.py'])
+GROUPS.setdefault('browser', []).extend(['browser_compat.py', 'browser_gateway.py', 'browser_network.py', 'browser_safety.py', 'browser_script.py', 'browser_tools.py', 'browser_worker.py', 'camofox_provider.py'])
 GROUPS.setdefault('capabilities', []).extend(['agent_bundle.py', 'agent_registry.py', 'agent_service.py', 'ai_context_window.py', 'capability_profile.py'])
 GROUPS.setdefault('deployment', []).extend(['effective_bind.py', 'endpoint_policy.py', 'listen_evidence.py', 'release_manifest.py', 'system_report.py'])
 GROUPS.setdefault('fleet', []).extend(['fleet_audit.py', 'fleet_registry_read.py', 'scheduler_health.py'])
