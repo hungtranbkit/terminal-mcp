@@ -23,7 +23,7 @@ Conclusion: the third mode is a ProjectFlow gap, not a Terminal MCP gap. Project
 
 ## Finding 2: the privileged / root shell policy
 
-The existing policy disallows a root shell through Terminal MCP:
+The existing policy does not *offer* a privileged shell through Terminal MCP, but it does not block one by UID either. A shell is root only if Terminal MCP itself runs as root, so the real control is running the service and node agents as an unprivileged user. The guards below match names and foreground commands, not the Unix UID:
 
 - `core.SENSITIVE_COMMANDS = {"ssh","mysql","psql","sudo","passwd"}`: panes whose foreground command is one of these are denied input unless locally allowed.
 - `permissions.SENSITIVE_SESSION_WORDS = ("root","ssh","password","secret","database")`: such session names are not creatable (`SENSITIVE_SESSION_NOT_CREATABLE`).
