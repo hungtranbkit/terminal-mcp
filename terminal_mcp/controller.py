@@ -20,6 +20,7 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -53,6 +54,10 @@ if TYPE_CHECKING:
 LOCAL_NODE_ID = "local"
 MAX_BOUNDED_NODE_PROBE_SECONDS = 3.0
 MIN_BOUNDED_NODE_PROBE_SECONDS = 0.05
+# resolve_session under a caller deadline: the fleet health pass may use at most
+# this slice; a probe still running falls back to the last-known node state.
+RESOLVE_HEALTH_BUDGET_SECONDS = 1.0
+RESOLVE_HEALTH_BUDGET_FRACTION = 0.25
 # A node-local task label mirror is best-effort and rides on a send/create
 # response, so a slow node must not hold that response for the full HTTP
 # timeout.
@@ -140,6 +145,67 @@ def _fanout(work, *, budget_seconds: float | None, label: str):
     return results
 
 
+class _SessionReadFanout:
+    """Bound overlapping fleet listings without sharing results or write capacity."""
+
+    def __init__(self) -> None:
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_MAX_FANOUT_WORKERS, thread_name_prefix="fleet-read")
+        self._ready = threading.Condition()
+        self._active: set[str] = set()
+
+    def _released(self, node_id: str) -> None:
+        with self._ready:
+            self._active.remove(node_id)
+            self._ready.notify_all()
+
+    def _available(self, node_id: str) -> bool:
+        return node_id not in self._active and len(self._active) < _MAX_FANOUT_WORKERS
+
+    @staticmethod
+    def _read(call, deadline: float):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("fleet session read deadline expired before RPC")
+        return call(remaining)
+
+    def list(self, work, *, budget_seconds: float):
+        deadline = time.monotonic() + budget_seconds
+        queued = dict(work)
+        pending = {}
+        results = {}
+        with self._ready:
+            while queued or pending:
+                for node_id, future in list(pending.items()):
+                    if future.done():
+                        try:
+                            results[node_id] = (True, future.result())
+                        except Exception as exc:  # noqa: BLE001 -- keep partial fleet results
+                            results[node_id] = (False, exc)
+                        del pending[node_id]
+                if time.monotonic() >= deadline or not (queued or pending):
+                    break
+                for node_id in list(queued):
+                    if not self._available(node_id):
+                        continue
+                    if time.monotonic() >= deadline:
+                        break
+                    future = self._pool.submit(self._read, queued.pop(node_id), deadline)
+                    self._active.add(node_id)
+                    pending[node_id] = future
+                    future.add_done_callback(lambda _, key=node_id: self._released(key))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if not any(future.done() for future in pending.values()):
+                    self._ready.wait(remaining)
+        for node_id in queued:
+            results[node_id] = (False, TimeoutError("fleet session read admission deadline expired"))
+        for node_id in pending:
+            results[node_id] = (False, TimeoutError("node did not answer within the fleet session read budget"))
+        return results
+
+
 @dataclass
 class SessionLocation:
     node_id: str
@@ -199,6 +265,7 @@ class ControllerService:
                 session_health: Any = None,
                 ownership: SessionOwnershipStore | None = None) -> None:
         self.registry = registry
+        self.local_client = local_client
         # Durable positive ownership (session_ownership.py): the routing
         # evidence that survives cache expiry, a failed listing and a
         # controller restart. Lives next to nodes.db, like leases.db.
@@ -217,6 +284,7 @@ class ControllerService:
         self.local_node_id = local_node_id
         self.local_workspace_root = local_workspace_root
         self._clients: dict[str, NodeClient] = {}
+        self._session_reads = _SessionReadFanout()
         self._session_location_cache: dict[str, SessionLocation] = {}
         # Rename Session feature: old_bare_name -> current_bare_name, so a
         # stale caller (an old dashboard tab, a bookmarked binding call)
@@ -318,6 +386,19 @@ class ControllerService:
         self._clients[node_id] = RemoteNodeClient(endpoint, token, timeout=timeout)
         self.node_health.set_policy(node_id, NodeHealthPolicy(
             self_heal_enabled=self_heal_enabled, self_heal_action=self_heal_action))
+
+    def node_repo_evidence(self, node_id: str, cwd: str) -> dict[str, Any] | None:
+        """Read-only repo evidence for ``cwd`` on ``node_id`` through that node's
+        own client (the same /v1/repo-evidence probe create_session uses).
+        None when the node has no client or cannot answer -- never a guess."""
+        client = self._clients.get(node_id)
+        if client is None:
+            return None
+        try:
+            result = client.repo_evidence(cwd)
+        except Exception:  # noqa: BLE001 -- unavailable evidence is None, not a value
+            return None
+        return result if isinstance(result, dict) else None
 
     def _note_transport_failure(self, node_id: str, client: Any, exc: NodeClientError) -> None:
         """Feed a routed operation's network failure into node health so the
@@ -551,7 +632,9 @@ class ControllerService:
             # Treat local as an alias only; never re-register a duplicate node.
             if node_id == LOCAL_NODE_ID and self.local_node_id != LOCAL_NODE_ID:
                 node_id = self.local_node_id
-            node = self.node_status(node_id)
+            node = (self.node_status(node_id) if deadline is None else self.node_status_bounded(
+                node_id, budget_seconds=min(RESOLVE_HEALTH_BUDGET_SECONDS,
+                                            RESOLVE_HEALTH_BUDGET_FRACTION * float(timeout_seconds))))
             if node is None:
                 return {"error": "NODE_NOT_FOUND", "node_id": node_id}
             # The controller has an in-process client for its own local node;
@@ -575,7 +658,37 @@ class ControllerService:
         # from a complete one -- see the SESSION_NOT_FOUND block below for the
         # real failure that produced.
         unprobed: list[dict[str, str]] = []
-        for node in self.list_nodes():
+        if deadline is None:
+            listings = None
+            nodes = self.list_nodes()
+        else:
+            # Caller-owned budget (terminal_status_bounded / supervised
+            # observation). Live dt_cd02570022ff4dd0 on HP 591b411: the whole
+            # 8 s slice was spent here before the owning node's /status was
+            # ever called, because list_nodes() ran with NO budget (fleet
+            # health fan-out waits up to DEFAULT_FLEET_FANOUT_BUDGET_SECONDS
+            # for any node due a probe) and the listings below then ran one
+            # node after another. Routing only needs the last-known node
+            # state, which list_nodes already returns for a probe that does
+            # not finish in time, so health gets a small slice and the
+            # listings fan out under the remaining deadline.
+            remaining = deadline - time.monotonic()
+            if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
+                return {"error": "RESOLUTION_TIMEOUT", "session": session}
+            nodes = self.list_nodes(budget_seconds=max(
+                MIN_BOUNDED_NODE_PROBE_SECONDS,
+                min(RESOLVE_HEALTH_BUDGET_SECONDS, remaining * RESOLVE_HEALTH_BUDGET_FRACTION)))
+            remaining = deadline - time.monotonic()
+            if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
+                return {"error": "RESOLUTION_TIMEOUT", "session": session}
+            work = []
+            for node in nodes:
+                client = self._clients.get(node.id)
+                if node.status == NODE_ONLINE and client is not None:
+                    work.append((node.id, (lambda c=client, r=min(MAX_BOUNDED_NODE_PROBE_SECONDS, remaining):
+                                           c.list_sessions(timeout_seconds=r))))
+            listings = _fanout(work, budget_seconds=remaining, label="resolve")
+        for node in nodes:
             if node.status != NODE_ONLINE:
                 unprobed.append({"node_id": node.id, "reason": f"node status={node.status}"})
                 continue
@@ -583,18 +696,17 @@ class ControllerService:
             if client is None:
                 unprobed.append({"node_id": node.id, "reason": "no client configured for this node"})
                 continue
-            try:
-                if deadline is None:
+            if listings is None:
+                try:
                     listing = client.list_sessions()
-                else:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
-                        return {"error": "RESOLUTION_TIMEOUT", "session": session}
-                    listing = client.list_sessions(timeout_seconds=min(
-                        MAX_BOUNDED_NODE_PROBE_SECONDS, remaining))
-            except NodeClientError as exc:
-                unprobed.append({"node_id": node.id, "reason": f"session listing failed: {exc}"})
-                continue
+                except NodeClientError as exc:
+                    unprobed.append({"node_id": node.id, "reason": f"session listing failed: {exc}"})
+                    continue
+            else:
+                ok, listing = listings.get(node.id, (False, TimeoutError("no answer")))
+                if not ok:
+                    unprobed.append({"node_id": node.id, "reason": f"session listing failed: {listing}"})
+                    continue
             if not isinstance(listing, dict) or "error" in listing or "sessions" not in listing:
                 # An error-shaped answer is not a listing: it proves nothing
                 # about absence (e.g. TMUX_ERROR), so the node stays unprobed.
@@ -856,7 +968,8 @@ class ControllerService:
         """
         started = time.monotonic()
         if timeout_seconds <= MIN_BOUNDED_NODE_PROBE_SECONDS:
-            return {"error": "STATUS_PROBE_TIMEOUT", "session": session}
+            return {"error": "STATUS_PROBE_TIMEOUT", "session": session,
+                    "detail": "status probe budget below minimum"}
         resolution = self.resolve_session(session, timeout_seconds=timeout_seconds)
         if "error" in resolution:
             if resolution.get("error") == "RESOLUTION_TIMEOUT":
@@ -868,19 +981,26 @@ class ControllerService:
         if client is None:
             return {"error": "NODE_UNREACHABLE", "node_id": node_id,
                     "detail": "no client configured for this node"}
-        node = self.node_status(node_id)
+        remaining = float(timeout_seconds) - (time.monotonic() - started)
+        if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
+            return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id,
+                    "detail": "session resolution consumed status probe budget"}
+        node = self.node_status_bounded(node_id, budget_seconds=min(
+            RESOLVE_HEALTH_BUDGET_SECONDS, RESOLVE_HEALTH_BUDGET_FRACTION * remaining))
         if node is None or node.status != NODE_ONLINE:
             return {"error": "NODE_UNREACHABLE", "node_id": node_id,
                     "health_state": node.health_state if node else "UNKNOWN",
                     "detail": (node.last_error if node else None) or "node execution health is not OK"}
         remaining = float(timeout_seconds) - (time.monotonic() - started)
         if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
-            return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id}
+            return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id,
+                    "detail": "session resolution consumed status probe budget"}
         try:
             result = client.status(bare, timeout_seconds=min(MAX_BOUNDED_NODE_PROBE_SECONDS, remaining))
         except NodeClientError as exc:
             if (time.monotonic() - started) >= float(timeout_seconds) - MIN_BOUNDED_NODE_PROBE_SECONDS:
-                return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id}
+                return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id,
+                        "detail": "node status request exceeded remaining time budget"}
             return {"error": "NODE_UNREACHABLE", "node_id": node_id, "detail": str(exc)}
         if isinstance(result, dict):
             result.setdefault("node_id", node_id)
@@ -1678,13 +1798,22 @@ class ControllerService:
     def terminal_create_session(self, name: str, agent_type: str = "shell", cwd: str | None = None, *,
                                 node: str = "auto", platform: str | None = None, initial_prompt: str | None = None,
                                 grant_mode: str = "none", binding: str | None = None,
-                                requested_by: str | None = None, show_on_desktop: bool = False) -> dict[str, Any]:
+                                requested_by: str | None = None, show_on_desktop: bool = False,
+                                required_tools: tuple[str, ...] = ()) -> dict[str, Any]:
         existing = self.resolve_session(name)
         if "error" not in existing:
             return {"error": "SESSION_ALREADY_EXISTS", "session": name, "node_id": existing["node_id"]}
 
+        # One authenticated registry read is the admission snapshot for the
+        # whole request.  Do not choose from one read and dispatch against a
+        # second, potentially different row (or silently fall back from an
+        # explicit target).
+        snapshot = self.list_nodes()
+        required_tools = tuple(dict.fromkeys(str(tool).strip() for tool in required_tools if str(tool).strip()))
         if node == "auto":
-            placement = choose_node(self.list_nodes(), required_agent_type=agent_type, required_platform=platform)
+            placement = choose_node(snapshot, required_agent_type=agent_type,
+                                    required_platform=platform,
+                                    required_capabilities=required_tools)
             if placement.node_id is None:
                 return {"error": "NO_ELIGIBLE_NODE", "session": name, "reason": placement.reason,
                         "excluded": list(placement.excluded)}
@@ -1696,7 +1825,7 @@ class ControllerService:
             # before the exact NodeRegistry lookup too.
             node_id = (self.local_node_id if node == LOCAL_NODE_ID
                        and self.local_node_id != LOCAL_NODE_ID else node)
-            explicit_node = self.node_status(node_id)
+            explicit_node = next((row for row in snapshot if row.id == node_id), None)
             if explicit_node is None:
                 # Name the answering controller and what it does know. Two
                 # controllers serving one ChatGPT tunnel made list_nodes
@@ -1740,21 +1869,131 @@ class ControllerService:
                 return {"error": "AGENT_TYPE_NOT_AVAILABLE_ON_TARGET", "node_id": node_id,
                         "detail": f"agent_type={agent_type!r} not available on {node_id!r} "
                                   f"(has {explicit_node.agent_types!r})"}
+            if not explicit_node.last_heartbeat_at:
+                return {"error": "NODE_EVIDENCE_INCOMPLETE", "node_id": node_id,
+                        "detail": "fresh snapshot has no heartbeat evidence"}
+            missing_tools = tuple(tool for tool in required_tools if tool not in explicit_node.capabilities)
+            if missing_tools:
+                return {"error": "REQUIRED_TOOL_UNAVAILABLE", "node_id": node_id,
+                        "missing": list(missing_tools),
+                        "available": list(explicit_node.capabilities)}
+            explicit_placement = choose_node([explicit_node], required_agent_type=agent_type,
+                                             required_platform=platform,
+                                             required_capabilities=required_tools)
+            if explicit_placement.node_id is None:
+                return {"error": "NODE_NOT_ELIGIBLE", "node_id": node_id,
+                        "reason": explicit_placement.reason,
+                        "excluded": [list(item) for item in explicit_placement.excluded]}
 
-        client = self._clients.get(node_id)
-        if client is None:
-            return {"error": "NODE_UNREACHABLE", "node_id": node_id}
+        # Capacity in a heartbeat is only useful for the filesystem that the
+        # session will actually use.  Ask the authenticated node agent to
+        # resolve/allow the requested cwd and return fresh statvfs evidence
+        # before any create request.  Auto placement may try another already
+        # eligible node; an explicit target remains pinned and fails closed.
+        volume_excluded: list[str] = []
+        while True:
+            client = self._clients.get(node_id)
+            effective_cwd = cwd
+            target_volume = None
+            reason = "missing or invalid statvfs evidence"
+            if client is None:
+                reason = "node client unavailable"
+            else:
+                try:
+                    if effective_cwd is None:
+                        resolved = client.resolve_cwd()
+                        if isinstance(resolved, dict) and resolved.get("resolved") is True:
+                            path = resolved.get("cwd")
+                            if isinstance(path, str) and path:
+                                effective_cwd = path
+                        reason = "missing or invalid node cwd resolution"
+                    if effective_cwd is not None:
+                        target_volume = client.repo_evidence(effective_cwd)
+                except Exception as exc:
+                    reason = type(exc).__name__
+                    if isinstance(exc, NodeClientError) and getattr(exc, "http_status", None) is None:
+                        # A transport failure is a reachability fact, not a volume
+                        # answer: feed it to node health exactly like the create
+                        # call below does, so the next list_nodes agrees with what
+                        # this create just saw (2026-10-06 flapping regression).
+                        # HTTP-level answers (old agent 404, bad evidence) are the
+                        # agent responding and stay TARGET_VOLUME_UNVERIFIED.
+                        self._note_transport_failure(node_id, client, exc)
+                        if node != "auto":
+                            return {"error": "NODE_UNREACHABLE", "node_id": node_id, "detail": str(exc),
+                                    "stage": "target_volume_admission"}
+            valid_probe = (
+                effective_cwd is not None
+                and isinstance(target_volume, dict)
+                and target_volume.get("exists") is True
+                and target_volume.get("readable") is True
+                and target_volume.get("cwd") == effective_cwd
+                and isinstance(target_volume.get("device"), int)
+                and not isinstance(target_volume.get("device"), bool)
+                and isinstance(target_volume.get("statvfs_free_bytes"), int)
+                and not isinstance(target_volume.get("statvfs_free_bytes"), bool)
+                and target_volume.get("statvfs_free_bytes") >= 1024 * 1024 * 1024
+                and isinstance(target_volume.get("statvfs_free_inodes"), int)
+                and not isinstance(target_volume.get("statvfs_free_inodes"), bool)
+                and target_volume.get("statvfs_free_inodes") > 0
+            )
+            if valid_probe:
+                node_row = next((row for row in snapshot if row.id == node_id), None)
+                break
+            if node != "auto":
+                if client is None:
+                    return {"error": "NODE_UNREACHABLE", "node_id": node_id}
+                if isinstance(target_volume, dict):
+                    reason = target_volume.get("error", reason)
+                return {"error": "TARGET_VOLUME_UNVERIFIED", "node_id": node_id,
+                        "cwd": effective_cwd, "detail": reason}
+            volume_excluded.append(node_id)
+            placement = choose_node(snapshot, required_agent_type=agent_type,
+                                    required_platform=platform,
+                                    required_capabilities=required_tools,
+                                    excluded_node_ids=tuple(volume_excluded))
+            if placement.node_id is None:
+                return {"error": "NO_ELIGIBLE_NODE", "session": name, "reason": placement.reason,
+                        "excluded": list(placement.excluded)}
+            node_id = placement.node_id
+        capacity_snapshot = {
+            "node_id": node_id,
+            "status": node_row.status if node_row else "unknown",
+            "capacity_status": node_row.capacity_status if node_row else "unknown",
+            "tmux_session_count": node_row.tmux_session_count if node_row else None,
+            "max_sessions": node_row.max_sessions if node_row else None,
+            "overload_reasons": list(node_row.overload_reasons) if node_row else [],
+        }
+        if target_volume is not None:
+            capacity_snapshot["target_volume"] = {
+                "cwd": target_volume.get("cwd", effective_cwd),
+                "device": target_volume.get("device"),
+                "statvfs_free_bytes": target_volume.get("statvfs_free_bytes"),
+                "statvfs_free_inodes": target_volume.get("statvfs_free_inodes"),
+            }
+        audit_terminal = getattr(self.local_client, "terminal", None)
+        audit = getattr(audit_terminal, "audit", None)
+        if audit is not None:
+            try:
+                import json
+
+                audit.record(action="session_create_capacity_check", session=name, result="TARGET_SELECTED",
+                             reason=json.dumps(capacity_snapshot, sort_keys=True, separators=(",", ":")),
+                             actor=requested_by or "controller", node_id=node_id)
+            except Exception as exc:  # noqa: BLE001 -- do not create without the requested admission audit
+                return {"error": "CAPACITY_AUDIT_FAILED", "session": name, "node_id": node_id,
+                        "detail": type(exc).__name__}
         try:
-            result = client.create_session(name, agent_type, cwd, initial_prompt=initial_prompt,
+            result = client.create_session(name, agent_type, effective_cwd, initial_prompt=initial_prompt,
                                            grant_mode=grant_mode, binding=binding, requested_by=requested_by,
                                            show_on_desktop=show_on_desktop)
         except NodeClientError as exc:
             self._note_transport_failure(node_id, client, exc)
             return {"error": "NODE_UNREACHABLE", "node_id": node_id, "detail": str(exc)}
         if isinstance(result, dict) and "error" not in result:
-            node_row = self.registry.get(node_id)
             result.setdefault("node_id", node_id)
             result.setdefault("node_name", node_row.display_name if node_row else node_id)
+            result["capacity_snapshot"] = capacity_snapshot
             # Success is not reported until ownership is DURABLE: the cache
             # below expires in 20s and dies with the process.
             session_id, created_epoch = result.get("session_id"), result.get("created_epoch")
@@ -1779,10 +2018,9 @@ class ControllerService:
         session isn't listed needs to see "that node is offline", not an
         empty list indistinguishable from "no sessions exist there").
 
-        CONCURRENT AND BOUNDED. Every online node is asked at the same time
-        under ONE wall clock, so the cost is the slowest node rather than the
-        sum of them, and a node that does not answer inside the budget is
-        reported `status: "timeout"` instead of extending the caller's call.
+        CONCURRENT AND BOUNDED. Independent online nodes run in parallel.
+        Overlapping requests wait for admission under their own deadline;
+        an unadmitted or unanswered node is reported as `status: "timeout"`.
         Found live on hp-linux (2026-09-20): the serial form took 3.6s-25.4s
         across a five-node fleet and consumed the task router's entire 12s
         synchronous budget before a single dispatch tick could run.
@@ -1815,9 +2053,14 @@ class ControllerService:
                 continue
             askable.append((node.id, client))
         remaining = max(MIN_BOUNDED_NODE_PROBE_SECONDS, budget - (time.monotonic() - started))
-        answers = _fanout(
-            [(node_id, self._session_lister(client, remaining)) for node_id, client in askable],
-            budget_seconds=remaining, label="sessions")
+        if len(askable) == 1 and isinstance(askable[0][1], LocalNodeClient):
+            node_id, client = askable[0]
+            answers = _fanout([(node_id, self._session_lister(client, remaining))],
+                              budget_seconds=remaining, label="sessions")
+        else:
+            answers = self._session_reads.list(
+                [(node_id, lambda seconds, client=client: self._session_lister(client, seconds)())
+                 for node_id, client in askable], budget_seconds=remaining)
         for node_id, _client in askable:
             node = by_id[node_id]
             ok, value = answers.get(node_id, (False, TimeoutError("no answer")))
@@ -1939,6 +2182,36 @@ class ControllerService:
         def call() -> Node:
             return self.node_health.evaluate(node, client)
         return call
+
+    def node_status_bounded(self, node_id: str, *, budget_seconds: float) -> Node | None:
+        """node_status that cannot spend more than `budget_seconds` on a probe.
+
+        When the owner's execution-health probe is due, node_status runs it
+        inline: a transport /v1/health plus an execution probe, each with its
+        own multi-second HTTP timeout. A bounded status read (start preflight,
+        wait slices) must not inherit that. The probe keeps running on a
+        daemon thread (holding the node-health lock, so no duplicate starts)
+        and persists its verdict for the next caller; this caller uses the
+        last-known state, the same rule list_nodes applies under a deadline.
+        """
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                box["node"] = self.node_status(node_id)
+            except Exception as exc:  # noqa: BLE001 -- last-known state answers instead
+                box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=run, daemon=True, name=f"node-health-{node_id}").start()
+        if done.wait(max(0.0, float(budget_seconds))) and "error" not in box:
+            return box["node"]
+        _LOGGER.debug("controller: owner health for %s not settled within %.2fs; using last-known state",
+                      node_id, budget_seconds)
+        node = self.registry.get(node_id)
+        return None if node is None else self.node_health._cached(node)
 
     def node_status(self, node_id: str) -> Node | None:
         node = self.registry.get(node_id)

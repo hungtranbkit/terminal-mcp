@@ -93,7 +93,8 @@ _DIRECT_ACTION_SCHEMA_HELP = (
     "Direct Terminal MCP action. Normal public actions: start (idle local Codex, confirmed RUNNING or error), inspect, send, send_wait, wait, resume, "
     "supervise (long task continued server-side until explicit DONE), supervise_status, "
     "supervise_complete, supervise_cancel, "
-    "list_sessions, list_nodes, create_session, delete_session, task_status, task_batch_status, "
+    "list_sessions, list_nodes, node_ssh(node_id + args.operation=status|setup|verify|connect|revoke|exec), "
+    "create_session, delete_session, task_status, task_batch_status, "
     "browser_verify, browser_screenshot, browser_status, browser_stop. "
     "Tracked work: create_session (no initial_prompt) -> supervise(text, title, idempotency_key) "
     "-> supervise_status(task_id or idempotency_key). Retired queue actions return "
@@ -143,7 +144,7 @@ def _fleet_session_names(controller: "ControllerService") -> list[str]:
 
 def turn_handler_map(*, list_sessions, list_nodes, create_session, delete_session,
                      enqueue_task, queue_resume, queue_run_once, route_start, task_status, task_batch_status,
-                     task_checkpoint,
+                     task_checkpoint, node_ssh,
                      agent_start, list_agents, get_agent, create_agent, update_agent,
                      list_skills, register_skill, bind_agent_skill, cleanup_candidates,
                      session_lifecycle, session_reconcile,
@@ -168,6 +169,7 @@ def turn_handler_map(*, list_sessions, list_nodes, create_session, delete_sessio
         "put_file": put_file,
         "list_sessions": list_sessions,
         "list_nodes": list_nodes,
+        "node_ssh": node_ssh,
         "create_session": create_session,
         "delete_session": delete_session,
         "enqueue_task": enqueue_task,
@@ -350,9 +352,13 @@ def build_mcp(service: TerminalService | None = None,
         except Exception:  # noqa: BLE001 -- other tools remain available
             _LOGGER.exception("durable run journal unavailable")
     compact_tools = CompactTerminalTools(terminal, controller, run_journal=run_journal)
+    from .node_ssh import NodeSSHService
+    from .connection_store import default_connection_store_path
+    compact_tools.node_ssh = NodeSSHService(controller, default_connection_store_path().parent / "node-ssh", audit=terminal.audit)
     # Supervised direct tasks (direct_task.py). Every dispatch/observation
     # goes through compact_tools' own guarded, bounded send/status/tail.
     from .direct_task import DirectTaskStore, DirectTaskSupervisor
+    from .direct_task_admission import make_recovery_admitter
     try:
         direct_tasks = DirectTaskSupervisor(
             DirectTaskStore(),
@@ -367,6 +373,19 @@ def build_mcp(service: TerminalService | None = None,
             # text + Enter) submits the composer's OWN content and refuses on
             # an empty composer -- it can never retype or duplicate a prompt.
             activate=lambda target, key: compact_tools.send_task(target, "", idempotency_key=key),
+            # Policy 1.6.0 re-admission of a FAILED never-sent task: only the
+            # controller's own guarded create-session admission, grant_mode
+            # none, identity from the controller's ownership registry, and the
+            # static input policy checked before anything is created
+            # (direct_task_admission.py).
+            admit=make_recovery_admitter(
+                controller.terminal_create_session,
+                ownership=lambda session, node_id: controller.ownership.get(session, node_id),
+                input_allowed=lambda name: terminal._input_authorized_with_grant(
+                    name, None, revalidate_identity=False)[0],
+                repo_probe=controller.node_repo_evidence),
+            # Pins the original target's repository head/branch once, read-only.
+            repo_probe=controller.node_repo_evidence,
             # In-call look for execution evidence so a fast start can say
             # RUNNING honestly; the loop carries the rest.
             accept_wait_seconds=float(os.environ.get("TERMINAL_MCP_SUPERVISE_ACCEPT_WAIT", "6")),
@@ -590,6 +609,7 @@ def build_mcp(service: TerminalService | None = None,
         instructions=orchestration_policy.server_instructions() + "\n\n" + ANALYSIS_GATE_BOOTSTRAP,
         version=__version__,
     )
+    server.node_ssh_service = compact_tools.node_ssh
 
     # Dem loi goi tung tool. Boc mot lan o day, truoc moi @server.tool ben
     # duoi, nen ca ~290 tool deu duoc dem ma khong phai sua tung cho.
@@ -637,6 +657,13 @@ def build_mcp(service: TerminalService | None = None,
                 tmux_session_count=len(items), agent_counts=agent_counts,
                 agent_types=agent_types, agent_version=None,
             )
+            _local_heartbeat_next_refresh[0] = time.monotonic() + _LOCAL_HEARTBEAT_MIN_INTERVAL_SECONDS
+        except Exception as exc:
+            # Heartbeat is advisory. A temporary SQLite/agent-inventory error must
+            # never break unrelated MCP actions (including node/session reads).
+            # Throttle failures too, so a broken store does not cause a retry storm.
+            _LOGGER.warning("LOCAL_HEARTBEAT_REFRESH_FAILED type=%s; tool call continues",
+                            type(exc).__name__)
             _local_heartbeat_next_refresh[0] = time.monotonic() + _LOCAL_HEARTBEAT_MIN_INTERVAL_SECONDS
         finally:
             _local_heartbeat_lock.release()
@@ -810,6 +837,13 @@ def build_mcp(service: TerminalService | None = None,
                           "send/supervise: stable key; a retry with the same key returns the same "
                           "task/receipt and never sends twice. supervise_status also accepts it."))] = None,
                       agent_type: str = "shell", working_directory: str | None = None,
+                      required_tools: Annotated[list[str] | None, Field(description=(
+                          "create_session only: capability names the chosen node must have VERIFIED "
+                          "(from its probed capabilities, see list_nodes `capabilities`, e.g. "
+                          "[\"docker\", \"python\"]). node=auto places only on a capable, online node with "
+                          "capacity evidence; an explicit node lacking one refuses REQUIRED_TOOL_UNAVAILABLE; "
+                          "no capable node refuses NO_ELIGIBLE_NODE. Omit for no requirement. Any other "
+                          "action refuses REQUIRED_TOOLS_NOT_APPLICABLE."))] = None,
                       initial_prompt: str | None = None, grant_mode: str = "none",
                       binding: str | None = None, node: str = "auto",
                       title: str | None = None, priority: int = 0,
@@ -820,7 +854,7 @@ def build_mcp(service: TerminalService | None = None,
                       url: str | None = None, args: dict | None = None,
                       path: str | None = None, content_b64: str | None = None,
                       overwrite: bool = False, mode: str | None = None,
-                      confirm: StrictBool | None = None,
+                      confirm: StrictBool | None = None, node_id: str | None = None,
                       steps: list[dict[str, Any]] | None = None,
                       viewport: dict[str, Any] | None = None,
                       screenshot: str | None = None,
@@ -884,6 +918,7 @@ Direct actions:
   supervise_status/supervise_complete/supervise_cancel  (task_id; status also
                 takes idempotency_key or target)
   list_sessions/list, list_nodes/nodes
+  node_ssh (node_id + args.operation): status/setup/verify/connect/revoke; exec accepts structured argv and timeout<=30s
   create_session/create, delete_session/delete (confirm=true, or args={"confirm": true})
   session_lifecycle (read-only classification), session_reconcile (dry run by default)
   task_status/task, task_batch_status/tasks (read-only historical task state)
@@ -916,11 +951,12 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
             compact=compact, idempotency_key=idempotency_key,
             path=path, content_b64=content_b64, overwrite=overwrite, mode=mode,
             confirm=confirm, agent_type=agent_type, working_directory=working_directory,
+            required_tools=required_tools,
             initial_prompt=initial_prompt, grant_mode=grant_mode, binding=binding,
             node=node, title=title, priority=priority, metadata=metadata,
             request_key=request_key, task_id=task_id, task_ids=task_ids,
             long_task=long_task,
-            url=url, args=args,
+            url=url, args=args, node_id=node_id,
         )
 
     @server.tool()
@@ -1222,7 +1258,8 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     def terminal_create_session(name: str, agent_type: str = "shell", working_directory: str | None = None,
                                 initial_prompt: str | None = None, grant_mode: str = "none",
                                 binding: str | None = None, node: str = "auto",
-                                show_on_desktop: bool = False) -> dict:
+                                show_on_desktop: bool = False,
+                                required_tools: tuple[str, ...] = ()) -> dict:
         """Create a new, detached tmux session -- agent_type is "shell"
         (plain default shell), "claude", or "codex" (launched via a fixed,
         server-side-only command from config, never anything this caller
@@ -1274,6 +1311,7 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         result = controller.terminal_create_session(
             name, agent_type, working_directory, node=node, initial_prompt=initial_prompt,
             grant_mode=grant_mode, binding=binding, requested_by="mcp", show_on_desktop=show_on_desktop,
+            required_tools=required_tools,
         )
         if isinstance(result, dict) and "error" not in result:
             # A fresh session's label: its initial_prompt, else none (this
@@ -3815,21 +3853,40 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
             refs.append("supervised task")
         if run_journal is not None and run_journal.active_for_session(name):
             refs.append("active run")
+        if supervisor is not None:
+            try:
+                listed = supervisor.list_watches()
+                watches = listed.get("watches", []) if isinstance(listed, dict) else listed
+                bare = name.split("/", 1)[-1]
+                if any(row.get("target") in {name, bare} for row in watches):
+                    refs.append("supervisor watch")
+            except Exception:  # noqa: BLE001 -- unreadable watch state preserves
+                refs.append("supervisor watch lookup failed")
         return refs
 
     terminal.durable_deletion_guard = lambda name: deletion_preflight(
         name, queue=queue, run_journal=run_journal, supervisor=supervisor, direct_tasks=direct_tasks)
 
-    from .session_reconciler import SessionReconciler
-    session_reconciler = SessionReconciler(
+    from .session_reconciler import FleetSessionReconciler, SessionReconciler
+    local_session_reconciler = SessionReconciler(
         terminal, active_refs=_reconcile_active_refs,
         preflight=lambda name: deletion_preflight(name, queue=queue, run_journal=run_journal,
                                                   supervisor=supervisor, direct_tasks=direct_tasks),
         after_delete=lambda name: supervisor.unwatch(session=name, delete=False))
+    def _fleet_reconcile_active_refs(node_id: str, name: str) -> list[str]:
+        targets = [f"{node_id}/{name}", name]
+        refs = []
+        for target in dict.fromkeys(targets):
+            refs.extend(_reconcile_active_refs(target))
+        return list(dict.fromkeys(refs))
+
+    session_reconciler = FleetSessionReconciler(
+        controller, local_session_reconciler, active_refs=_fleet_reconcile_active_refs,
+        max_concurrent_nodes=terminal.config.session_lifecycle.agent_cleanup.max_concurrent_nodes)
 
     @server.tool()
     def terminal_session_lifecycle(session: str | None = None) -> dict:
-        """Lifecycle classification + reason for this host's tmux sessions
+        """Fleet lifecycle classification + skip reason for tmux sessions
         (one, or all). Read-only. Classes: PROTECTED, ATTACHED, SERVICE, SHELL,
         ACTIVE_TASK, AGENT_RECENT, AGENT_NOT_IDLE, DIRTY_WORKTREE,
         UNMERGED_BRANCH, NO_REPO, NO_BASE_REF, IDLE_PRIMARY_CHECKOUT, UNKNOWN_CWD
@@ -3844,7 +3901,7 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
 
     @server.tool()
     def terminal_session_reconcile(dry_run: bool = True, confirm: bool = False) -> dict:
-        """Drive the agent-session lifecycle rule on this host: provably
+        """Drive the fleet agent-session lifecycle rule: provably
         complete sessions (merged clean tree, worktree gone) close at once;
         unproven Claude/Codex work remains RECOVERY_REQUIRED after the grace
         period because a checkpoint is not task completion. Unverified
@@ -6472,10 +6529,14 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     # closures over this build's own services. `server.tool()` returns the
     # plain function, so this is an ordinary call with the wrapper-layer side
     # effects (heartbeat refresh, supervisor-watch cleanup on delete) intact.
+    def terminal_node_ssh(node_id: str, operation: str) -> dict:
+        return getattr(compact_tools.node_ssh, operation)(node_id)
+
     compact_tools.handlers.update(turn_handler_map(
         put_file=terminal_put_file,
         list_sessions=terminal_list_sessions,
         list_nodes=terminal_list_nodes,
+        node_ssh=terminal_node_ssh,
         create_session=terminal_create_session,
         delete_session=terminal_delete_session,
         enqueue_task=terminal_enqueue_task,
