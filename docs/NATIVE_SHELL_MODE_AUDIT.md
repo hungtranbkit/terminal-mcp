@@ -26,9 +26,9 @@ Conclusion: the third mode is a ProjectFlow gap, not a Terminal MCP gap. Project
 The existing policy does not *offer* a privileged shell through Terminal MCP, but it does not block one either. The guards below match session names and the pane's current foreground command, not the Unix UID, so:
 
 - if Terminal MCP or a node agent runs as root, an ordinarily named shell session is a root shell;
-- with input enabled, a caller can type `sudo -s` (or `su`) into an ordinary shell: the sensitive-command check sees the shell, not `sudo`, because `sudo` has not started yet. Whether that yields root depends only on the host account's sudo rights.
+- with input enabled, a caller can type `sudo -s` or `su` into an ordinary shell: the sensitive-command check sees the shell, not the escalation command, because it has not started yet. Whether that yields root depends on the host: the account's sudo rights for `sudo`, and the root password / PAM policy for `su`.
 
-The effective controls are therefore host-side: run the service and node agents as an unprivileged user, and do not give that account passwordless sudo. The guards are:
+The effective controls are therefore host-side: run the service and node agents as an unprivileged user, do not give that account passwordless sudo, and do not let it authenticate to `su` (no shared root password; restrict `su` via PAM, e.g. `pam_wheel`). The in-product guards are:
 
 - `core.SENSITIVE_COMMANDS = {"ssh","mysql","psql","sudo","passwd"}`: panes whose foreground command is one of these are denied input unless locally allowed.
 - `permissions.SENSITIVE_SESSION_WORDS = ("root","ssh","password","secret","database")`: such session names are not creatable (`SENSITIVE_SESSION_NOT_CREATABLE`).
