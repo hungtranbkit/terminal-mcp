@@ -12637,6 +12637,19 @@ WEBTERM_HTML = """<!doctype html>
     #banner.error { background:rgba(255,107,107,.15); color:var(--err) }
     #banner button { margin-left:10px; background:transparent; border:1px solid currentColor; border-radius:6px; color:inherit; padding:2px 8px; cursor:pointer; font:inherit; font-size:11px }
     #fontRow { display:flex; gap:2px }
+    #mobileInput { display:none; flex:0 0 auto; background:var(--panel); border-top:1px solid var(--line);
+      padding:6px 10px max(6px,env(safe-area-inset-bottom)); max-height:48vh; overflow-y:auto }
+    #mobileDraft, #mobileCopyFallback { width:100%; min-width:0; border:1px solid var(--line); border-radius:6px;
+      background:var(--bg); color:var(--text); font:16px/1.3 var(--mono); padding:7px; resize:vertical }
+    #mobileActions { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px }
+    #mobileActions button { min-height:44px; min-width:44px }
+    #mobileSend { background:#245c41; border-color:var(--green) }
+    #mobileStatus { font-size:11px; color:var(--muted); margin-top:4px; overflow-wrap:anywhere }
+    #mobileCopyFallback[hidden] { display:none }
+    @media (max-width:768px), (pointer:coarse) {
+      #mobileInput { display:block; max-height:48%; }
+      html, body { height:var(--webterm-viewport-height,100dvh) }
+    }
   </style>
 </head>
 <body>
@@ -12655,6 +12668,22 @@ WEBTERM_HTML = """<!doctype html>
   </header>
   <div id="banner"></div>
   <div id="termWrap"><div id="termHost"></div></div>
+  <section id="mobileInput" aria-label="Nhập lệnh terminal">
+    <textarea id="mobileDraft" rows="2" aria-label="Nhập hoặc dán lệnh" placeholder="Nhập hoặc dán lệnh SSH…" data-pty-input disabled
+      autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+    <div id="mobileActions">
+      <button class="hdr-btn" id="mobilePaste" type="button" data-pty-input disabled>Dán</button>
+      <button class="hdr-btn" id="mobileSendText" type="button" data-pty-input disabled title="Gửi nội dung, không nhấn Enter">Gửi</button>
+      <button class="hdr-btn" id="mobileSend" type="button" data-pty-input disabled title="Gửi nội dung rồi nhấn Enter">Gửi + Enter</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="interrupt" disabled>Ctrl+C</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="tab" disabled>Tab</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="up" aria-label="Mũi tên lên" disabled>↑</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="down" aria-label="Mũi tên xuống" disabled>↓</button>
+      <button class="hdr-btn" id="mobileCopy" type="button">Sao chép</button>
+    </div>
+    <div id="mobileStatus" role="status">Chờ kết nối. Dán lệnh vào ô, sau đó bấm Gửi + Enter để thực thi.</div>
+    <textarea id="mobileCopyFallback" rows="2" aria-label="Nội dung terminal để sao chép" readonly hidden></textarea>
+  </section>
   <script src="/dashboard/assets/xterm.js"></script>
   <script src="/dashboard/assets/xterm-addon-fit.js"></script>
   <script>
@@ -12735,8 +12764,166 @@ WEBTERM_HTML = """<!doctype html>
     let closedByUser = false;
     let reconnectAttempt = 0;
     let reconnectTimer = null;
-    let readonlyMode = false;
+    let readonlyMode = true;
+    let inputReady = false;
+    let inputAck = false;
+    let nextInputId = 0;
+    let pendingInput = null;
+    let uncertainInput = false;
     const textEncoder = new TextEncoder();
+    const mobileDraft = document.getElementById('mobileDraft');
+    const mobileStatus = document.getElementById('mobileStatus');
+    const mobileSend = document.getElementById('mobileSend');
+    const mobileSendText = document.getElementById('mobileSendText');
+    const mobileCopyFallback = document.getElementById('mobileCopyFallback');
+    const inputControls = document.querySelectorAll('[data-pty-input]');
+    const INPUT_FRAME_LIMIT = 65536; // Same as webterm.MAX_INPUT_FRAME_BYTES.
+
+    function canSendInput() {
+      return inputReady && !readonlyMode && ws && ws.readyState === WebSocket.OPEN;
+    }
+
+    const uncertainMessage = 'Một phần lệnh có thể đã đến terminal. Bản nháp được giữ lại. Kiểm tra terminal trước khi gửi lại.';
+
+    function updateInputControls() {
+      const enabled = !!canSendInput();
+      term.options.disableStdin = !enabled;
+      inputControls.forEach(control => { control.disabled = !enabled || !!pendingInput; });
+      mobileSend.disabled = !enabled || !inputAck || !!pendingInput;
+      mobileSendText.disabled = mobileSend.disabled;
+    }
+
+    function finishInput(message, uncertain) {
+      clearTimeout(pendingInput.timer);
+      pendingInput = null;
+      uncertainInput = uncertain;
+      updateInputControls();
+      mobileStatus.textContent = message;
+    }
+
+    function setInputReady(ready) {
+      inputReady = ready;
+      if (!ready && pendingInput) finishInput(uncertainMessage, true);
+      updateInputControls();
+      if (uncertainInput || pendingInput) return;
+      mobileStatus.textContent = !canSendInput()
+        ? 'Chưa kết nối hoặc chỉ có quyền xem. Không thể gửi lệnh.'
+        : inputAck
+          ? 'Dán vào ô rồi bấm Gửi + Enter để chạy, hoặc Gửi để chỉ nhập. Enter trong ô chỉ xuống dòng.'
+          : 'Kết nối này chưa hỗ trợ xác nhận gửi bản nháp.';
+    }
+
+    function sendInput(data) {
+      if (!canSendInput()) return false;
+      const bytes = textEncoder.encode(data);
+      if (bytes.length > INPUT_FRAME_LIMIT) {
+        mobileStatus.textContent = 'Lệnh quá dài (tối đa 64 KiB). Hãy chia nhỏ.';
+        return false;
+      }
+      try { ws.send(bytes); return true; }
+      catch (error) {
+        mobileStatus.textContent = 'Không gửi được lệnh. Kiểm tra kết nối.';
+        return false;
+      }
+    }
+
+    // Bracketed-paste end marker must never come from the draft itself: it would end the
+    // paste early and let the remainder run as typed keystrokes.
+    const PASTE_START = '\\x1b[200~', PASTE_END = '\\x1b[201~';
+    function draftPayload(draft, withEnter) {
+      const command = draft.replace(/\\r\\n|\\n|\\r/g, '\\r');
+      if (withEnter) return command.endsWith('\\r') ? command : command + '\\r';
+      const body = command.replace(/\\r+$/, '');
+      if (!body.includes('\\r')) return body;
+      // Multiline without Enter: only safe as a bracketed paste the running program asked
+      // for; otherwise every embedded newline would execute a line.
+      if (!term.modes.bracketedPasteMode) return null;
+      return PASTE_START + body.split('\\x1b[201~').join('') + PASTE_END;
+    }
+
+    function submitDraft(withEnter) {
+      if (!canSendInput() || !inputAck || pendingInput) return;
+      const socket = ws;
+      const draft = mobileDraft.value;
+      const data = draftPayload(draft, withEnter);
+      if (data === '') return;  // Gửi on an empty or newline-only draft sends nothing.
+      if (data === null) {
+        mobileStatus.textContent = 'Nội dung nhiều dòng: chương trình này không hỗ trợ dán an toàn. Dùng Gửi + Enter, hoặc gửi từng dòng.';
+        return;
+      }
+      const size = textEncoder.encode(data).length;
+      if (size > INPUT_FRAME_LIMIT) {
+        mobileStatus.textContent = 'Lệnh quá dài (tối đa 64 KiB). Hãy chia nhỏ.';
+        return;
+      }
+      if (uncertainInput && !confirm(uncertainMessage + ' Bạn vẫn muốn gửi?')) return;
+      const id = ++nextInputId;
+      try { socket.send(JSON.stringify({ type: 'input', id, data })); }
+      catch (error) {
+        mobileStatus.textContent = uncertainInput ? uncertainMessage : 'Không gửi được lệnh. Bản nháp được giữ lại.';
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (ws !== socket || pendingInput?.id !== id) return;
+        setInputReady(false);
+        socket.close();
+      }, 5000);
+      pendingInput = { id, size, draft, timer };
+      updateInputControls();
+      mobileStatus.textContent = 'Đang chờ terminal xác nhận đã nhận dữ liệu…';
+    }
+    mobileSend.onclick = () => submitDraft(true);
+    mobileSendText.onclick = () => submitDraft(false);
+
+    document.getElementById('mobilePaste').onclick = async () => {
+      if (!canSendInput() || pendingInput) return;
+      const socket = ws;
+      const original = mobileDraft.value;
+      const start = mobileDraft.selectionStart, end = mobileDraft.selectionEnd;
+      try {
+        const value = await navigator.clipboard.readText();
+        if (ws !== socket || !canSendInput() || pendingInput || mobileDraft.value !== original ||
+            mobileDraft.selectionStart !== start || mobileDraft.selectionEnd !== end) return;
+        mobileDraft.setRangeText(value, start, end, 'end');
+        mobileStatus.textContent = 'Đã dán vào ô. Chưa gửi lệnh.';
+      } catch (error) {
+        if (ws !== socket || !canSendInput() || pendingInput) return;
+        mobileDraft.focus();
+        mobileStatus.textContent = 'Nhấn giữ trong ô nhập để chọn Dán bằng bàn phím iPhone.';
+      }
+    };
+
+    const mobileKeys = { interrupt:'\\x03', tab:'\\t', up:'\\x1b[A', down:'\\x1b[B' };
+    document.querySelectorAll('[data-mobile-key]').forEach(button => {
+      button.onclick = () => sendInput(mobileKeys[button.dataset.mobileKey]);
+    });
+
+    document.getElementById('mobileCopy').onclick = async () => {
+      let output = term.getSelection();
+      if (!output) {
+        const buffer = term.buffer.active;
+        const lines = [];
+        for (let row = 0; row < term.rows; row++) {
+          const line = buffer.getLine(buffer.viewportY + row);
+          if (line) lines.push(line.translateToString(true));
+        }
+        output = lines.join('\\n');
+      }
+      if (!output) { mobileStatus.textContent = 'Chưa có nội dung để sao chép.'; return; }
+      try {
+        await navigator.clipboard.writeText(output);
+        mobileCopyFallback.hidden = true;
+        mobileCopyFallback.value = '';
+        mobileStatus.textContent = 'Đã sao chép nội dung terminal.';
+      } catch (error) {
+        mobileCopyFallback.value = output;
+        mobileCopyFallback.hidden = false;
+        mobileCopyFallback.focus();
+        mobileCopyFallback.select();
+        mobileStatus.textContent = 'Nhấn giữ nội dung bên dưới để sao chép.';
+      }
+    };
+    setInputReady(false);
 
     function wsUrl() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -12769,6 +12956,9 @@ WEBTERM_HTML = """<!doctype html>
     let checkingSsh = false;
     async function connect() {
       clearTimeout(reconnectTimer);
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      inputAck = false;
+      setInputReady(false);
       if (sshMode) {
         if (checkingSsh || closedByUser) return;
         checkingSsh = true;
@@ -12799,30 +12989,33 @@ WEBTERM_HTML = """<!doctype html>
         if (closedByUser) return;
       }
       connPillEl.textContent = '● đang kết nối…'; connPillEl.className = 'pill';
-      ws = new WebSocket(wsUrl());
-      ws.binaryType = 'arraybuffer';
+      const socket = new WebSocket(wsUrl());
+      ws = socket;
+      socket.binaryType = 'arraybuffer';
 
-      ws.onopen = () => {
+      socket.onopen = () => {
+        if (ws !== socket) return;
         reconnectAttempt = 0;
         setBanner('', '');
         sendResize();
       };
 
-      ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (ws !== socket) return;
         if (typeof event.data === 'string') {
           let payload = null;
           try { payload = JSON.parse(event.data); } catch (error) { return; }
           if (!payload || typeof payload !== 'object') return;
           if (payload.type === 'ready') {
-            readonlyMode = !!payload.readonly;
+            readonlyMode = payload.readonly !== false;
+            inputAck = payload.input_ack === true;
+            setInputReady(!closedByUser && socket.readyState === WebSocket.OPEN);
             connPillEl.textContent = '● LIVE'; connPillEl.className = 'pill on';
             modePillEl.style.display = '';
             if (readonlyMode) {
               modePillEl.textContent = '👁 Chỉ xem'; modePillEl.className = 'pill warn';
-              term.options.disableStdin = true;
             } else {
               modePillEl.textContent = '⌨ Có thể gõ'; modePillEl.className = 'pill on';
-              term.options.disableStdin = false;
             }
             if (typeof payload.attached === 'boolean') {
               attachPillEl.style.display = '';
@@ -12830,7 +13023,19 @@ WEBTERM_HTML = """<!doctype html>
               attachPillEl.className = payload.attached ? 'pill warn' : 'pill';
               takeoverBtnEl.style.display = (payload.attached && !readonlyMode && !takeover) ? '' : 'none';
             }
+          } else if (payload.type === 'input_ack' && pendingInput?.id === payload.id && canSendInput()) {
+            if (payload.complete === true && payload.forwarded === pendingInput.size) {
+              if (mobileDraft.value === pendingInput.draft) mobileDraft.value = '';
+              finishInput('PTY đã nhận toàn bộ dữ liệu. Chưa xác nhận lệnh đã chạy.', false);
+            } else if (payload.complete === false && payload.forwarded === 0) {
+              finishInput('PTY chưa nhận dữ liệu. Bản nháp được giữ lại.', uncertainInput);
+            } else {
+              inputReady = false;
+              finishInput(uncertainMessage, true);
+              socket.close();
+            }
           } else if (payload.type === 'closed') {
+            setInputReady(false);
             setBanner('Phiên attach đã kết thúc (tiến trình tmux thoát hoặc session bị đóng).', 'error');
           }
           return;
@@ -12838,7 +13043,9 @@ WEBTERM_HTML = """<!doctype html>
         term.write(new Uint8Array(event.data));
       };
 
-      ws.onclose = (event) => {
+      socket.onclose = (event) => {
+        if (ws !== socket) return;
+        setInputReady(false);
         if (closedByUser) return;
         if (event.code >= 4400 && event.code < 4500) {
           // Server-side refusal (auth/permission/not-found) -- never a
@@ -12854,17 +13061,15 @@ WEBTERM_HTML = """<!doctype html>
         }
         scheduleReconnect();
       };
-      ws.onerror = () => { /* onclose always follows; handled there */ };
+      socket.onerror = () => { if (ws === socket) setInputReady(false); /* onclose handles reconnect */ };
     }
 
-    term.onData((data) => {
-      if (readonlyMode) return;
-      ws && ws.readyState === WebSocket.OPEN && ws.send(textEncoder.encode(data));
-    });
+    term.onData((data) => { sendInput(data); });
 
     takeoverBtnEl.onclick = () => {
       if (!confirm('Chiếm quyền sẽ ngắt kết nối của client khác đang gắn vào session này (không mất dữ liệu, chỉ ngắt kết nối xem). Tiếp tục?')) return;
       takeover = true;
+      setInputReady(false);
       closedByUser = true;
       if (ws) ws.close();
       closedByUser = false;
@@ -12888,7 +13093,19 @@ WEBTERM_HTML = """<!doctype html>
       });
     }
     window.addEventListener('resize', requestFit);
-    if (window.visualViewport) window.visualViewport.addEventListener('resize', requestFit);
+    if (window.visualViewport) {
+      const syncViewport = () => {
+        const v = window.visualViewport;
+        if (window.matchMedia('(max-width:768px), (pointer:coarse)').matches && Math.abs(v.scale - 1) < 0.01) {
+          document.documentElement.style.setProperty('--webterm-viewport-height', Math.floor(v.height) + 'px');
+        } else {
+          document.documentElement.style.removeProperty('--webterm-viewport-height');
+        }
+        requestFit();
+      };
+      window.visualViewport.addEventListener('resize', syncViewport);
+      syncViewport();
+    }
     new ResizeObserver(requestFit).observe(document.getElementById('termWrap'));
 
     document.addEventListener('visibilitychange', () => {
@@ -18047,7 +18264,8 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
             terminal.audit.record(action="node_ssh_terminal_open", session=None, node_id=node_id,
                                   result="OPENED", source_transport="dashboard")
             try:
-                await websocket.send_json({"type": "ready", "session": "managed-ssh-terminal", "readonly": False})
+                await websocket.send_json({"type": "ready", "session": "managed-ssh-terminal",
+                                           "readonly": False, "input_ack": True})
                 await pump_websocket(websocket, proc)
             finally:
                 await anyio.to_thread.run_sync(proc.close)
@@ -18118,7 +18336,7 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         )
         try:
             await websocket.send_json({"type": "ready", "session": session, "readonly": not input_enabled,
-                                       "attached": access.get("attached", False)})
+                                       "attached": access.get("attached", False), "input_ack": True})
             await pump_websocket(websocket, proc)
         finally:
             await anyio.to_thread.run_sync(proc.close)
