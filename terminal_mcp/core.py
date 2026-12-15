@@ -4955,7 +4955,10 @@ class TerminalService:
                                                             if k in ("reason", "checks", "identity")})
         info = checked["info"]
         references = self._session_delete_local_references(name)
-        result = self.lifecycle.delete(name, protected_sessions=self.config.session_lifecycle.protected_sessions)
+        result = self.lifecycle.delete(
+            name, protected_sessions=self.config.session_lifecycle.protected_sessions,
+            expected_session_id=(getattr(info, "session_id", None) or None)
+            if scope is not None and info is not None else None)
         ok = "error" not in result
         if ok:
             self._cleanup_after_session_gone(name)

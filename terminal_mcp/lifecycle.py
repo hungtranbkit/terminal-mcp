@@ -463,7 +463,8 @@ class SessionLifecycleService:
             return {"error": "TMUX_ERROR", "reason": str(exc)}
         return {"session": name, "attached": False, "action": "detached"}
 
-    def delete(self, name: str, *, protected_sessions: tuple[str, ...]) -> dict[str, Any]:
+    def delete(self, name: str, *, protected_sessions: tuple[str, ...],
+               expected_session_id: str | None = None) -> dict[str, Any]:
         """Terminate and remove exactly one session (`kill-session`,
         never `kill-server`). Idempotent: a session already gone returns
         a success-shaped result (deleted=False, action=already_gone), not
@@ -478,8 +479,16 @@ class SessionLifecycleService:
             return {"error": "TMUX_ERROR", "reason": str(exc)}
         if info is None:
             return {"session": name, "deleted": False, "action": "already_gone"}
+        target = name
+        if expected_session_id:
+            # Scoped confirm: kill the CHECKED instance by tmux's own "$N" id,
+            # never by name, so a same-name replacement created after the
+            # final check cannot be the one killed.
+            if getattr(info, "session_id", None) != expected_session_id:
+                return {"error": "SESSION_GENERATION_CHANGED", "session": name}
+            target = expected_session_id
         try:
-            self.tmux.kill_session(name)
+            self.tmux.kill_session(target)
         except TmuxError as exc:
             return {"error": "TMUX_ERROR", "reason": str(exc)}
         return {"session": name, "deleted": True, "action": "deleted"}
