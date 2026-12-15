@@ -67,7 +67,7 @@ from .status import (COMPLETION_MARKER_RE, detect_agent_ui_state, parse_completi
                      verify_completion_marker)
 from .request_governor import RequestGovernor
 from .runbook_registry import RunbookRef, RunbookRegistry, lookup_key_for_task
-from .shell_dispatch import AGENT as DISPATCH_AGENT, REFUSED as DISPATCH_REFUSED, WRAPPED as DISPATCH_WRAPPED, plan_dispatch
+from .shell_dispatch import AGENT as DISPATCH_AGENT, REFUSED as DISPATCH_REFUSED, WRAPPED as DISPATCH_WRAPPED, parse_shell_exit, plan_dispatch
 
 DEFAULT_CLAIMED_BY = "queue-engine"
 DEFAULT_LEASE_SECONDS = 300.0
@@ -1442,6 +1442,19 @@ class QueueEngine:
             if self.governor is not None:
                 self.governor.note_success(completed)
             return TickResult(session, "COMPLETED", task_id=task_id)
+        shell_rc = self._shell_exit_status(task, output)
+        if shell_rc is not None:
+            # The WRAPPED one-line dispatch (shell_dispatch.build_shell_line)
+            # prints a nonce/attempt-bound SHELL_EXIT marker instead of the
+            # completion marker when the script exits non-zero. Without this
+            # the task waited in VERIFYING for a marker that never comes.
+            # Same binding as the completion marker: only THIS attempt's
+            # nonce counts, and the echoed command line cannot match.
+            reason = f"SHELL_EXIT_NONZERO: rc={shell_rc}"
+            self.store.transition_task(task_id, FAILED, event_type="FAILED", reason=reason)
+            if watch:
+                self.store.update_long_task_watch(task_id, state="FAILED", blocker=reason, reason=reason)
+            return TickResult(session, "FAILED", task_id=task_id, detail=reason)
         if state == "RUNNING":
             # A false alarm -- the agent picked back up (e.g. a slow
             # first response mistaken for quiet). Re-arm.
@@ -1449,6 +1462,14 @@ class QueueEngine:
             return TickResult(session, "RUNNING", task_id=task_id, detail="false alarm, re-armed")
         return TickResult(session, "AWAITING_VERIFICATION", task_id=task_id,
                           detail="no verified completion marker yet")
+
+    @staticmethod
+    def _shell_exit_status(task: QueueTask, output: str) -> int | None:
+        """Non-zero exit status of this attempt's wrapped shell script, or None."""
+        if (task.metadata or {}).get("execution_mode") != "shell":
+            return None
+        return parse_shell_exit(output, task_id=task.id, attempt=task.attempt_count,
+                                nonce=task.verification_nonce)
 
     def _completion_evidence(self, task: QueueTask, marker: dict[str, str],
                              status_response: dict[str, Any], *,

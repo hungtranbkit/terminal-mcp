@@ -1,4 +1,232 @@
+## 2026-12-13: P0 STATUS_PROBE_TIMEOUT fix stack MERGED (main 234b800); HP NOT deployed (release-train gates FAIL). Task dt_b53cf40b475c4ff3
+- **Incident and RCA (PR #180, `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`):**
+  - `start` on an IDLE dell-linux Claude target returned `STATUS_PROBE_TIMEOUT dispatched=false` twice with key `zgh-consolidated-pr-closure-v310-20261213`.
+  - Live HP 591b411 has a fixed 2.0 s preflight wait. That wait runs before the agent check and before anything is persisted, while a cold bare-name resolution takes more than 2 s.
+  - The same-key retry was then refused by the orphan reader.
+  - Nothing was stored, so the key is NOT poisoned on 591b411.
+- **Merged (owner-approved, gated):**
+  - #176 into the #164 branch as 7060be9;
+  - #164 into main as **234b800**, tree **1d3ce517**, the exact reviewed tree;
+  - #170 had been merged into #164 earlier; #158 was already on main.
+  - Successor commits on #176, fast-forward only: 3d49b3e (main merge, PROJECT_CONTEXT-only conflict), 6a96ae9 and 95bf875 (Codex fixes).
+- **Gates passed:**
+  - **Independent Codex review** (inline diff, codex-cli 0.171.0): R1 CHANGES_REQUESTED, then R2 CHANGES_REQUESTED, then R3 **PASS** on exact 95bf875.
+    - R1 P1a fix: a post-send receipt CAS failure now returns `DIRECT_RECEIPT_UNCERTAIN` with dispatched/input_sent None.
+    - R2 P1 fix: bare legacy NULL claims (`pending`, `DIRECT_START_LEGACY_CLAIM_HOLD`, `current_receipt` with no outcome) now report dispatched/input_sent **None, not False**. This is an API change: `dispatched: null` means unknown.
+    - R1 P1b (a reader can outlive its request on a stalled node) and P1c (delegation goes through the request_key-deduplicated legacy path) were accepted as same-as-main.
+  - **CI:** 5/5 on 95bf875 and 4/4 on 7060be9. Branch protection: none.
+  - **Full suite:** successor 42 failed / 10045 passed; main baseline 60 failed / 9976 passed. The only new failure, `test_session_registry_integration::test_create_session_reconciles_into_an_active_registry_record`, passes 3/3 in isolation and 26/26 for its file. It is a load flake (load ~20), and create_session is untouched.
+- **Isolated staging canary** (`~/.cache/terminal-mcp/staging-probe164-20261203/run.sh`, 3 s cold-read injection, dedicated tmux socket):
+  - main 234b800: **10/10 first-try TASK_STARTED, 0 STATUS_PROBE_TIMEOUT, 0 duplicate submits**;
+  - live-equivalent 591b411: 0/10 first try, 8 STATUS_PROBE_TIMEOUT, 2/10 after one retry.
+- **Deployment: NOT done.** HP still runs 591b411. The release train is owned by the `pf-owner-driven-v1-claude-20261209` lane (dt_6ed0ac58, then dt_2f2144ab, then the Admin Action Pack dt_27089fee). Its gates were re-checked on 12-13 and still fail:
+  - A1/A2: macbook and nec1 return `/v1/resolve-cwd` 404, so their node owners must run kits r2/r3;
+  - B: HP has 7,545,483,264 B free against a 10,804,527,104 B floor (deficit ~3.26 GB, worse than 12-12), so the owner must decide on disk reclaim.
+  - The release packet pinned 1ae1f212 must be rebuilt for main ≥ 234b800 so that it includes this fix.
+- **Handoff:**
+  - Zalo Hub release owner: after HP runs ≥ 234b800, re-issue with the SAME key `zgh-consolidated-pr-closure-v310-20261213` (no row exists, so it is not poisoned), preferably with the qualified target `dell-linux/zgh-v300-backup-claude-dell-20261208`.
+  - This lane never dispatches that request.
+- **Evidence:** `~/workspace/task-artifacts/tmcp-status-probe-timeout-20261213/` (REPORT.md, MERGE-GATE-RECEIPT.md, DEPLOY-GATE-RECHECK.md, codex-r1..r3, full-*.txt, canary-*.txt, SHA256SUMS).
+
+## 2026-12-13: #164 ← #170 ← #176 main-compatible successor (merge of main e6236d2 into #176 7be20696); NOT deployed
+- Why: P0 recurrence on an IDLE Claude target (diagnosis in PR #180, `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`). Live HP is 591b411 without #158 or this stack.
+- Merge conflict was PROJECT_CONTEXT.md only; code merged cleanly. Successor keeps main's self-healing v1.6.0 (#178) and B02 (#141) code intact.
+- Deployment is owned by the existing release train (dt_6ed0ac58 → dt_2f2144ab → Admin Action Pack dt_27089fee); its gates A1/A2 (macbook/nec1 `/v1/resolve-cwd` 404) and B (HP disk floor) still FAIL on 2026-12-13, so nothing was deployed.
+
+## 2026-12-03: start-time STATUS_PROBE_TIMEOUT despite inspect IDLE (branch `fix/direct-start-persist-before-probe-20261203`, stacked on #158, not deployed)
+
+- **Evidence.**
+  - Live HP 591b411 `direct_tasks.db` has no row for any start that returned `STATUS_PROBE_TIMEOUT dispatched=false`. The only matches are reasons quoting it.
+  - `_codex_direct_start` probed before it claimed its idempotency key or wrote anything.
+- **Causes, each reproduced by a test that fails on #158's `e48a325`:**
+  1. **Probe before persist:** a timeout left no durable trace and was returned as final.
+  2. **Own reader refused:** `_bounded_read` refused the SAME request's in-flight reader after its first wait expired. A cold bare-name read (2.9–4.1 s live) therefore could never be observed in one request, while `inspect` (its own key) showed IDLE.
+  3. **Inline owner health probe:** `terminal_status_bounded` and the qualified `resolve_session` ran the owner node's due health probe inline (`/v1/health` plus the execution probe, multi-second HTTP timeouts) regardless of budget. Before the fix this produced exactly `STATUS_PROBE_TIMEOUT`.
+- **Fix:**
+  - `compact_tools.py`: the key is claimed and a `phase=PREFLIGHT, input_sent=false` record stored before the first probe.
+  - The pre-send probe retries `STATUS_PROBE_TIMEOUT` and `NODE_UNREACHABLE` inside `timeout - min(6 s, timeout/2)` and waits on its own reader (`_bounded_read(owner=...)`).
+  - A failed preflight is stored `retryable=true`. A same-key retry re-claims it by compare-and-swap (`AuditStore.reclaim_idempotent_result`), as does a crashed PREFLIGHT older than 60 s. A SEND-phase receipt is never reclaimed.
+  - Non-Codex delegation is recorded, and the receipt carries `preflight.{attempts,elapsed_ms}`.
+  - `controller.py` `node_status_bounded`: the owner health check waits at most `min(1 s, 25 %)`, then uses last-known state while the probe finishes in the background.
+- **Verified on Dell:**
+  - `tests/test_codex_direct_dispatch.py` 29/29, of which 7 new tests are RED on `e48a325`.
+  - New controller tests are RED pre-fix.
+  - 36 related suites: 1155 passed, 0 failed.
+- **Review fixes (`724b8af`):** PREFLIGHT→SEND is a compare-and-swap from the call's own record; keyless starts write no pre-probe rows. The independent review found nothing else important.
+- **Staging canary** (Dell loopback, dedicated tmux socket `tmcp-canary-pb`, 3 s cold-read and NODE_UNREACHABLE injection; scripts in `~/.cache/terminal-mcp/staging-probe164-20261203/`):
+  - main: 2/10 started on the first try, and the same-key retry also failed;
+  - #158: 8/10;
+  - this PR: 10/10, 0 duplicate submits.
+- **Final regression:** 1157 passed across 36 suites.
+- **Next:** merge #158, then this. Release it with the next HP packet revision; HP is still on 591b411, and #152 also awaits release. After release, run the five-node canary described in the PR #164 comment.
+
+## 2026-12-12: Self-healing v1.6.0 MERGED (PR #178); canary deploy on HOLD
+- Merge: PR #178 merged as 1ae1f212532f3bcc6e629f31bbd48d55167ed0a3 (tree 7d9bff97, identical to reviewed candidate 467375db).
+  - 6/6 PR checks passed.
+  - Independent Codex review cycle 4 is GO (all four P1s closed, 0 new P0/P1).
+  - Evidence: ~/workspace/task-artifacts/self-healing-v160-closure-20261212/.
+- Runtime: HP terminal-mcp-http still runs release 591b411 (drop-in pr143-591b411). Self-healing is NOT live.
+- Why deploy is held:
+  - Main is 48 commits / ~10 PRs ahead of 591b411 (#138, #141, #142, #148-#152, #157, #158). #142 must follow newer node agents (see the node-agent ordering note).
+  - The established mechanism (release worktree + last-sorting drop-in + restart) replaces the single LIVE controller; the runbook has no isolated canary instance.
+- Next (AI):
+  - an isolated staging canary of 1ae1f212 on Dell, with separate XDG state and a separate tmux socket, exercising re-admission, fencing and uncertain-replay denial;
+  - prepare a release packet covering the backlog with a node-agent-first order and a rollback drop-in.
+- Next (owner): authorize the release train that includes the 591b411..0f3d2e4d backlog (not only self-healing), and a controller restart window.
+
+## 2026-12-12: G1.2 recovery re-admission, independent-review P1s closed (local DEV, on G1.1 ed6d37ca; not pushed or deployed)
+- Wiring: `mcp_app.py` wires `admit=make_recovery_admitter(controller.terminal_create_session, ownership=controller.ownership.get, input_allowed=<static input policy, no grant>)`.
+- Invariants (preserve them):
+  1. Identity: success needs the controller ownership row's instance_id + generation. SESSION_ALREADY_EXISTS is never ownership (PENDING NAME_COLLISION_UNPROVEN). Resume after a crash re-verifies the recorded instance/generation against `controller.ownership` (state ACTIVE), else IDENTITY_UNVERIFIED.
+  2. Fence: `DirectTaskStore.claim_meta` (INSERT OR IGNORE into the existing direct_task_meta) grants one exclusive claim per task. Only the holder calls create. A crash between create and evidence leaves CLAIM_UNRESOLVED (no second create, no send).
+  3. Successor binding: the successor key is the internal `dt-recovery:<task_id>`. ADMITTED is recorded only if the successor row matches target, steps, continuations and agent (else SUCCESSOR_BINDING_MISMATCH).
+  4. Context: the original target's observed cwd/agent/node is pinned in `recovery_context:<id>` at first observation (status already returns `cwd`). Unknown gives CONTEXT_UNKNOWN; a changed cwd gives CONTEXT_AMBIGUOUS. Create uses the same cwd and the SAME node only (no auto placement).
+  5. Readiness: the successor (key prefix dt-recovery:) sends nothing until the pane shows the expected agent IDLE at its composer. Otherwise wait_reason READINESS_UNVERIFIED, and FAILED after 120s with nothing sent.
+  6. Permission: the static input policy is checked for the recovery name BEFORE create (INPUT_NOT_AUTHORIZED, nothing created). grant_mode stays "none".
+  7. Repository context (review cycle 1 finding P1-3):
+     - At first observation the supervisor pins `repo` = {repo_valid, head, branch} from the read-only node probe `ControllerService.node_repo_evidence(node, cwd)` (the existing /v1/repo-evidence).
+     - Admission re-probes and requires an exact match. Otherwise: CONTEXT_CHANGED; or CONTEXT_UNVERIFIED when the probe is unavailable or nothing was pinned. Nothing is created in either case.
+     - Review cycle 2: file status does not prove content, so only a CLEAN git worktree at an identical head/branch/status is admitted. A dirty tree gives CONTEXT_DIRTY_UNPROVEN; a non-git directory gives CONTEXT_UNVERIFIED (fail closed).
+     - Review cycle 3 (`repo_snapshot`): absent, null or malformed `status_lines`, a non-bool `clean`, clean-with-lines or not-clean-without-lines, or a `dirty` flag that contradicts `clean` all mean UNKNOWN (None, so CONTEXT_UNVERIFIED), never an empty/clean status.
+- Tests:
+  - tests/test_direct_task_admission.py: 30 cases.
+  - Behavioral RED:
+    - cycle 1 on ed6d37ca: 13 failed / 4 passed;
+    - cycle 2 on 0e3b239e: B15-B17 + W01 failed, 16 passed;
+    - cycle 3 on db3d257e: B18, B20 + W01 failed, 20 passed;
+    - cycle 4 on 9e59ea46: 5 of B21's 6 cases failed (the clean_not_bool case already failed closed), 25 passed.
+  - GREEN: with test_direct_task_recovery, 41/41 across 3 runs.
+  - Scoped regression (22 files): 801 passed / 0 failed.
+- Evidence: ~/workspace/task-artifacts/self-healing-v160-final-20261212/. Task dt_91ddea5672f548f8.
+- Residual: remote nodes running an older agent may not report `cwd`, so their tasks stay CONTEXT_UNKNOWN (fail closed). Per-send incarnation binding (session_generation) remains V1.4 scope.
+
+## 2026-12-12: G1 self-healing recovery classes (policy 1.6.0). Local DEV candidate, not committed or deployed
+- What changed:
+  - `orchestration_policy.py`: v1.6.0. FAILURE_RECOVERY gains AI_RESOLVABLE / UNCERTAIN_EFFECT / ADMIN_BLOCKED, plus 4 new CRITICAL_INVARIANTS. `docs/CHATGPT_ORCHESTRATION_POLICY.md` was regenerated.
+  - `direct_task.py`: pure `classify_recovery(task)`, exposed as `recovery` in the supervise_status view, derived from stored fields only (no schema change).
+  - `DirectTaskSupervisor(admit=...)` gains an optional injected admission callable, and a new `readmit(task)` method.
+- Re-admission rules:
+  - Only a FAILED task that sent nothing (dispatches=0, no input_sent_at, receipt PERSISTED/NOT_SENT) is re-admitted.
+  - It is re-admitted ONCE, as a NEW successor task through `start()` (same exclusive-target and dedup gates), under key `<orig key>:readmit-1`.
+  - The outcome is stored in the existing `direct_task_meta` table as `recovery_readmit:<task_id>`: ADMITTED:<succ>:<target>, or PENDING:<n>:<reason>.
+  - A successor is never re-admitted. tick() calls readmit outside the lock.
+  - Anything that may have sent input is UNCERTAIN_EFFECT: READ_BACK_FIRST, no replay, admit never called.
+- Residual: `mcp_app.py` does NOT wire `admit` yet. In production, a re-admission stays durable `PENDING:1:NO_ADMISSION_ADAPTER`; that is honest, not success.
+  - Next: an admission adapter that picks an existing IDLE, unclaimed session of the same agent type on an online node through the existing capacity/lease gates (or terminal_create_session under owner lane policy), with an owner GO.
+- Tests:
+  - new `tests/test_direct_task_recovery.py`: 11 cases. RED on base 0f3d2e4d is an ImportError at collection; GREEN is 11/11.
+  - Scoped regression (19 files + new): base 686 passed / 0 failed; candidate 701 passed / 0 failed.
+- Evidence: ~/workspace/task-artifacts/self-healing-ai-first-g1-20261212/. Task dt_c4192a0ea8a1428a.
+
+## 2026-12-02 — durable `start` STATUS_PROBE_TIMEOUT dispatched=false (branch `fix/direct-start-probe-budget-20261202`)
+- Confirmed live on HP 591b411, read-only, through the sidecar backend. A cold bare-name `inspect` takes 2.94–4.09 s on every online node (location-cache miss → fleet scan). Warm bare takes 0.13–0.57 s, and qualified `node/session` takes 0.08–0.31 s.
+- `ToolLayer._codex_direct_start.observe()`, which runs before every `terminal_turn start` with target and text, whatever the agent, waited a fixed `min(remaining, 2.0)` s. Its reader was given the whole request `timeout`. So every cold first start returned `FAILED STATUS_PROBE_TIMEOUT dispatched=false`, and the orphan reader under key `("direct-start", target)` made a quick retry fail the same way.
+- Matching records in HP `direct_tasks.db`: dt_6bf695d2 (2026-11-28T13:21Z), dt_34746f1b (11-29T11:52Z), dt_0520ea6a/dt_cd025700 (12-01T01:01Z) and dt_71ffc493 (12-02T03:38Z, "both previous durable start calls returned STATUS_PROBE_TIMEOUT dispatched=false").
+- Fix: `DIRECT_START_PREFLIGHT_SECONDS = 6.0`, used both as the wait and as the status read's own `timeout_seconds`. That gives one budget, and no reader outlives the call.
+- Tests: `tests/test_codex_direct_dispatch.py` +3 cases, all 3 RED on main 8bb8bbd with the production error. Related suites: 326 passed.
+- Complements #152 (merged, NOT deployed: resolve_session health budget and `_delay` overflow for `win`, which is frozen at 1024 failures). Not deployed.
+
+## 2026-12-02 — iPhone native paste/input box for Web Terminal (branch `fix/webterm-mobile-input-main-20261202`)
+- Why it was missing in production: the Nov 29 implementation (PR #146, head `0e0721b`) and its integrated candidate #147 were never merged. HP still serves release `591b411`, which has no `#mobileInput`. #135 is the older pinned SSH-Web release candidate.
+- This branch: #146's 4 commits rebased onto main `8bb8bbd` without conflicts, plus a separate **Gửi** (send without Enter) next to **Gửi + Enter**. Both share `submitDraft()`, the `{type:"input",id,data}` acked frame and the 64 KiB limit.
+- Multiline Gửi without Enter is sent only as a bracketed paste, and only when the running program enabled `?2004h` (`term.modes.bracketedPasteMode`). Any `\x1b[201~` inside the draft is stripped. Otherwise it is refused and the draft is kept. Gửi + Enter keeps #146's contract: newline→CR plus a final CR.
+- Tests: `tests/test_webterm_mobile_input_browser.py` adds a 430 px width and `test_mobile_send_and_send_enter_over_real_pty[320|390|430]`, which covers the real PTY bytes, layout bounds, ≥44 px targets and a 16 px draft. CI also runs it under WebKit. Locally, the Dell headless Chromium cannot launch, so the browser tests run only in CI. The non-browser webterm suites pass, apart from the 7 `test_dashboard_nodes_connect` failures that are identical on main.
+- SSH routing and `node_ssh.py` are untouched (the stale-route fix is the separate PR #156).
+
+## 2026-12-01 — root cause of supervised-observation STATUS_PROBE_TIMEOUT (dt_cd02570022ff4dd0), branch `fix/resolve-session-deadline-20261201`
+
+## 2026-12-02: terminal_turn publishes and forwards `required_tools` (ProjectFlow #97 B06)
+- **Gap.** The compact turn engine, `create_session` handler, `ControllerService.terminal_create_session` and `scheduler.choose_node` already honoured `required_tools`. But the one published tool `terminal_turn` (`terminal_mcp/mcp_app.py`) did not declare or forward it, so connected clients could not express a capability requirement. The compact `list_nodes` projection also dropped `capabilities`.
+- **Change.**
+  - `mcp_app.terminal_turn` declares an optional `required_tools: list[str] | None` and forwards it.
+  - `compact_tools.turn` validates it strictly: a list of at most `MAX_REQUIRED_TOOLS` (16) names, each matching `[a-z0-9][a-z0-9._+-]{0,63}`, de-duplicated; otherwise `INVALID_REQUIRED_TOOLS`.
+  - It is accepted only by `create_session` (and its aliases, e.g. `create`). Every other action, including queue-enabled `enqueue_task`/`enqueue` and `send(long_task=true)`, refuses `REQUIRED_TOOLS_NOT_APPLICABLE` before any handler/enqueue runs, because the enqueue path targets an existing session and never checks capabilities.
+  - Review FIX_REQUIRED on 19327616 (PR #155 comment 7339180201): the first head whitelisted the queue actions and silently dropped the requirement. Fixed in the follow-up commit; RED 7 failed on the old gate (incl. the reviewer's 2/2 reproduction), GREEN 46 in `tests/test_turn_required_tools.py` + reviewer repro 2; affected compact/queue/controller/sidecar suites 498 passed.
+  - Compact `list_nodes` now includes `capabilities`.
+- **Unchanged semantics.** Placement and denial remain the scheduler's and controller's: auto places only on an online node with that verified capability and capacity evidence; an explicit node without it refuses `REQUIRED_TOOL_UNAVAILABLE`; unknown, offline or low-disk gives `NO_ELIGIBLE_NODE`. Old callers send nothing and the create call shape is unchanged.
+- **Tests.** `tests/test_turn_required_tools.py`: 37 tests, of which 24 fail on main `8bb8bbdb`. With related suites (compact turn, sidecar, server inventory, wiring, controller, scheduler, capability, codex dispatch, queue tools): 427 passed, 1 deselected, exit 0.
+- **Publication.** The connected connector serves the deployed controller's schema (HP still `591b411`). The field reaches clients only after a merged, released and deployed controller under the #128 gates, plus a client/tool-list refresh.
+
+- **Symptom (live HP 591b411).** The first observation of bare target `pf-architecture-microtasks-91` (on dell-linux) failed `STATUS_PROBE_TIMEOUT` (hop controller->node) after ~8 s. A second failure at 01:06:23Z also took ~8 s.
+  - Dell's agent access log shows **no** `/status` call for that session in either window, so the whole budget went before routing finished.
+- **Mechanism, confirmed in source plus a fixture.**
+  1. `ControllerService.resolve_session(timeout_seconds=8)` computes a deadline but called `self.list_nodes()` with **no budget**. The fleet health fan-out then waits up to `DEFAULT_FLEET_FANOUT_BUDGET_SECONDS` (6 s) for any node due a probe.
+  2. It then listed every ONLINE node **serially**, each up to 3 s.
+  3. Fixture on 591b411 and on 3226671a: 8.0 s, 0 owner `/status` calls, `list_nodes` 6.0 s, `detail: session resolution exceeded wait slice`. With the patch: OK in 1.7 s.
+- **Why a probe is "due" every time (confirmed live).** Node `win` heartbeats in, but HP cannot reach `win:8790` (continuous `SYN-SENT`).
+  - `NodeHealthService._delay` computes `5.0 * 2**(failures-1)`, which overflows float at 1025 failures. `_failure` therefore raises before recording.
+  - The registry shows `win` frozen at `consecutive_probe_failures=1024`, `last_probe_at` 2026-11-30T16:20:11Z, empty `next_retry_at`.
+  - As a result every `list_nodes()` that wins the `node-health:win` lock re-probes it: a 10 s `/v1/health` timeout, waited on for 6 s.
+- **Fix (code + tests, PR not merged, not deployed).**
+  - `resolve_session` under a deadline: the health pass gets `min(1.0 s, 25 %)`. A probe still running falls back to last-known state, which is the existing `list_nodes` semantics. Listings fan out via `_fanout` under the remaining deadline.
+  - Unbounded callers are unchanged.
+  - `_delay` caps the exponent at 60.
+  - CI permission workflow now also runs `tests/test_node_health.py`.
+- **Tests.**
+  - New tests fail on 591b411 and 3226671a with the production error string and pass patched.
+  - 25 suites + node_agent/node_health/node_registry: 963 passed, 4 skipped, exit 0.
+- **Not addressed here.**
+  - `terminal_status_bounded` -> `node_status(owner)` can still run an unbounded owner health probe (10 s HTTP default) when the owner itself is due.
+  - The `win` reachability problem itself is an owner/network issue.
+  - The release packet r4 is unchanged; this fix needs its own merge and a packet revision.
+
+## Dead-pane status precedence — 2026-11-30 (PR candidate; not deployed)
+
+- Reproduced on `main` `aa275b95c34452633987392a27a071c36c1c30ee`: `classify_status()` returned `WAITING_INPUT` for a tmux-dead Codex pane when its retained capture still contained a confirmation prompt. A dead pane with stale busy chrome was also not consistently represented as unavailable.
+- Candidate commit `8e25b987c061c31a8a1e543111f439e123714557` on `fix/codex/dead-pane-status-precedence-20261130` moves the authoritative `SessionInfo.pane_dead` check before transcript classification. Dead panes now return `UNKNOWN`, `input_required=False`, and an explicit unknown-task-outcome reason. It does not infer task completion or cancel/reopen/redispatch tasks. Live prompts remain `WAITING_INPUT`; empty captures with a live pane remain `UNKNOWN`.
+- Added status regressions for stale prompt, stale busy footer, active permission prompt, and empty output, plus a direct-task lifecycle regression confirming dead-pane `UNKNOWN` does not complete or redispatch an accepted task.
+- Verification: RED on baseline for dead-pane/stale confirmation prompt (`WAITING_INPUT` vs expected `UNKNOWN`); GREEN after fix: `python3 -m pytest -q tests/test_status.py tests/test_direct_task_lifecycle.py` — **115 passed**. `python3 -m compileall -q terminal_mcp/status.py tests/test_status.py tests/test_direct_task_lifecycle.py` and `git diff --check` passed.
+- Worktree `/home/dell/.cache/terminal-mcp/dead-pane-status-precedence-20261130` was clean after source commit. PR/review and production status verification remain pending; do not treat the reported NEC pane/task state as independently checked runtime evidence.
+
 # PROJECT_CONTEXT.md
+
+## 2026-11-30 — #97 N01 bounded status timeout diagnostics (local candidate, not released)
+
+- Isolated candidate worktree `/home/dell/.cache/terminal-mcp/status-probe-detail-20261130`, branch `fix/status-probe-detail-20261130`, based on PR148 merge `aa275b95c34452633987392a27a071c36c1c30ee` (tree `26c7484c5d3b8d7f079408a929185e54c74a05db`). The original checkout is dirty and the existing PR148 worktree was not modified.
+- `terminal_mcp/controller.py` now adds bounded classification to status timeout branches; `terminal_mcp/direct_task.py` preserves the returned `detail` (or existing `reason`) in the task's `last_error` and `reason`. Observation backoff, dispatch count, and completion state are unchanged. Tests added in `tests/test_controller.py` and `tests/test_issue52_supervised_dispatch.py`.
+- TDD receipt: the new controller + supervisor regressions failed before the fix (exit 1, `/tmp/n01-status-probe-red2.xml`, SHA256 `7fb64a53eccfe1f0b075bd352e245a38f3e321105c0dcacb8ef3ee8d6e527318`); the controller regression's final RED was exit 1, `/tmp/n01-status-probe-controller-red.xml`, SHA256 `9b0d3ee82373e277225e6b1355baaa87303409fd3c234cce699c1c4f30d6389d`. After the fix, the two new regressions plus existing node-outage backoff test passed: **3 passed**, exit 0; JUnit `/tmp/n01-status-probe-green.xml`, SHA256 `4a2412e78c3f65697804c45f8ada667a27ca3acfdf8da615e00ba77527537adc`.
+- Live read-only check: Dell controller `/version` reports 0.13.0, commit `484c90762ac125fa4f089f1caf8c211b037df3f4`, clean; `/health/ready` was ready. Fleet `list_nodes` reported Dell/M910/MacBook/NEC online and HP overloaded; this surface does not expose agent versions. The unauthenticated local `/dashboard/api/nodes` read was denied HTTP 403, so no node agent versions were read. `dt_69cfec5942764f2a` still reports RUNNING with an empty timeout detail. The historical subphase is therefore unknown; do not infer it from this code change.
+- PR148 is merged as `aa275b95c34452633987392a27a071c36c1c30ee`, but the existing release packet records live runtime `UNKNOWN_NOT_READ`, missing owner/window ACKs and HP capacity gates; no install/restart/rollout is authorized by that evidence. Source/test commit `a8d14d142d859565396865cd999f69b287c4761e` is pushed to branch `fix/status-probe-detail-20261130`; draft PR149 is open against main at `aa275b95c34452633987392a27a071c36c1c30ee`. PR149 awaits ordinary CI and independent review; no formal approval or deployment is claimed. Do not deploy or mark the live receipt settled.
+
+## 2026-11-30 — isolated main controller reopen-test fixture repair (not merged)
+
+- Own worktree `~/.cache/terminal-mcp/controller-reopen-regression-20261130`,
+  branch `fix/codex/controller-reopen-fixtures-20261130`, starts from exact
+  `origin/main` `aa275b95c34452633987392a27a071c36c1c30ee`. The canonical
+  checkout and PR149/NEC worktrees were not edited.
+- Source/test/workflow candidate commit `8ece21ac05be6bd710514c90f055f85e3212dff8`, tree
+  `be4e5cb9b016e7527a3ab8c9444914dd059503f6`; subsequent context-only check
+  commit `3f049b50732c726d8528005f60decc766d0073fb`, tree
+  `57a0dd65f8438df00fa10979061ae2b69cf466e2`.
+- Reproduced both `test_reopen_explicit_*` failures on main. They failed with
+  `TARGET_VOLUME_UNVERIFIED` because generic `FakeNodeClient` lacked fresh
+  `resolve_cwd`/`repo_evidence`; the controller's admission gate is correctly
+  fail-closed. The two success fixtures now use a dedicated evidence-qualified
+  fake. New negative cases keep old-agent `/v1/resolve-cwd` 404 and missing
+  statvfs free-byte/free-inode evidence refused before any create call.
+- Added `tests/test_controller.py` to the existing permission-readiness CI
+  trigger and pytest command. No production controller logic changed.
+- Baseline focused pair: 2 failed, exit 1 on main. After fixture/regression
+  patch: focused 5 passed, exit 0; full `tests/test_controller.py` 64 passed,
+  exit 0 on `3f049b5`, JUnit SHA-256
+  `e23a6d0ca935d0668a084f95bf5e9a695cc5b98035088bf3afc69afaa8880947`.
+  `compileall` and `git diff --check` passed. On PR #150 head `3f049b5`, both
+  `permission-contract (ubuntu-latest)` and `(macos-latest)` checks succeeded.
+  PR #150 remains draft with no formal review, merge, or deployment.
+- PR149 `26b4b934` is a separate NEC-owned branch/task, currently waiting at an
+  unrelated GitHub confirmation prompt. It was not touched or approved. PR149
+  technical evidence notes older node agents lack `/v1/resolve-cwd` and fresh
+  statvfs fields; this fixture patch preserves refusal for those agents. Normal
+  node-agent-first compatibility and independent formal PR review remain
+  separate release gates.
+
+## 2026-11-30 — PR #148 integrated with current main and focused regression verified
+
+- Work remains isolated in `/home/dell/workspace/.terminal-mcp-worktrees/n01-post-turn-advisory-20261129`, branch `agent/codex/n01-post-turn-advisory-20261129`. The canonical checkout remains dirty on `fix/codex-session-readiness-20261016` (`PROJECT_CONTEXT.md`, `config.yaml`) and was not modified. Live task receipts/sessions were not read or changed.
+- PR #138 stale Codex RUNNING-footer fix was merged on main at `74b2f68a8be7d3c58707aedf0728f80370a157e9`. The feature worktree was integrated with a normal non-FF merge, commit `2e7b1f1a4e5eef96497698f1c5da23b8e0225cc6` (tree `8bf384f4128a9b3308d48b7192fb6b5e7852d0cf`). It is an ancestor of the merged candidate and existing PR #148 branch only; PR #145 and main were not modified.
+- After integration, one positive supervisor test initially failed because `FakePane.tail` appended an empty `❯` composer beneath the advisory footer, unlike the actual observed overlay. The test fixture now models the menu overlay owning the pane bottom. Production's shared PR138 bottom-footer matcher and N01 exact menu, marker, echo, receipt, identity and active-state guards remain unchanged by this fixture correction.
+- Exact focused run: `PYTHONPATH=. /home/dell/workspace/terminal-mcp/.venv/bin/python -m pytest -q tests/test_direct_task_lifecycle.py::test_codex_rate_limit_menu_after_current_done_marker_keeps_completion tests/test_status.py tests/test_codex_direct_dispatch.py tests/test_direct_task_lifecycle.py tests/test_issue52_supervised_dispatch.py tests/test_codex_startup_navigation.py` — **200 passed**, exit 0 (16.06s). `python -m compileall -q terminal_mcp tests` and `git diff --check` both passed, exit 0.
+- Commit `2cd253d27041dc41d4124c282fd02c8eb00a6335` (including source/tests/context) was pushed normally to the existing PR branch. A single PR comment `7264503367` requests normal independent review of this updated source head. PR #148 is open, non-draft and mergeable with base `74b2f68a8be7d3c58707aedf0728f80370a157e9`; GitHub readback for `2cd253d` has no workflow runs, no combined status contexts, and no formal review submissions. The old-head success/re-review is not current-head evidence. No formal approval, live settlement, runtime change, merge, or deployment is asserted. Required next action: obtain genuine applicable CI and independent review on the updated head; keep live rollout separately gated.
 
 ## 2026-11-12 — P0 fleet session lifecycle (PR #117, not deployed)
 

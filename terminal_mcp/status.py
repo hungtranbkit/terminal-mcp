@@ -148,6 +148,21 @@ AGENT_RUNNING_PATTERNS = (
     # not conversational mentions of "thinking" or the finished "for ...".
     re.compile(r"^\s*[✢✳✶✻✽·*]\s+[^\n…]+…\s+\(\d+(?:h|m|s)\b[^\n]*\)\s*$"),
 )
+# Codex renders its ready-looking composer during a live turn, too. These
+# exact UI shapes were captured during the 2026-11-27 Dell/HP audit, including
+# "Working (15m 10s • esc to interrupt)" with a background terminal and
+# "─ Worked for 2m 33s ─" after a completed turn.
+_CODEX_TIMED_BUSY = re.compile(
+    r"^\s*[•·]\s+Working\s+\((?:\d+[hms]\s*)+[•·]\s*esc to interrupt\)",
+    re.IGNORECASE,
+)
+_CODEX_FINISHED = re.compile(
+    r"^\s*─+\s*Worked for\s+(?:\d+[hms]\s*)+─+\s*$", re.IGNORECASE
+)
+_CODEX_PENDING_UI = re.compile(
+    r"^\s*[•·]\s+Queued follow-up inputs\s*$|\b\d+ background terminals? running\b",
+    re.IGNORECASE,
+)
 AGENT_IDLE_PATTERNS = (
     re.compile(r"·\s*done\s+\d{1,2}:\d{2}\s*[ap]\.?m\.?\b", re.IGNORECASE),
     re.compile(r"^\s*new task\?", re.IGNORECASE),
@@ -160,19 +175,33 @@ AGENT_IDLE_PATTERNS = (
 AGENT_UI_MARKER_LINES = 8
 
 
-def detect_agent_ui_state(output: str) -> tuple[str | None, str]:
+def detect_agent_ui_state(
+    output: str, *, command: str | None = None
+) -> tuple[str | None, str]:
     """RUNNING/IDLE read from an agent CLI's own footer, or (None, why-not).
 
-    Two separate passes, RUNNING first: a busy footer is the LIVE state and
-    must win outright over a "done 10:05 AM" line still visible from the
-    PREVIOUS turn. One pass over both pattern sets would instead let
-    whichever marker happened to sit lower in the pane decide, which is
-    exactly backwards.
+    Prefer a live busy footer over a previous turn's done marker. Codex
+    and Claude can paint empty composers during live work. For Codex, only
+    a newer completion marker plus composer can establish IDLE in the
+    presence of an old busy hint; an ambiguous hint is UNKNOWN. A timed
+    busy footer indicates CLI activity, not verified code progress.
     """
     recent = [line for line in output.splitlines() if line.strip()][-AGENT_UI_MARKER_LINES:]
     for offset, line in enumerate(reversed(recent)):
         for pattern in AGENT_RUNNING_PATTERNS:
             if pattern.search(line):
+                if command == "codex" and offset:
+                    newer = recent[-offset:]
+                    if select_adapter(command).identify_target_state(newer) == adapters.TARGET_COMPOSER:
+                        # Queued work and background terminal indicators are
+                        # not evidence of code progress, but they prohibit an
+                        # idle verdict or age-based session cleanup.
+                        if any(_CODEX_PENDING_UI.search(row) for row in [line, *newer]):
+                            return "RUNNING", "codex busy hint with queued/background activity"
+                        if any(_CODEX_FINISHED.fullmatch(row) for row in newer):
+                            return "IDLE", "codex finished-turn marker and ready composer supersede older busy hint"
+                        if not _CODEX_TIMED_BUSY.search(line):
+                            return "UNKNOWN", "codex composer and ambiguous busy hint coexist; no completion evidence"
                 return "RUNNING", (f"agent CLI busy footer matched {pattern.pattern!r} "
                                    f"at bottom offset {offset}")
     for offset, line in enumerate(reversed(recent)):
@@ -189,6 +218,8 @@ def detect_waiting_input(output: str) -> tuple[bool, str]:
         return True, "tool approval requires an explicit owner decision; no automatic permission grant"
     if adapters.codex_folder_trust_prompt(lines):
         return True, "Codex folder trust prompt requires an explicit owner decision"
+    if adapters.codex_model_choice_prompt(lines):
+        return True, "Codex model selection menu requires input; no model selected automatically"
     recent = lines[-12:]
     # Common full-screen pagers are interactive even when their prompt has no
     # question mark. Restrict these exact affordances to the bottom line so
@@ -210,6 +241,39 @@ def detect_waiting_input(output: str) -> tuple[bool, str]:
             if pattern.search(line):
                 return True, f"recent prompt matched {pattern.pattern!r} at bottom offset {offset}"
     return False, "no high-confidence input prompt in the last four non-empty lines"
+
+
+def codex_rate_limit_model_switch_menu(output: str) -> bool:
+    """Recognize only Codex's visible rate-limit model-switch advisory.
+
+    This is still an interactive UI state: callers must preserve the human
+    attention signal and must never select a model automatically. Requiring
+    the exact advisory, exact option, and selection/cancel chrome keeps this
+    distinct from permission, login, credential, and arbitrary unknown text.
+    """
+    lines = [line.strip() for line in str(output or "").splitlines() if line.strip()][-12:]
+    if not lines:
+        return False
+    title_index = next((i for i, line in enumerate(lines)
+                        if re.fullmatch(r"Approaching rate limits", line, re.IGNORECASE)), None)
+    question_index = next((i for i, line in enumerate(lines)
+                           if re.fullmatch(
+                               r"Switch to gpt-6-luna for lower credit usage\?", line,
+                               re.IGNORECASE)), None)
+    option_index = next((i for i, line in enumerate(lines)
+                         if re.match(r"^(?:[›❯>]\s*)?1\.\s+Switch to gpt-6-luna\b",
+                                     line, re.IGNORECASE)), None)
+    if (title_index is None or question_index is None or option_index is None
+            or not title_index < question_index < option_index
+            or not adapters.codex_model_choice_prompt(lines)):
+        return False
+    # A genuine permission/authentication prompt always remains a human gate,
+    # even if stale model-switch text is still visible in the same viewport.
+    text = "\n".join(lines)
+    if re.search(r"\b(permission|approval|approve|allow|trust|login|password|credential|authenticate)\b"
+                 r"|do you want to|run this command", text, re.IGNORECASE):
+        return False
+    return True
 
 
 def classify_permission_request(output: str, *, cwd: str | None,
@@ -264,14 +328,33 @@ def classify_permission_request(output: str, *, cwd: str | None,
 
 def classify_status(session: SessionInfo, output: str, now: int | None = None) -> tuple[str, bool, str]:
     command = normalize_command(session.pane_current_command)
+    # tmux pane liveness is authoritative process evidence. A dead pane may
+    # still have old approval dialogs or agent footers in its captured
+    # transcript; those describe history and must not mask the exit. Keep the
+    # task outcome UNKNOWN: process exit alone is never task completion.
+    if session.pane_dead:
+        return "UNKNOWN", False, "tmux reports the active pane is dead; task outcome is unknown"
+    codex_advisory = command == "codex" and codex_rate_limit_model_switch_menu(output)
     waiting, reason = detect_waiting_input(output)
     if waiting:
+        if codex_advisory:
+            ui_state, ui_reason = detect_agent_ui_state(output, command=command)
+            if ui_state == "RUNNING":
+                return "RUNNING", False, f"{ui_reason}; current command is codex"
+            return ("WAITING_INPUT", True,
+                    "Codex rate-limit model-switch advisory; owner selection required")
         # The command is restated so a caller can tell an agent's dialog
         # (e.g. Codex's boot hooks menu) from a shell prompt (issue #52: a
         # supervised task on a Codex pane was misfiled as mode=shell).
         return "WAITING_INPUT", True, f"{reason}; current command is {command or 'unknown'!r}"
-    if session.pane_dead:
-        return "IDLE", False, "tmux reports the active pane is dead"
+    if codex_advisory:
+        ui_state, ui_reason = detect_agent_ui_state(output, command=command)
+        if ui_state == "RUNNING":
+            return "RUNNING", False, f"{ui_reason}; current command is codex"
+        return "WAITING_INPUT", True, "Codex rate-limit model-switch advisory; owner selection required"
+    if command == "codex" and adapters.codex_pending_question(output.splitlines()):
+        return ("WAITING_INPUT", True,
+                "Codex pending question requires an answer; preserve session, do not infer progress")
     # Claude is visibly unusable until its owner completes /login.  This
     # is an authentication blocker, not a running task or an empty composer.
     # Only trust the CLI's exact status chrome close to the pane footer.
@@ -305,7 +388,7 @@ def classify_status(session: SessionInfo, output: str, now: int | None = None) -
     # redraw, and a working one whose spinner has not moved reporting UNKNOWN.
     # The command is restated in the reason string because that is where
     # terminal_wall.command_from() reads it from.
-    ui_state, ui_reason = detect_agent_ui_state(output)
+    ui_state, ui_reason = detect_agent_ui_state(output, command=command)
     if ui_state is not None:
         return ui_state, False, f"{ui_reason}; current command is {command or 'unknown'!r}"
     # Shell equivalent of the agent-UI check above, and placed AFTER it so an
