@@ -146,6 +146,21 @@ def test_stale_generation_refuses(tmp_path, tmux_session_factory):
     assert service.tmux.get_session(name) is not None
 
 
+def test_token_requested_while_absent_cannot_delete_a_later_session(tmp_path, tmux_session_factory):
+    """Codex R4 of #167: a request step for a name with no session must not
+    yield a token that deletes a session created under that name later."""
+    service = _service(tmp_path)
+    name = "lifecycle-dc-absent"
+    assert service.tmux.get_session(name) is None
+    first = service.terminal_delete_session(name, requested_by="owner@test")
+    token = (first.get("confirmation") or {}).get("confirm_token")
+    assert token is not None and first["confirmation"]["identity"] is None and first["deleted"] is False
+    _session(service, tmux_session_factory, name)  # created AFTER the request step
+    result = service.terminal_delete_session(name, confirm=True, requested_by="owner@test", confirm_token=token)
+    assert result["error"] == "SESSION_GENERATION_CHANGED" and result["deleted"] is False, result
+    assert service.tmux.get_session(name) is not None
+
+
 def test_token_from_another_node_is_unknown_here(tmp_path, tmux_session_factory):
     node_a, node_b = _service(tmp_path / "a"), _service(tmp_path / "b")
     name = _session(node_a, tmux_session_factory, "lifecycle-dc-crossnode")
