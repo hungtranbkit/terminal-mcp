@@ -23,7 +23,12 @@ Conclusion: the third mode is a ProjectFlow gap, not a Terminal MCP gap. Project
 
 ## Finding 2: the privileged / root shell policy
 
-The existing policy does not *offer* a privileged shell through Terminal MCP, but it does not block one by UID either. A shell is root only if Terminal MCP itself runs as root, so the real control is running the service and node agents as an unprivileged user. The guards below match names and foreground commands, not the Unix UID:
+The existing policy does not *offer* a privileged shell through Terminal MCP, but it does not block one either. The guards below match session names and the pane's current foreground command, not the Unix UID, so:
+
+- if Terminal MCP or a node agent runs as root, an ordinarily named shell session is a root shell;
+- with input enabled, a caller can type `sudo -s` (or `su`) into an ordinary shell: the sensitive-command check sees the shell, not `sudo`, because `sudo` has not started yet. Whether that yields root depends only on the host account's sudo rights.
+
+The effective controls are therefore host-side: run the service and node agents as an unprivileged user, and do not give that account passwordless sudo. The guards are:
 
 - `core.SENSITIVE_COMMANDS = {"ssh","mysql","psql","sudo","passwd"}`: panes whose foreground command is one of these are denied input unless locally allowed.
 - `permissions.SENSITIVE_SESSION_WORDS = ("root","ssh","password","secret","database")`: such session names are not creatable (`SENSITIVE_SESSION_NOT_CREATABLE`).
@@ -31,7 +36,7 @@ The existing policy does not *offer* a privileged shell through Terminal MCP, bu
 - README: "tmux sessions must run under the same Unix user as Terminal MCP"; Safe Input "does not add an arbitrary command … facility".
 - There is no approved restricted sudo broker in this repository or in ProjectFlow.
 
-Decision: no change to these guards, and no root shell. The approved alternative is a per-command, opt-in gate in ProjectFlow (`app/services/privileged_ops.py`), default off and fail closed:
+Decision: no change to these guards, and no root shell is offered or added by Terminal MCP (the host-side controls above still apply). The approved alternative is a per-command, opt-in gate in ProjectFlow (`app/services/privileged_ops.py`), default off and fail closed:
 
 - It needs AUTH_MODE=required, plus an owner-installed root-owned broker and a closed root-owned catalog with no shell or escalation operations.
 - It refuses when `sudo -n -l` shows unrestricted `NOPASSWD: ALL`.
