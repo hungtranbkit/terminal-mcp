@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from . import __version__
@@ -379,12 +381,106 @@ class AuditStore:
             )
         return reclaim.rowcount == 1
 
+    @staticmethod
+    def _commit_claim(connection: sqlite3.Connection) -> None:
+        connection.execute("COMMIT")
+
+    def claim_idempotent_record(self, key: str,
+                                decide: Callable[[str, dict[str, Any] | None, float, float | None],
+                                                 dict[str, Any] | None]) -> dict[str, Any]:
+        """Atomically claim a key AND write its first complete record.
+
+        One ``BEGIN IMMEDIATE`` transaction reads the row, takes the time only
+        after the write lock is held, asks ``decide(state, saved, now, age)``
+        what to write, writes it and commits. No other connection can ever
+        see the key as a bare NULL claim, and the caller owns the key only
+        once this returns: the returned ``committed`` is the exact stored
+        record, the ``expected`` value for every later
+        ``reclaim_idempotent_result`` compare-and-swap. No lock is held after
+        return. ``decide`` must be quick and pure: it runs under the lock.
+
+        ``state`` is ABSENT (no row), NULL (a bare claim from
+        ``claim_idempotency_key``, with ``age`` in seconds, None if
+        unreadable) or RESULT (``saved`` is the stored record). A NULL claim
+        is never taken over here: nothing in it says what its writer did.
+        Any database error, including an uncertain COMMIT, raises; the caller
+        must then treat ownership as unknown.
+        """
+        connection = self._connect()
+        try:
+            connection.isolation_level = None  # explicit transaction below
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT result_json, created_at FROM idempotent_sends WHERE idempotency_key = ?",
+                    (key,)).fetchone()
+                now = time.time()  # sampled under the write lock
+                saved: dict[str, Any] | None = None
+                age: float | None = None
+                if row is None:
+                    state = "ABSENT"
+                elif row[0] is None:
+                    state = "NULL"
+                    try:
+                        age = now - datetime.fromisoformat(row[1]).timestamp()
+                    except (TypeError, ValueError):
+                        age = None
+                else:
+                    state, saved = "RESULT", json.loads(row[0])
+                chosen = decide(state, saved, now, age)
+                committed = None
+                if chosen is not None:
+                    if state == "NULL":
+                        raise ValueError("a bare NULL claim is never taken over")
+                    text = json.dumps(chosen)
+                    created = datetime.fromtimestamp(now, timezone.utc).isoformat()
+                    if state == "ABSENT":
+                        cursor = connection.execute(
+                            "INSERT INTO idempotent_sends (idempotency_key, result_json, created_at) "
+                            "VALUES (?, ?, ?)", (key, text, created))
+                    else:
+                        cursor = connection.execute(
+                            "UPDATE idempotent_sends SET result_json = ?, created_at = ? "
+                            "WHERE idempotency_key = ? AND result_json = ?",
+                            (text, created, key, row[0]))
+                    if cursor.rowcount != 1:
+                        raise sqlite3.DatabaseError("idempotency claim did not write exactly one row")
+                    committed = json.loads(text)
+                self._commit_claim(connection)
+            except BaseException:
+                if connection.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        connection.execute("ROLLBACK")
+                raise
+        finally:
+            connection.close()
+        return {"state": state, "saved": saved, "committed": committed, "age": age}
+
     def store_idempotent_result(self, key: str, result: dict[str, Any]) -> None:
         with self._connection() as connection:
             connection.execute(
                 "UPDATE idempotent_sends SET result_json = ? WHERE idempotency_key = ?",
                 (json.dumps(result), key),
             )
+
+    def reclaim_idempotent_result(self, key: str, expected: dict[str, Any],
+                                  replacement: dict[str, Any]) -> bool:
+        """Compare-and-swap a STORED result: True only for the one caller whose
+        `expected` still matches the row, which then owns the key again.
+
+        Used to re-run a request whose saved outcome says nothing was sent
+        (e.g. a preflight probe timeout), so a retry with the same key can
+        proceed while a concurrent retry cannot also proceed."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT result_json FROM idempotent_sends WHERE idempotency_key = ?", (key,)).fetchone()
+            if row is None or row[0] is None or json.loads(row[0]) != expected:
+                return False
+            cursor = connection.execute(
+                "UPDATE idempotent_sends SET result_json = ?, created_at = ? "
+                "WHERE idempotency_key = ? AND result_json = ?",
+                (json.dumps(replacement), datetime.now(timezone.utc).isoformat(), key, row[0]))
+        return cursor.rowcount == 1
 
     def get_idempotent_result(self, key: str) -> dict[str, Any] | None:
         """None means either the key was never claimed, or it was claimed

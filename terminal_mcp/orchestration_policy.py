@@ -37,7 +37,7 @@ Design commitments:
 
 from __future__ import annotations
 
-ORCHESTRATION_POLICY_VERSION = "1.5.1"
+ORCHESTRATION_POLICY_VERSION = "1.6.0"
 
 #: Where the expanded, human-readable form lives, relative to the repo root.
 POLICY_DOC_PATH = "docs/CHATGPT_ORCHESTRATION_POLICY.md"
@@ -105,7 +105,10 @@ PARALLELISM = (
 FAILURE_RECOVERY = (
     "FAILURE RECOVERY. Do not leave queued, idle or stale work behind. If a direct send fails, inspect the same session only when useful, repair the routine blocker, and retry the direct send without spawning duplicate sessions. "
     "If a session is irrecoverably stale, preserve any unmerged work, close it and create one clean replacement session. If Terminal MCP itself restarts, recover from Git/worktree state and live session state; do not create durable queue work as a fallback. "
-    "Surface BLOCKED/NEEDS_HUMAN only for genuine credentials, authorization, destructive-action approval, or ambiguous unsafe states."
+    "Surface BLOCKED/NEEDS_HUMAN only for genuine credentials, authorization, destructive-action approval, or ambiguous unsafe states. "
+    "Every supervised failure carries one recovery class (supervise_status `recovery`). AI_RESOLVABLE: the server recovers it itself (observe backoff, Enter-only composer recovery) or, when NOTHING was sent, re-admits it once as a deduped successor task through the same admission gates; a PENDING re-admission records its reason and is not success. "
+    "UNCERTAIN_EFFECT: input may have reached the agent, so read back and reconcile first and never replay or add a second writer. "
+    "ADMIN_BLOCKED is only a demonstrated human decision outside agent authority and always states what, where and how; a timeout, disk pressure, a stale registry, context limits or a missing session are never ADMIN_BLOCKED by themselves."
 )
 
 EFFICIENCY = (
@@ -160,6 +163,11 @@ CRITICAL_INVARIANTS: tuple[str, ...] = (
     "PRODUCTION DEPLOYMENT AND RELEASE REMAIN A SEPARATE, EXPLICIT USER APPROVAL STEP",
     # Session task label: new chats only keep the live monitor accurate if
     # they are told to title task assignments.
+    # Policy 1.6.0 recovery classes (G1 self-healing).
+    "UNCERTAIN_EFFECT: input may have reached the agent",
+    "never replay or add a second writer",
+    "ADMIN_BLOCKED is only a demonstrated human decision outside agent authority and always states what, where and how",
+    "re-admits it once as a deduped successor task through the same admission gates",
     "pass BOTH title=\"<short summary>\" and metadata.task_summary=\"<same summary>\" on send/send_wait",
 )
 
