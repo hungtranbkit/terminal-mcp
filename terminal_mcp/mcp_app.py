@@ -104,8 +104,8 @@ _DIRECT_ACTION_SCHEMA_HELP = (
     "continuations (y, continue, approvals, follow-ups)."
 )
 _LONG_TASK_SCHEMA_HELP = (
-    "Compatibility flag: with queue disabled, long_task=True routes to the durable guarded "
-    "supervisor and returns task_id; short sends remain direct. "
+    "Compatibility flag: with queue disabled, long_task=True creates no queue task; it routes "
+    "to the durable guarded supervisor and returns task_id; short sends remain direct. "
     "Only queue-enabled operators retain legacy queued send behavior."
 )
 from .queue_service import QueueService
