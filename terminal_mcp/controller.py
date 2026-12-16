@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from . import contract, endpoint_policy, fleet_audit, host_metrics
 
@@ -263,8 +263,16 @@ class ControllerService:
                 node_health_config: NodeHealthConfig | None = None,
                 node_health: NodeHealthService | None = None,
                 session_health: Any = None,
-                ownership: SessionOwnershipStore | None = None) -> None:
+                ownership: SessionOwnershipStore | None = None,
+                remote_client_factory: Callable[..., NodeClient] | None = None) -> None:
         self.registry = registry
+        # How every remote node's client is built. The default is the full
+        # RemoteNodeClient. The public read-only observer passes
+        # observer_nodes.read_only_remote_client instead, so no client this
+        # controller ever holds for a remote node can send input, create,
+        # kill or write -- the guarantee holds at construction, not by the
+        # observer remembering which controller methods it calls.
+        self._remote_client_factory = remote_client_factory or RemoteNodeClient
         self.local_client = local_client
         # Durable positive ownership (session_ownership.py): the routing
         # evidence that survives cache expiry, a failed listing and a
@@ -383,7 +391,7 @@ class ControllerService:
                                                allow_public_http=allow_public_http)
         self.registry.register(node_id, display_name=display_name, hostname=hostname, endpoint=endpoint,
                                auth_token_ref=f"node:{node_id}", max_sessions=max_sessions)
-        self._clients[node_id] = RemoteNodeClient(endpoint, token, timeout=timeout)
+        self._clients[node_id] = self._remote_client_factory(endpoint, token, timeout=timeout)
         self.node_health.set_policy(node_id, NodeHealthPolicy(
             self_heal_enabled=self_heal_enabled, self_heal_action=self_heal_action))
 

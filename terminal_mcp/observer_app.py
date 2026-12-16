@@ -12,6 +12,13 @@ mcp_app.py. The reasons are the whole point of the feature:
   inspect), ten read Git and source through repo_read.py, whose read-only
   guarantee is structural (see repo_tools.py). There is no send, no
   create, no delete, no queue mutation, no config write.
+* **Other nodes, read-only too.** The config-declared remote nodes
+  (`nodes.remote` in config.yaml) are registered exactly as the full
+  server registers them (node_boot.register_remote_nodes), but this
+  process's ControllerService builds every remote client through
+  observer_nodes.read_only_remote_client: an object with no write method
+  that can only send GET. A node whose token env var is not set to this
+  process is simply not registered and stays listed as `no_client`.
 * **Process surface.** A separate entry point means the publicly reachable
   process imports the terminal and repo services and nothing else -- no
   queue engine, no supervisor loops, no integration engine, no dashboard.
@@ -60,7 +67,9 @@ from .controller import ControllerService
 from .core import TerminalService
 from .logging_setup import RequestIdMiddleware, SecurityHeadersMiddleware, configure_logging
 from .node_client import LocalNodeClient
+from .node_boot import register_remote_nodes
 from .node_identity import LOCAL_NODE_ID_ENV, local_node_identity
+from .observer_nodes import read_only_remote_client
 from .node_registry import NodeRegistry
 from .observer_auth import (
     ObserverOAuthProvider,
@@ -101,7 +110,8 @@ OBSERVER_TOOL_NAMES = frozenset({
 })
 
 _INSTRUCTIONS = (
-    "READ-ONLY remote view of one developer machine. Nothing here can change anything: "
+    "READ-ONLY remote view of one developer's machines (the host this runs on plus the "
+    "worker nodes it is configured to reach). Nothing here can change anything: "
     "there is no way to send input to a session, start or stop anything, or write a file. "
     "To see what the agents on this host are doing right now, call terminal_list_sessions "
     "and then terminal_batch_inspect with the interesting session names -- one call, not a "
@@ -172,8 +182,9 @@ def build_observer_mcp(terminal: TerminalService, controller: ControllerService,
 
     @server.tool()
     def terminal_list_sessions() -> dict:
-        """Every tmux session on the host, with node metadata and whether
-        reading it is allowed. Start here: the names this returns are what
+        """Every tmux session on every reachable node, with node metadata
+        and whether reading it is allowed. Nodes that could not be asked
+        are listed separately, never silently dropped. Start here: the names this returns are what
         terminal_batch_inspect and the repo_* tools' `session=` argument
         take. Metadata only -- never pane content."""
         _refresh_local_heartbeat()
@@ -265,9 +276,44 @@ def _build_services() -> tuple[TerminalService, ControllerService, object]:
                                    local_display_name=local_display_name,
                                    local_client=LocalNodeClient(terminal),
                                    local_workspace_root=workspace_root,
-                                   node_health_config=config.nodes.health)
+                                   node_health_config=config.nodes.health,
+                                   # Every remote client is read-only by
+                                   # construction -- see observer_nodes.
+                                   remote_client_factory=read_only_remote_client)
+    _register_remote_nodes_read_only(controller, config)
     repo = build_repo_service(terminal, controller)
     return terminal, controller, repo
+
+
+def _register_remote_nodes_read_only(controller: ControllerService, config) -> list[str]:
+    """The SAME config-declared nodes the full server registers, through
+    the SAME function, so the two processes can never disagree on which
+    nodes exist, which endpoint each lives at, or which entry is refused as
+    this host. The tokens come from the same env vars (each entry's
+    `token_env`); the observer's systemd unit loads them from the same
+    EnvironmentFile as terminal-mcp-http.service.
+
+    The credential ledger is consulted when it can be opened, so a node
+    whose token was rotated boots with its ACTIVE token here too; if it
+    cannot be opened the env vars are used as they are. Never fatal: a
+    node that cannot be registered is listed as `no_client`, exactly as
+    before this existed."""
+    connection_store = credentials = None
+    try:
+        from .connection_store import ConnectionStore
+        from .node_credentials import NodeCredentialStore
+        connection_store, credentials = ConnectionStore(), NodeCredentialStore()
+    except Exception:  # noqa: BLE001 -- the ledger only refines the env token
+        _log.warning("observer: credential ledger unavailable; remote nodes use their env tokens as set",
+                     exc_info=True)
+    try:
+        registered = register_remote_nodes(controller, config, connection_store=connection_store,
+                                           credentials=credentials)
+    except Exception:  # noqa: BLE001 -- remote nodes must never stop the local view
+        _log.exception("observer: could not register remote nodes; serving the local node only")
+        return []
+    _log.warning("observer: remote nodes reachable read-only: %s", ", ".join(registered) or "none")
+    return registered
 
 
 def _port() -> int:
