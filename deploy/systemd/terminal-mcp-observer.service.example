@@ -30,6 +30,17 @@ Environment=TERMINAL_MCP_OBSERVER_PUBLIC_URL=https://watch.example.net
 # Environment=TERMINAL_MCP_LOCAL_NODE_ID=dell-linux
 # Environment=TERMINAL_MCP_LOCAL_NODE_NAME=Dell Linux
 
+# OPTIONAL: lets the observer READ the worker nodes in config.yaml's
+# nodes.remote (dell-5530, m910, macbook ...) as well as this host. Same
+# file, same variables (each entry's token_env) as terminal-mcp-http.service.
+# Without it those nodes are listed `no_client`, as before.
+#
+# Trade-off, read before enabling: these are the nodes' FULL tokens -- the
+# node agent has no read-only token. Nothing the observer exposes can use
+# them to write (observer_nodes.ReadOnlyNodeClient has no write method and
+# sends GET only), but a compromise of THIS process would now reach every
+# listed node, not just this host.
+EnvironmentFile=-%h/.config/terminal-mcp/node-agent-tokens.env
 ExecStart=/home/dell/workspace/terminal-mcp/.venv/bin/terminal-mcp-observer
 Restart=on-failure
 RestartSec=3
