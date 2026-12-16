@@ -1,3 +1,73 @@
+## 2026-12-16: Consolidated PR audit & merge fast track (main deb4715); NOT deployed
+- **Scope:** owner-approved consolidated audit of every open terminal-mcp PR.
+  - At start there were 60 open PRs, with main at cfd58fd.
+  - No competing owner: the HP direct-task registry (read-only) had one active task, Zalo dt_7121a07e. The 12-14/12-15 consolidation lanes covered ProjectFlow PRs, not this repo.
+  - The full inventory has one row per PR with a decision and reason: `~/workspace/task-artifacts/tmcp-pr-audit-20261216/INVENTORY.md` (Dell).
+- **Method, per PR:**
+  1. Merge main into the PR branch (fast-forward push, never force). A `PROJECT_CONTEXT.md` conflict is resolved to main's file, and the PR's own notes are summarized here.
+  2. Run targeted tests, plus an integration tree for each batch.
+  3. Independent **Codex CLI** review of the exact head: an inline diff and an exported tree, plus inlined source when the sandbox cannot read files.
+  4. CI on the exact head.
+  5. `gh pr merge --merge --match-head-commit <reviewed head>`.
+  6. Verify main after each merge. Each merged PR carries a receipt comment.
+- **Merged: 13 of the 60, plus one new fix PR (#181) PRs.**
+
+| PR | merged as | what | review |
+|---|---|---|---|
+| #166 | c898e68 | redaction test flake | Codex PASS |
+| #155 | 52a27c3 | `required_tools` published and forwarded on terminal_turn | PASS, CI 5/5 |
+| #163 | efab024 | a queued shell task FAILs with `SHELL_EXIT_NONZERO: rc=N` instead of timing out | R2 PASS; held tasks stay with the external verifier, as on main |
+| #165 | 439a412 | `AGENT_EXITED`: an agent task never sends its next text into a shell | fixed in review: the pre-d744260 reason-only shell signal |
+| #175 | f3d9ca0 | a stalled host is NODE_UNREACHABLE in the #142 volume probe; stale ownership/flapping/multinode fixtures repaired | main failed 25 of those tests, the PR 0 |
+| #156 | d916e90 | heals a stale `route_collision` once the route is OpenSSH again | — |
+| #161 | c821c69 | docs: native Shell audit | fixed in review: root/sudo/su are host-side controls, not blocked by the guards |
+| #99 | 765642b | config-declared nodes boot with their ledger-ACTIVE token | — |
+| #124 | c47dcec | authenticated AI-usage summary node route | — |
+| #123 | 95a34c2 | authenticated node GET task-label | old agents answer 404, read as unavailable; 5 s label grace accepted as P2 |
+| #69 | d662cf2 | tunnelctl runbook | fixed in review: a dry-run is not publication |
+| #167 | 386cba3 | scoped, expiring, single-use `delete_session` `confirm_token` | R1–R5 CHANGES_REQUESTED, fixed in review; R6 PASS 9f931dd, R7 delta PASS 1bbb05d; CI 8/8 |
+
+  - **#167 review fixes:** the scoped path re-checks session_id, created_epoch and pane_pid, then kills by the tmux `$N` id. Lifecycle tests wait for a quiet pane. R7 passed on 1bbb05d.
+  - **#167 API change:** remote MCP deletes now need upgraded node agents. Old agents refuse with `scoped_confirmation: UNSUPPORTED_BY_NODE_AGENT`. The dashboard Kill and the reconciler keep unscoped confirm, now with RUNNING and active-child checks.
+  - #120 merged as **fb1b769**. It names an old node's guarded-send 404 as `IDLE_GUARD_UNSUPPORTED` (#118).
+    - The auditor merged main into it, keeping both sides: `send_guarded`/`require_idle` plus main's policy-1.6.0 `admit`/`repo_probe`/`expect_agent`, wired through `compact_tools.make_direct_task_supervisor`.
+    - Codex PASS on 9ed3a31; CI 5/5.
+    - P2 follow-up: the supervised path ends BLOCKED `IDLE_GUARD_REFUSED: …` without the dedicated upgrade hint that the direct path gives.
+  - #181 merged as **deb4715**. #120 had dropped the pinned phrase from the `long_task` help; this restores it. Found by the Golden Baseline run; Codex PASS, CI 4/4.
+- **Fixed during review** (pushed onto the PR branch, then re-reviewed): #161, #165, #167, #69, #120 (conflict resolution), plus the new #181.
+- **Closed: 0.** Nothing was proven patch-equivalent. Supersession candidates are left to the owner, with evidence:
+  - #102: opposite delete contract to #167; commented.
+  - #105: orphan base; its symptom is fixed differently by #164.
+  - #139: overlaps #158/#164/#176 but is not equivalent; it adds owner-hint routing and different restart semantics.
+  - #75: needs a patch-equivalence check.
+  - #147: #128 shipped via #157.
+- **Remaining 47 open PRs** (INVENTORY.md has the reason for each):
+  - **Owner decisions:**
+    - #136: hard 20 GiB / 90 % spawn gate, overlapping #142;
+    - #112: the Task Binding prerequisite, `session_generation`;
+    - #177: draft, G5 CHANGES_REQUIRED, F06 candidate uncommitted in its lane's worktree. Do not touch;
+    - #159: release-train hotfix on `release/live-591b411`;
+    - #154 → #172 → #173 → #174: fence stack, F1-F5;
+    - #94: automatic idle reclaim is a deletion policy;
+    - #171: grants.
+  - **FREEZE from G0** (owner decision to revive): #65 #68 #72 #74 #76 #78 #79 #89 #90 #91 #92 #95 #97 #101 #103 #107 #110 #111 #116 #121 #127 #132 #144 #145 #162 #168 #169.
+  - **Stacked on frozen roots:** #98, #108, #122, #137, #140.
+- **Golden Baseline (main deb4715):** full suite on fb1b769: **22 failed, 10238 passed**, 15 skipped, 30 min.
+  - 21 of the 22 are also in the 234b800 baseline of 60: dashboard_nodes_connect 7, efficiency_benchmark 4, finish_gate_contracts 3, route_latency 2, and 1 each in work_planning, windows_onboarding, health, dogfood_work_v1 and dogfood_budget_gate.
+  - The one new failure was the `long_task` schema contract test, fixed by #181 (deb4715).
+  - 39 of the 60 baseline failures now pass. 25 are #175's ownership/multinode/flapping fixtures; 13 are send_reliability, which is timing- and environment-dependent.
+  - Expected on deb4715: 21 pre-existing failures.
+  - Real-tmux delete tests from #167 are load-sensitive at load ≥ 18.
+- **Runtime gap:**
+  - HP terminal-mcp-http still runs **591b411**, verified read-only. Nothing was deployed or restarted, and no node agent was upgraded.
+  - The release packet, owned by `pf-owner-driven-v1-claude-20261209` / Admin Action Pack dt_27089fee, must be rebuilt for main ≥ deb4715.
+  - Node-agent-dependent behaviour in this batch:
+    - #167 remote deletes;
+    - #123/#124 new node routes;
+    - #120 guarded send (old agents answer 404, reported as IDLE_GUARD_UNSUPPORTED, fail-closed).
+  - Gates A1/A2, the macbook and nec1 agents lacking `/v1/resolve-cwd`, still block HP deployment.
+- **Evidence:** `~/workspace/task-artifacts/tmcp-pr-audit-20261216/` (Dell): INVENTORY.md, conflict-scan.txt, batch*/pr* test outputs, `codex/<pr>-<round>/{prompt.txt,out.md}`, full-main-*.txt, SHA256SUMS.
+
 ## 2026-12-13: P0 STATUS_PROBE_TIMEOUT fix stack MERGED (main 234b800); HP NOT deployed (release-train gates FAIL). Task dt_b53cf40b475c4ff3
 - **Incident and RCA (PR #180, `docs/incidents/2026-12-13-status-probe-timeout-idle-claude-target.md`):**
   - `start` on an IDLE dell-linux Claude target returned `STATUS_PROBE_TIMEOUT dispatched=false` twice with key `zgh-consolidated-pr-closure-v310-20261213`.
