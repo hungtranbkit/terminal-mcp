@@ -60,6 +60,7 @@ from .controller import ControllerService
 from .core import TerminalService
 from .logging_setup import RequestIdMiddleware, SecurityHeadersMiddleware, configure_logging
 from .node_client import LocalNodeClient
+from .node_identity import LOCAL_NODE_ID_ENV, local_node_identity
 from .node_registry import NodeRegistry
 from .observer_auth import (
     ObserverOAuthProvider,
@@ -217,19 +218,52 @@ def build_observer_mcp(terminal: TerminalService, controller: ControllerService,
     return server
 
 
+def _warn_if_identity_differs_from_registry(registry: NodeRegistry, local_node_id: str) -> None:
+    """Name the likeliest misconfiguration at startup instead of at the
+    first empty listing: this process is the placeholder `local`, but the
+    shared registry already holds a NAMED local node -- the full server on
+    this host was given TERMINAL_MCP_LOCAL_NODE_ID and this service was not
+    (it is set per systemd unit, in a drop-in). Never fatal."""
+    if local_node_id != "local":
+        return
+    try:
+        named = sorted(node.id for node in registry.list()
+                       if node.id != "local" and (node.endpoint or "") == "local")
+    except Exception:  # noqa: BLE001 -- a diagnostic must never block startup
+        return
+    if named:
+        _log.warning(
+            "observer: this process has no %s and registers as 'local', but the shared "
+            "node registry already names this host's local node %s. Give this service the "
+            "same %s as the full server, or the observer will list no sessions.",
+            LOCAL_NODE_ID_ENV, ", ".join(named), LOCAL_NODE_ID_ENV)
+
+
 def _build_services() -> tuple[TerminalService, ControllerService, object]:
     from .repo_service import build_repo_service
 
     config = load_config()
-    terminal = TerminalService(config)
+    # The SAME identity the full server resolves (server_http.main), passed
+    # to both services. This process shares the persistent NodeRegistry with
+    # the full server; when the observer called itself `local` while the
+    # server was named (dell-linux, 2026-12-16), the server retired the
+    # `local` row as a legacy ghost, and the observer was left with a client
+    # for a node that no longer existed and none for the real one:
+    # terminal_list_sessions answered `sessions: []` with the host reported
+    # `no_client`, while `tmux ls` showed 18 sessions.
+    local_node_id, local_display_name = local_node_identity()
+    terminal = TerminalService(config, registry_node_id=local_node_id)
     # An EXPLICIT, persistent registry at the real default path -- never
     # build_default_controller's private temp fallback, which would make
     # the local node invisible to this process's own session routing.
     registry = NodeRegistry(overload_thresholds=config.nodes.overload_thresholds,
                             heartbeat_thresholds=config.nodes.heartbeat_thresholds)
+    _warn_if_identity_differs_from_registry(registry, local_node_id)
     workspace_root = (config.session_lifecycle.allowed_cwd_roots[0]
                       if config.session_lifecycle.allowed_cwd_roots else "/")
-    controller = ControllerService(registry, local_client=LocalNodeClient(terminal),
+    controller = ControllerService(registry, local_node_id=local_node_id,
+                                   local_display_name=local_display_name,
+                                   local_client=LocalNodeClient(terminal),
                                    local_workspace_root=workspace_root,
                                    node_health_config=config.nodes.health)
     repo = build_repo_service(terminal, controller)

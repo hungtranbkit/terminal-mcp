@@ -28,6 +28,9 @@ from .rescue_gateway import RescuePortAllocator
 from .replay_guard import HeartbeatReplayGuard
 from .controller import LOCAL_NODE_ID, ControllerService
 from .core import TerminalService
+# Re-exported: tests and callers import it from here. Lives in node_identity
+# so the observer can share it without importing this module.
+from .node_identity import local_node_identity  # noqa: F401
 from .dashboard import node_token_env_var, register_dashboard
 from .fleet_loop import FleetSyncLoop, FleetSyncLoopConfig
 from .fleet_registry import FleetRegistryStore
@@ -132,13 +135,6 @@ def build_archify_service(config: AppConfig) -> ArchifyService:
         ArchifyStore(state_dir / "archify.db"),
         artifact_root=state_dir / "archify_artifacts",
     )
-
-
-def local_node_identity() -> tuple[str, str]:
-    """Optional host-local identity; preserve local/Local compatibility."""
-    node_id = os.environ.get("TERMINAL_MCP_LOCAL_NODE_ID", "local").strip() or "local"
-    node_name = os.environ.get("TERMINAL_MCP_LOCAL_NODE_NAME", "Local").strip() or "Local"
-    return node_id, node_name
 
 
 def endpoint_is_this_host(endpoint: str) -> bool:
