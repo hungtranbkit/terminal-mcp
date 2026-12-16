@@ -227,13 +227,17 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
                      workspace_root: str = "/",
                      fleet: "FleetService | None" = None,
                      throttle: "AuthThrottle | None" = None,
-                     trust_forwarded_for: bool = False, memory=None) -> Starlette:
+                     trust_forwarded_for: bool = False, memory=None, ai_usage_service=None) -> Starlette:
     # A plain string still works (every existing caller and test passes
     # one); it is wrapped so that THIS process has exactly one credential
     # object, and a rotation adopted by the heartbeat loop is immediately
     # true for every route below.
     credential = AgentCredential.of(token)
     client = LocalNodeClient(terminal)
+    # Only a cached, locally sourced public-safe projection. Never reads or
+    # returns provider OAuth tokens, account identifiers or raw usage data.
+    from .ai_usage_public import PublicUsageService
+    usage_reader = ai_usage_service if ai_usage_service is not None else PublicUsageService()
     # Brute-force protection for the shared bearer secret. Default-on: an
     # opt-in guard protects only the deployments that already thought about
     # it, which are not the ones that need it.
@@ -297,6 +301,18 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
     async def health(request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok", "node_id": node_id, "version": __version__,
                              "agent_generation": AGENT_GENERATION, **contract_describe()})
+
+    async def public_ai_usage(request: Request) -> JSONResponse:
+        """Authenticated GET-only Dell usage summary, never the raw monitor."""
+        if (blocked := require_auth(request)) is not None:
+            return blocked
+        try:
+            data = await anyio.to_thread.run_sync(usage_reader.get)
+        except Exception:
+            # Fail closed if an injected or future adapter raises. No exception
+            # or account detail is returned over the node REST API.
+            return JSONResponse({"error": "USAGE_UNAVAILABLE"}, status_code=503)
+        return JSONResponse(data)
 
     async def execution_health(request: Request) -> JSONResponse:
         """Cheap authenticated proof that the execution backend answers.
@@ -390,6 +406,15 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         result = await anyio.to_thread.run_sync(lambda: client.metrics())
         return JSONResponse(result)
 
+    async def resolve_cwd_endpoint(request: Request) -> JSONResponse:
+        if (blocked := require_auth(request)) is not None:
+            return blocked
+        requested = (request.query_params.get("cwd") or "").strip() or None
+        resolved, error = resolve_cwd(requested, terminal.config)
+        if error is not None:
+            return JSONResponse(error)
+        return JSONResponse({"cwd": str(resolved), "resolved": True})
+
     async def repo_evidence(request: Request) -> JSONResponse:
         """Git branch/HEAD/dirty state for a path ON THIS NODE.
 
@@ -452,6 +477,11 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
                 "detail": (f"{resolved} exists but this agent cannot read it"
                            if exists else f"{resolved} does not exist on this node"),
             }, status_code=200)
+        stat = path.stat()
+        statvfs = os.statvfs(str(path))
+        base.update({"device": stat.st_dev,
+                     "statvfs_free_bytes": statvfs.f_bavail * statvfs.f_frsize,
+                     "statvfs_free_inodes": statvfs.f_favail})
         try:
             evidence = git_repo_evidence(str(resolved))
         except RepoEvidenceError as exc:
@@ -885,7 +915,13 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         if (blocked := require_auth(request)) is not None:
             return blocked
         name = request.path_params["name"]
-        if request.method == "DELETE":
+        if request.method == "GET":
+            # Authenticated, read-only node-local label. Unlike POST/DELETE,
+            # it neither changes audit state nor exposes prompt-derived labels.
+            # LocalNodeClient additionally verifies the current session still
+            # exists, is readable and is not a newer session of the same name.
+            result = await anyio.to_thread.run_sync(lambda: client.get_task_label(name))
+        elif request.method == "DELETE":
             result = await anyio.to_thread.run_sync(lambda: client.clear_task_label(name))
         else:
             try:
@@ -909,9 +945,11 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         except ValueError:
             body = {}
         name = request.path_params["name"]
+        token = body.get("confirm_token") if isinstance(body, dict) else None
         result = await anyio.to_thread.run_sync(lambda: client.delete_session(
             name, confirm=body.get("confirm") is True,
-            requested_by=body.get("requested_by")))
+            requested_by=body.get("requested_by"),
+            confirm_token=token if isinstance(token, str) else None))
         await anyio.to_thread.run_sync(lambda: _forget_task_label(name, result))
         return JSONResponse(result)
 
@@ -1204,7 +1242,8 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
                 lambda: WindowsTerminalViewer(terminal.tmux, session, readonly=readonly)
             )
         try:
-            await websocket.send_json({"type": "ready", "session": session, "readonly": readonly})
+            await websocket.send_json({"type": "ready", "session": session, "readonly": readonly,
+                                       "input_ack": tmux_binary is not None})
             await pump_websocket(websocket, proc)
         finally:
             await anyio.to_thread.run_sync(proc.close)
@@ -1213,9 +1252,11 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         Route("/v1/health", health, methods=["GET"]),
         Route("/v1/execution-health", execution_health, methods=["GET"]),
         Route("/v1/metrics", metrics, methods=["GET"]),
+        Route("/v1/ai-usage/summary", public_ai_usage, methods=["GET"]),
         Route("/v1/ssh/manage", ssh_manage, methods=["POST"]),
         Route("/v1/environment", environment, methods=["GET"]),
         Route("/v1/repo-evidence", repo_evidence, methods=["GET"]),
+        Route("/v1/resolve-cwd", resolve_cwd_endpoint, methods=["GET"]),
         Route("/v1/repo/{op}", repo_op, methods=["GET"]),
         Route("/v1/worktree/candidates", worktree_candidates, methods=["GET"]),
         Route("/v1/worktree/cleanup", worktree_cleanup, methods=["POST"]),
@@ -1231,7 +1272,7 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         Route("/v1/sessions/{name}/send-keys", session_send_keys, methods=["POST"]),
         Route("/v1/input-context", input_context, methods=["GET"]),
         Route("/v1/sessions/{name}/detach", detach_session, methods=["POST"]),
-        Route("/v1/sessions/{name}/task-label", session_task_label, methods=["POST", "DELETE"]),
+        Route("/v1/sessions/{name}/task-label", session_task_label, methods=["GET", "POST", "DELETE"]),
         Route("/v1/sessions/{name}", delete_session, methods=["DELETE"]),
         Route("/v1/files", put_file, methods=["POST"]),
         Route("/v1/sessions/{name}/kill", kill_session, methods=["POST"]),
