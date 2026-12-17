@@ -234,10 +234,28 @@ _MODEL_NAME = re.compile(
     r"""^(?:
           (?:claude[-\s])?(?:opus|sonnet|haiku)(?:[-\s]?\d+(?:[-.]\d+)*)?   # Claude
         | (?:gpt|o)[-\s]?\d+(?:[-.]\d+)*(?:[-\s]?codex)?                   # OpenAI/Codex
+          (?:-[a-z][a-z0-9]{0,15}){0,3}                                     # gpt-6-luna, -codex-max
         | codex(?:[-\s](?:cli|mini|max))?                                   # bare Codex
         )
         (?:\s*\[\s*\d{1,4}\s*[km]\s*\])?$                                # optional [1m]
     """, re.IGNORECASE | re.VERBOSE)
+# Codex CLI draws no bracketed footer and no Context/Usage percentage. Its
+# bottom line is `<model> <reasoning effort> · <cwd> · <title>`, observed live
+# on Dell 2026-12-17 as `GPT-6-Luna medium · ~/workspace · Review PR #177`.
+# The effort word plus a path right after the separator is what makes this a
+# status line rather than prose; the model must still pass _MODEL_NAME.
+_CODEX_STATUS_LINE = re.compile(
+    r"^\s*(\S{1,40})\s+(?:minimal|low|medium|high|xhigh)\s+·\s+[~/]",
+    re.IGNORECASE | re.MULTILINE)
+# Codex states quota only as one-shot warnings printed into the transcript,
+# observed live 2026-12-17:
+#   `⚠ Heads up, you have less than 5% of your 5h limit left. Run /status for a`
+#   `⚠ Heads up, you have less than 25% of your weekly limit left. ...`
+# "less than N% left" proves MORE than (100 - N)% used, so it is reported as
+# a floor (`usage.min_percent`), never as the exact `usage.percent`.
+_CODEX_LIMIT_WARNING = re.compile(
+    r"\bless\s+than\s+(\d{1,3})\s*%\s+of\s+your\s+([a-z0-9]{1,12})\s+limit\s+left\b",
+    re.IGNORECASE)
 _MODEL_WINDOW = re.compile(r"\(\s*(\d{1,4})\s*([km])\s*(?:context|ctx|window)?\s*\)",
                            re.IGNORECASE)
 
@@ -341,12 +359,45 @@ class ParsedResources:
     context_max_tokens: int | None = None
     usage_percent: float | None = None
     usage_reset_in_minutes: int | None = None
+    # A provider-stated LOWER BOUND on quota used (Codex "less than N% of
+    # your <window> limit left"), the highest across windows, plus each
+    # window's own floor. Never copied into usage_percent.
+    usage_min_percent: float | None = None
+    usage_windows: tuple[tuple[str, float], ...] = ()
 
     @property
     def observed(self) -> bool:
         return any(value is not None for value in
                    (self.context_percent, self.usage_percent, self.context_used_tokens,
-                    self.usage_reset_in_minutes))
+                    self.usage_reset_in_minutes, self.usage_min_percent))
+
+
+def _parse_codex_model(text: str) -> str | None:
+    for raw in reversed(_CODEX_STATUS_LINE.findall(text)):
+        name = raw.strip()
+        if _MODEL_NAME.match(name):
+            return redact_text(name) or None
+    return None
+
+
+def _parse_codex_limit_floors(output: str) -> tuple[tuple[str, float], ...]:
+    """(window, min used %) per quota window, latest warning per window.
+
+    Scans the whole capture, not only the footer region: Codex prints these
+    once, when a threshold is crossed, and later output pushes them up. A
+    warning from before a reset can linger in scrollback; that errs toward
+    "quota is low" (wait or pick another session), never toward handing
+    more work to an exhausted account."""
+    floors: dict[str, float] = {}
+    for left_raw, window in _CODEX_LIMIT_WARNING.findall(str(output or "")):
+        left = _percent(left_raw)
+        if left is None:
+            continue
+        used = _percent(str(100 - left))
+        if used is None:
+            continue
+        floors[window.lower()] = used  # later warning for a window wins
+    return tuple(floors.items())
 
 
 def parse_session_resources(output: str) -> ParsedResources:
@@ -358,6 +409,8 @@ def parse_session_resources(output: str) -> ParsedResources:
     text = _footer_region(output)
     if not text:
         return ParsedResources()
+    windows = _parse_codex_limit_floors(output)
+    usage_min_percent = max((used for _, used in windows), default=None)
     remaining = _last_percent(_CONTEXT_REMAINING, text)
     if remaining is not None:
         # "4% remaining" is the same fact as "96% used" -- a restatement of
@@ -373,6 +426,8 @@ def parse_session_resources(output: str) -> ParsedResources:
     model, model_window = (_parse_model(text)
                            if (context_percent is not None or usage_percent is not None)
                            else (None, None))
+    if model is None:
+        model = _parse_codex_model(text)
     return ParsedResources(
         model=model,
         context_percent=context_percent,
@@ -380,6 +435,8 @@ def parse_session_resources(output: str) -> ParsedResources:
         context_max_tokens=model_window,
         usage_percent=usage_percent,
         usage_reset_in_minutes=_parse_reset_minutes(text),
+        usage_min_percent=usage_min_percent,
+        usage_windows=windows,
     )
 
 
@@ -495,7 +552,12 @@ def build_resource_block(*, agent: str | None = None,
             "percent": parsed.usage_percent,
             "reset_in_minutes": parsed.usage_reset_in_minutes,
             "reset_at": reset_at,
-            "status": classify_quota(parsed.usage_percent,
+            # Lower bound only (Codex limit warnings); `percent` stays the
+            # exact footer reading and is null when none was drawn.
+            "min_percent": parsed.usage_min_percent,
+            "windows": {window: used for window, used in parsed.usage_windows},
+            "status": classify_quota(parsed.usage_percent if parsed.usage_percent is not None
+                                     else parsed.usage_min_percent,
                                      warning_percent=quota_warning_percent,
                                      critical_percent=quota_critical_percent),
         },
