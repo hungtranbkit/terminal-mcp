@@ -31,12 +31,21 @@ Security posture, and how it differs from the dashboard's cookie session:
   deletes the row it just consumed, so a replayed code is an invalid_grant
   rather than a second token.
 * A duplicate login-form submit (browser/password-manager resubmission
-  seconds after a successful login) replays the SAME redirect for a few
-  minutes instead of landing on the expired-request page. It mints no
-  second code: the replayed redirect carries the original single-use
+  seconds after a successful login) replays the SAME continue page for a
+  few minutes instead of landing on the expired-request page. It mints no
+  second code: the replayed page carries the original single-use
   code, still PKCE-bound and client-authenticated at the token endpoint,
   and the pending request id needed to trigger the replay is a random
   token only ever shown in that browser's login URL/form.
+* A successful login answers 200 with a continue page (meta refresh plus
+  a visible link to the client's callback) rather than a bare 303.
+  Observed in the wild: some browsers/webviews simply do not follow a
+  cross-origin 303 answering a form POST -- the code was minted, the
+  user clicked again, and the token exchange never arrived. A link the
+  user can see and tap is a navigation no form-action policy can eat.
+  The code therefore sits in an HTML body instead of a Location header;
+  the page is no-store, the global Referrer-Policy is no-referrer, and
+  the URL is escaped before it is interpolated.
 * Refresh rotates. `exchange_refresh_token` revokes the presented token
   and issues a new pair, so a stolen refresh token stops working the
   moment the legitimate client next refreshes.
@@ -77,7 +86,7 @@ from mcp.server.auth.provider import (
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, RedirectResponse
+from starlette.responses import HTMLResponse
 
 from .webauth import WebAuthStore
 
@@ -562,6 +571,10 @@ _PAGE_STYLE = """
   button { width:100%; margin-top:20px; padding:11px; border-radius:8px; border:none; background:var(--accent);
            color:#fff; font-size:15px; font-weight:600; cursor:pointer }
   button:hover { filter:brightness(1.08) }
+  a.continue { display:block; width:100%; margin-top:20px; padding:11px; border-radius:8px;
+               background:var(--accent); color:#fff; font-size:15px; font-weight:600;
+               text-align:center; text-decoration:none }
+  a.continue:hover { filter:brightness(1.08) }
   .error { margin-top:14px; padding:10px 12px; border-radius:8px; background:rgba(255,107,107,.12);
            border:1px solid rgba(255,107,107,.4); color:var(--err); font-size:13px }
 """
@@ -581,12 +594,11 @@ def login_page_headers(redirect_uri: str) -> dict[str, str]:
 
     The Content-Security-Policy is set here, per response, rather than
     left to SecurityHeadersMiddleware's global one, for exactly one
-    directive: `form-action`. Submitting this form ends in a 303 to the
-    OAuth client's own origin, and Chrome and Firefox both check
-    form-action against the REDIRECT target as well as the immediate
-    one -- so the middleware's `form-action 'self'` silently breaks the
-    last hop of the flow, in the browser only. A smoke test driven by
-    curl or urllib never sees it, because neither enforces CSP.
+    directive: `form-action`. Submitting this form ends on a continue
+    page whose meta refresh and link lead to the OAuth client's own
+    origin; the client's origin is allowed here so no browser policy
+    variant can strand that last hop. A smoke test driven by curl or
+    urllib never sees CSP effects, because neither enforces it.
 
     Only the client's origin is added, taken from the redirect_uri the
     SDK already validated against that client's registration -- not a
@@ -636,6 +648,36 @@ def _login_page_html(request_id: str, client_label: str, error: str = "") -> str
   </form>
   {error_html}
 </div></body></html>"""
+
+
+def _continue_page_html(redirect_to: str) -> str:
+    """The 200 page a successful login lands on.
+
+    Meta refresh takes the common case straight to the client's
+    callback; the visible link is the fallback for browsers/webviews
+    that ignore refreshes or cross-origin form-post redirects alike.
+    """
+    escaped = _escape(redirect_to)
+    return f"""<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0; url={escaped}">
+<title>Kết nối Claude</title><style>{_PAGE_STYLE}</style></head>
+<body><div class="card">
+  <h1>Terminal MCP</h1>
+  <p class="sub">Đăng nhập thành công. Đang chuyển về ứng dụng để hoàn tất kết nối chỉ đọc…</p>
+  <a class="continue" href="{escaped}">Tiếp tục kết nối</a>
+  <p class="sub" style="margin-top:14px">Nếu trang không tự chuyển, hãy bấm nút trên.</p>
+</div></body></html>"""
+
+
+def _continue_response(redirect_to: str) -> HTMLResponse:
+    # The body carries a live authorization code: login_page_headers
+    # sets Cache-Control no-store, and the global security-headers
+    # middleware sets Referrer-Policy no-referrer on every response, so
+    # the code is neither cached nor leaked as a referrer.
+    return HTMLResponse(_continue_page_html(redirect_to),
+                        headers=login_page_headers(redirect_to))
 
 
 def _expired_page_html() -> str:
@@ -747,8 +789,7 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
             replay = replay_cache.lookup(request_id) if request_id else None
             if replay is not None:
                 _log.info("observer-oauth: duplicate login submit replayed redirect")
-                return RedirectResponse(replay, status_code=303,
-                                        headers={"Cache-Control": "no-store"})
+                return _continue_response(replay)
             return HTMLResponse(_expired_page_html(), status_code=400,
                                 headers={"Cache-Control": "no-store"})
 
@@ -792,8 +833,7 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
             replay = replay_cache.lookup(request_id)
             if replay is not None:
                 _log.info("observer-oauth: duplicate login submit replayed redirect")
-                return RedirectResponse(replay, status_code=303,
-                                        headers={"Cache-Control": "no-store"})
+                return _continue_response(replay)
             return HTMLResponse(_expired_page_html(), status_code=400,
                                 headers={"Cache-Control": "no-store"})
         redirect_to = provider.complete_authorization(consumed, subject=user.username)
@@ -802,5 +842,4 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
         replay_cache.remember(request_id, redirect_to)
         _log.info("observer-oauth: login succeeded username=%s client=%s app=%s",
                   user.username, client_key, consumed.client_id)
-        return RedirectResponse(redirect_to, status_code=303,
-                                headers={"Cache-Control": "no-store"})
+        return _continue_response(redirect_to)
