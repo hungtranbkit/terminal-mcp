@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
+import re
 import json
 import secrets
 import time
@@ -275,6 +277,27 @@ def _authorize(client: TestClient, client_id: str, challenge: str, state: str = 
     return parse_qs(urlparse(location).query)["req"][0]
 
 
+def _continue_url(response) -> str:
+    """Extract the callback URL from a successful login's continue page.
+
+    Success is a 200 HTML page (meta refresh + visible link), not a 303:
+    some browsers/webviews do not follow a cross-origin redirect that
+    answers a form POST, which stranded real connect attempts with a
+    minted code and no token exchange. Both the refresh and the link
+    must carry the exact same URL.
+    """
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert "Tiếp tục kết nối" in response.text
+    refresh = re.search(r'http-equiv="refresh" content="0; url=([^"]+)"', response.text)
+    link = re.search(r'<a class="continue" href="([^"]+)">', response.text)
+    assert refresh is not None, response.text
+    assert link is not None, response.text
+    assert html.unescape(refresh.group(1)) == html.unescape(link.group(1))
+    return html.unescape(link.group(1))
+
+
 def test_protected_resource_metadata_is_published(client):
     response = client.get("/.well-known/oauth-protected-resource")
     assert response.status_code == 200
@@ -320,27 +343,28 @@ def test_wrong_password_does_not_burn_the_connect_attempt(client):
     good = client.post("/observer/login",
                        data={"req": req, "username": "dell", "password": PASSWORD},
                        follow_redirects=False)
-    assert good.status_code == 303
+    assert _continue_url(good).startswith(CLIENT_REDIRECT)
 
 
 def test_duplicate_login_submit_replays_the_same_redirect(client):
     """Regression: a browser/password-manager resubmission seconds after a
     successful login used to land on the expired-request page, stranding
     the connect flow with a live code nobody exchanged. The duplicate
-    must get the identical 303 -- same single-use code, no second mint."""
+    must get the identical continue page -- same single-use code, no
+    second mint."""
     client_id = _register(client)
     verifier, challenge = _pkce()
     req = _authorize(client, client_id, challenge, state="state-dup")
     form = {"req": req, "username": "dell", "password": PASSWORD}
 
     first = client.post("/observer/login", data=form, follow_redirects=False)
-    assert first.status_code == 303
+    first_url = _continue_url(first)
     duplicate = client.post("/observer/login", data=form, follow_redirects=False)
-    assert duplicate.status_code == 303
-    assert duplicate.headers["location"] == first.headers["location"]
+    assert _continue_url(duplicate) == first_url
+    assert duplicate.text == first.text
 
     # Still exactly one grant: the shared code exchanges once, then dies.
-    code = parse_qs(urlparse(first.headers["location"]).query)["code"][0]
+    code = parse_qs(urlparse(first_url).query)["code"][0]
     token = client.post("/token", data={
         "grant_type": "authorization_code", "code": code, "client_id": client_id,
         "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
@@ -386,8 +410,7 @@ def test_full_authorization_code_flow_yields_a_working_token(client):
     login = client.post("/observer/login",
                         data={"req": req, "username": "dell", "password": PASSWORD},
                         follow_redirects=False)
-    assert login.status_code == 303
-    location = login.headers["location"]
+    location = _continue_url(login)
     assert location.startswith(CLIENT_REDIRECT)
     query = parse_qs(urlparse(location).query)
     assert query["state"] == ["state-123"]
@@ -419,7 +442,7 @@ def test_token_exchange_rejects_a_wrong_pkce_verifier(client):
     login = client.post("/observer/login",
                         data={"req": req, "username": "dell", "password": PASSWORD},
                         follow_redirects=False)
-    code = parse_qs(urlparse(login.headers["location"]).query)["code"][0]
+    code = parse_qs(urlparse(_continue_url(login)).query)["code"][0]
 
     response = client.post("/token", data={
         "grant_type": "authorization_code", "code": code, "client_id": client_id,
@@ -436,7 +459,7 @@ def test_refresh_rotates_and_retires_the_old_token(client):
     login = client.post("/observer/login",
                         data={"req": req, "username": "dell", "password": PASSWORD},
                         follow_redirects=False)
-    code = parse_qs(urlparse(login.headers["location"]).query)["code"][0]
+    code = parse_qs(urlparse(_continue_url(login)).query)["code"][0]
     first = client.post("/token", data={
         "grant_type": "authorization_code", "code": code, "client_id": client_id,
         "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
@@ -474,7 +497,7 @@ def _obtain_token(client: TestClient) -> str:
     login = client.post("/observer/login",
                         data={"req": req, "username": "dell", "password": PASSWORD},
                         follow_redirects=False)
-    code = parse_qs(urlparse(login.headers["location"]).query)["code"][0]
+    code = parse_qs(urlparse(_continue_url(login)).query)["code"][0]
     return client.post("/token", data={
         "grant_type": "authorization_code", "code": code, "client_id": client_id,
         "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
@@ -534,12 +557,11 @@ def test_authenticated_caller_sees_exactly_the_read_only_tools(client):
 def test_login_page_csp_permits_the_redirect_back_to_the_client(client):
     """Regression guard for a browser-only failure.
 
-    Chrome and Firefox check `form-action` against the REDIRECT target of a
-    form submission, not just its immediate target. The global policy in
-    logging_setup.py is `form-action 'self'`, which would block the 303
-    back to the OAuth client and break the last hop of the flow -- in a
-    browser only. curl, urllib and this test client all happily follow it,
-    so nothing else in this file would notice."""
+    The login form posts same-origin and lands on a continue page whose
+    meta refresh/link lead back to the OAuth client; the page policy
+    allows the client's origin so no browser variant strands that last
+    hop -- in a browser only. curl, urllib and this test client do not
+    enforce CSP, so nothing else in this file would notice."""
     client_id = _register(client)
     _, challenge = _pkce()
     req = _authorize(client, client_id, challenge)
