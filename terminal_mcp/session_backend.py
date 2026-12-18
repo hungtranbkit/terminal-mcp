@@ -76,7 +76,8 @@ class SessionBackend(Protocol):
 
     def new_session(self, name: str, cwd: str, command: str | None = None, *,
                     show_on_desktop: bool = False,
-                    extra_args: tuple[str, ...] = ()) -> tuple[bool, str | None] | None: ...
+                    extra_args: tuple[str, ...] = (),
+                    path_env: str | None = None) -> tuple[bool, str | None] | None: ...
 
     def detach_session(self, name: str) -> None: ...
 
