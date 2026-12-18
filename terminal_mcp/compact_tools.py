@@ -1902,45 +1902,52 @@ class CompactTerminalTools:
             if not persist_preflight:  # keyless start: the key is unique to this call
                 if audit is None:
                     return result
-                # CAS, never unconditional store: at the deadline the
-                # late-dispatch updater races this write, and a blind
-                # store clobbered its truthful receipt with UNCERTAIN
-                # (check-then-store was still a race). First write (the
-                # SEND pending record) has nothing to swap from; every
-                # later write swaps from the record this call holds, and
-                # a lost swap re-reads: a truthful prior wins, an
-                # eligible prior is retried from (bounded).
-                for _attempt in range(8):
-                    if held["record"] is None:
-                        audit.store_idempotent_result(cache_key, record(result))
+                if held["record"] is None:
+                    # First write settles the owned bare claim
+                    # (owner-checked, P1 #6): a blind store here could
+                    # clobber a newer owner's record if this call lost
+                    # the claim while stalled. On failure fall through
+                    # to the lost-ownership answers below, which return
+                    # a truthful prior instead of overwriting it.
+                    if audit.store_idempotent_result(cache_key, record(result),
+                                                     owner_id=generation):
                         held["record"] = record(result)
                         return result
-                    try:
-                        swapped = audit.reclaim_idempotent_result(
-                            cache_key, held["record"], record(result))
-                    except Exception:  # noqa: BLE001
-                        swapped = False
-                    if swapped:
-                        held["record"] = record(result)
-                        return result
-                    try:
-                        saved = audit.get_idempotent_result(cache_key)
-                    except Exception:  # noqa: BLE001
-                        return result
-                    if not saved or saved.get("request_digest") != digest:
-                        return result
-                    prior = saved.get("result") or {}
-                    stronger = (result.get("status") == "TASK_STARTED"
-                                and prior.get("status") == "TASK_DISPATCHED")
-                    if truthful_prior(prior) and not stronger:
-                        held["record"] = saved
-                        return prior
-                    if (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
-                            or prior.get("phase") == "SEND" or stronger):
-                        held["record"] = saved
-                        continue
-                    return prior or result
-                return result
+                else:
+                    # CAS, never unconditional store: at the deadline the
+                    # late-dispatch updater races this write, and a blind
+                    # store clobbered its truthful receipt with UNCERTAIN
+                    # (check-then-store was still a race). Every write
+                    # swaps from the record this call holds, and a lost
+                    # swap re-reads: a truthful prior wins, an eligible
+                    # prior is retried from (bounded).
+                    for _attempt in range(8):
+                        try:
+                            swapped = audit.reclaim_idempotent_result(
+                                cache_key, held["record"], record(result))
+                        except Exception:  # noqa: BLE001
+                            swapped = False
+                        if swapped:
+                            held["record"] = record(result)
+                            return result
+                        try:
+                            saved = audit.get_idempotent_result(cache_key)
+                        except Exception:  # noqa: BLE001
+                            return result
+                        if not saved or saved.get("request_digest") != digest:
+                            return result
+                        prior = saved.get("result") or {}
+                        stronger = (result.get("status") == "TASK_STARTED"
+                                    and prior.get("status") == "TASK_DISPATCHED")
+                        if truthful_prior(prior) and not stronger:
+                            held["record"] = saved
+                            return prior
+                        if (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
+                                or prior.get("phase") == "SEND" or stronger):
+                            held["record"] = saved
+                            continue
+                        return prior or result
+                    return result
             if owned_write(result):
                 return result
             if send_attempted["value"]:
@@ -2096,7 +2103,7 @@ class CompactTerminalTools:
             # reclaimed as stale in the meantime, exactly one may go on to send.
             if not owned_write(pending):
                 return current_receipt()
-        elif not audit.claim_idempotency_key(cache_key):
+        elif not audit.claim_idempotency_key(cache_key, owner_id=generation):
             saved = audit.get_idempotent_result(cache_key)
             if saved is not None and saved.get("request_digest") != digest:
                 return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import base64
 import binascii
@@ -203,6 +204,23 @@ WIDE_VERIFY_ADAPTERS = {"codex", "claude"}
 # needlessly failing one of them.
 PANE_LEASE_WAIT_SECONDS = 5.0
 PANE_LEASE_POLL_INTERVAL_SECONDS = 0.1
+# P1 #6: heartbeat renewal for the two expiring holds a send takes -- the
+# pane lease (DEFAULT_LEASE_TTL_SECONDS=20) and, when keyed, the
+# idempotency claim (stale after 30s, audit.py). Neither was renewed, so a
+# send slower than those TTLs -- config-legal on its own: composer grace
+# alone may be 30s, before settle, recovery polls and 10s tmux subprocess
+# stalls -- silently lost both: another process could take the pane
+# mid-send, and a same-key retry reclaimed the claim and dispatched a
+# second time. While a send is in progress a heartbeat thread now renews
+# both, owner-token checked (lease owner_id / claim_owner, both the
+# attempt's correlation_id), every interval below. Renewal is BOUNDED:
+# after PANE_LEASE_RENEW_MAX_SECONDS it stops and the holds expire
+# naturally, so a genuinely wedged send still frees the pane/key for
+# crash recovery instead of holding them forever -- and the owner-checked
+# receipt store means even that late caller cannot clobber a newer
+# owner's stored receipt.
+PANE_LEASE_RENEW_INTERVAL_SECONDS = 5.0
+PANE_LEASE_RENEW_MAX_SECONDS = 300.0
 
 
 def _extract_composer_text(snapshot: list[str]) -> str:
@@ -1715,6 +1733,63 @@ class TerminalService:
                 return True
         return False
 
+    @contextlib.contextmanager
+    def _send_heartbeat(self, lock_key: str, owner_id: str,
+                        idempotency_key: str | None = None):
+        """Renew this attempt's pane lease + idempotency claim while its
+        send is in progress (P1 #6; see PANE_LEASE_RENEW_* above).
+
+        Yields a small state dict: set ``state["lease_held"] = True``
+        once the pane lease is acquired (before that there is nothing to
+        renew, and a renew attempt would correctly fail as not-the-
+        holder) and back to False just before releasing it. The claim
+        is renewed from entry, so the bounded wait for a busy pane also
+        counts as in-progress rather than towards staleness. A renew
+        that returns False (ownership already lost -- reclaimed after
+        the renewal bound, or settled) is recorded in ``state["lost"]``
+        and that hold is not renewed again: both renewals are
+        owner-checked in their WHERE clauses, so this thread cannot
+        extend a newer owner's lease or claim. Transient store errors
+        are swallowed and retried next interval; the send itself is
+        never failed by its heartbeat."""
+        state: dict[str, Any] = {"lease_held": False, "lost": [],
+                                 "claim_key": idempotency_key}
+        stop = threading.Event()
+
+        def beat() -> None:
+            started = time.monotonic()
+            while not stop.wait(PANE_LEASE_RENEW_INTERVAL_SECONDS):
+                if time.monotonic() - started > PANE_LEASE_RENEW_MAX_SECONDS:
+                    return  # bounded: let the holds expire for recovery
+                if state["claim_key"] is not None:
+                    try:
+                        if not self.audit.renew_idempotency_claim(state["claim_key"], owner_id):
+                            state["lost"].append("claim")
+                            state["claim_key"] = None
+                    except Exception:  # noqa: BLE001 -- heartbeat must not kill the send
+                        pass
+                if state["lease_held"]:
+                    try:
+                        if not self.leases.renew(lock_key, owner_id,
+                                                 ttl_seconds=DEFAULT_LEASE_TTL_SECONDS):
+                            state["lost"].append("lease")
+                            state["lease_held"] = False
+                    except Exception:  # noqa: BLE001 -- heartbeat must not kill the send
+                        pass
+
+        thread = threading.Thread(target=beat, daemon=True,
+                                  name=f"send-heartbeat-{owner_id[:8]}")
+        thread.start()
+        try:
+            yield state
+        finally:
+            stop.set()
+            # Bounded join: a renew stuck in sqlite (10s timeout) must not
+            # stall the completed send. A stray late renew is harmless --
+            # both are owner-checked and fail once the receipt is stored
+            # or the lease released/reclaimed.
+            thread.join(timeout=1.0)
+
     # Evidence-code vocabulary for the `evidence` receipt field (P6/P2,
     # docs/prompt-submission.md) -- deliberately just ONE honest code per
     # case rather than a richer taxonomy (INPUT_CLEARED/AGENT_RUNNING/
@@ -1833,6 +1908,11 @@ class TerminalService:
         result; see AuditStore.claim_idempotency_key), in which case this
         call reclaims it and actually sends, rather than reporting
         DUPLICATE_IN_PROGRESS forever for an attempt that will never finish.
+        P1 #6: a slow-but-live winner heartbeat-renews its claim and pane
+        lease (owner-checked, bounded -- _send_heartbeat), so mid-send is
+        never mistaken for crashed merely for outliving the 30s/20s TTLs,
+        and its receipt store is owner-checked so it cannot clobber a
+        newer owner's receipt if ownership was nevertheless lost.
 
         Different concurrent attempts to the same pane (no shared
         idempotency key -- two genuinely different sends racing for the
@@ -1840,45 +1920,65 @@ class TerminalService:
         fail safely (PANE_BUSY, delivery_state BLOCKED) rather than risk
         interleaving keystrokes from two processes into the same pane.
         """
+        # P1 #6: one fresh owner token for the whole attempt -- the
+        # idempotency claim, the pane lease, their heartbeat renewals
+        # and the final receipt store are all checked against it.
+        correlation_id = uuid.uuid4().hex
         if idempotency_key is not None:
-            if not self.audit.claim_idempotency_key(idempotency_key):
+            if not self.audit.claim_idempotency_key(idempotency_key, owner_id=correlation_id):
                 existing = self.audit.get_idempotent_result(idempotency_key)
                 if existing is not None:
                     return existing
                 return {"session": session, "error": "DUPLICATE_IN_PROGRESS", "idempotency_key": idempotency_key}
         identity = self.resolve_identity(session)
         lock_key = identity.lease_key if identity is not None else f"name:{session}"
-        correlation_id = uuid.uuid4().hex
-        if not self._acquire_pane_lease(lock_key, correlation_id):
-            result = self._enrich_receipt({
-                "session": session, "error": "PANE_BUSY", "correlation_id": correlation_id,
-                "delivery_state": DELIVERY_BLOCKED, "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED),
-                "submit_reason": "another process is currently holding the send lease for this pane"})
+        with self._send_heartbeat(lock_key, correlation_id, idempotency_key) as heartbeat:
+            if not self._acquire_pane_lease(lock_key, correlation_id):
+                result = self._enrich_receipt({
+                    "session": session, "error": "PANE_BUSY", "correlation_id": correlation_id,
+                    "delivery_state": DELIVERY_BLOCKED, "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED),
+                    "submit_reason": "another process is currently holding the send lease for this pane"})
+                if idempotency_key is not None:
+                    self._store_send_receipt(idempotency_key, result, correlation_id)
+                return result
+            heartbeat["lease_held"] = True
+            try:
+                with self._pane_locks.get(lock_key):
+                    # Read while holding the same cross-process pane lease as the
+                    # write. Concurrent immediate starts cannot turn into queued
+                    # follow-ups merely because both saw IDLE before taking it.
+                    state = self._status_payload(session) if require_idle else None
+                    if state is not None and (state.get("error") or state.get("state") != "IDLE"
+                            or state.get("input_required") or state.get("exists") is False):
+                        result = {"session": session, "error": "DIRECT_TARGET_NOT_IDLE",
+                                  "sent": False, "enter_sent": False,
+                                  "delivery_state": DELIVERY_BLOCKED,
+                                  "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
+                    else:
+                        result = self._send_text_and_verify_locked(
+                            session, text, press_enter, correlation_id=correlation_id,
+                            prompt_response=prompt_response)
+            finally:
+                heartbeat["lease_held"] = False
+                self.leases.release(lock_key, correlation_id)
+            result = self._enrich_receipt(result)
             if idempotency_key is not None:
-                self.audit.store_idempotent_result(idempotency_key, result)
+                self._store_send_receipt(idempotency_key, result, correlation_id)
             return result
-        try:
-            with self._pane_locks.get(lock_key):
-                # Read while holding the same cross-process pane lease as the
-                # write. Concurrent immediate starts cannot turn into queued
-                # follow-ups merely because both saw IDLE before taking it.
-                state = self._status_payload(session) if require_idle else None
-                if state is not None and (state.get("error") or state.get("state") != "IDLE"
-                        or state.get("input_required") or state.get("exists") is False):
-                    result = {"session": session, "error": "DIRECT_TARGET_NOT_IDLE",
-                              "sent": False, "enter_sent": False,
-                              "delivery_state": DELIVERY_BLOCKED,
-                              "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
-                else:
-                    result = self._send_text_and_verify_locked(
-                        session, text, press_enter, correlation_id=correlation_id,
-                        prompt_response=prompt_response)
-        finally:
-            self.leases.release(lock_key, correlation_id)
-        result = self._enrich_receipt(result)
-        if idempotency_key is not None:
-            self.audit.store_idempotent_result(idempotency_key, result)
-        return result
+
+    def _store_send_receipt(self, idempotency_key: str, result: dict[str, Any],
+                            owner_id: str) -> None:
+        """Owner-checked receipt settle (P1 #6). If ownership was lost
+        (heartbeat bound exceeded and a newer caller reclaimed the key),
+        the newer owner's row is left untouched and this caller is told
+        plainly its receipt was not the stored one -- never a silent
+        overwrite, and never the other caller's receipt echoed back as
+        if it were this attempt's outcome."""
+        if not self.audit.store_idempotent_result(idempotency_key, result, owner_id=owner_id):
+            result["idempotency_receipt_stored"] = False
+            result.setdefault("idempotency_receipt_reason",
+                              "claim ownership was lost before the receipt could be "
+                              "stored; the stored receipt belongs to a newer caller")
 
     def _send_text_and_verify_locked(self, session: str, text: str, press_enter: bool, *,
                                      correlation_id: str, prompt_response: bool = False) -> dict[str, Any]:
@@ -3083,19 +3183,26 @@ class TerminalService:
         identity = self.resolve_identity(session)
         lock_key = identity.lease_key if identity is not None else f"name:{session}"
         correlation_id = uuid.uuid4().hex
-        if not self._acquire_pane_lease(lock_key, correlation_id):
-            return {"session": session, "error": "PANE_BUSY", "correlation_id": correlation_id,
-                    "reason": "another process is currently holding the send lease for this pane"}
-        try:
-            with self._pane_locks.get(lock_key):
-                if keys != ["Enter"]:
-                    self.tmux.send_keys(session, keys)
-                    return {"session": session, "sent": True, "keys": keys, "correlation_id": correlation_id}
-                return self._send_enter_key_verified_locked(session, keys, correlation_id=correlation_id)
-        except TmuxError as exc:
-            return {"error": "SESSION_NOT_FOUND", "session": session, "reason": str(exc)}
-        finally:
-            self.leases.release(lock_key, correlation_id)
+        # P1 #6: same lease heartbeat as the text path -- a verified
+        # Enter can poll for the full composer grace (up to 30s), past
+        # the 20s lease TTL, and another process must not take the pane
+        # mid-verification. No idempotency claim on this path.
+        with self._send_heartbeat(lock_key, correlation_id) as heartbeat:
+            if not self._acquire_pane_lease(lock_key, correlation_id):
+                return {"session": session, "error": "PANE_BUSY", "correlation_id": correlation_id,
+                        "reason": "another process is currently holding the send lease for this pane"}
+            heartbeat["lease_held"] = True
+            try:
+                with self._pane_locks.get(lock_key):
+                    if keys != ["Enter"]:
+                        self.tmux.send_keys(session, keys)
+                        return {"session": session, "sent": True, "keys": keys, "correlation_id": correlation_id}
+                    return self._send_enter_key_verified_locked(session, keys, correlation_id=correlation_id)
+            except TmuxError as exc:
+                return {"error": "SESSION_NOT_FOUND", "session": session, "reason": str(exc)}
+            finally:
+                heartbeat["lease_held"] = False
+                self.leases.release(lock_key, correlation_id)
 
     def _send_enter_key_verified_locked(self, session: str, keys: list[str], *, correlation_id: str) -> dict[str, Any]:
         try:
