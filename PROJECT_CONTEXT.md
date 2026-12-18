@@ -1,3 +1,6 @@
+## 2026-12-05 - task-scoped runtime grants, flag OFF (PR #171)
+- New terminal_mcp/task_grants.py + task_grant_hook.py. Grants bound to task/agent/repo/worktree/operations/expiry, revocable, audited. Claude PreToolUse allow/ask/deny; PermissionRequest observes/routes consent to work_approvals; Codex deny-only. No bypass flags, no prompt answering. Flag TERMINAL_MCP_TASK_GRANTS default OFF, not wired into launch. Policy/demo/rollback: docs/TASK_SCOPED_GRANTS.md; tests tests/test_task_grants.py.
+
 ## 2026-12-16: Consolidated PR audit & merge fast track (main deb4715); NOT deployed
 - **Scope:** owner-approved consolidated audit of every open terminal-mcp PR.
   - At start there were 60 open PRs, with main at cfd58fd.

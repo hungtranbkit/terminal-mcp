@@ -55,7 +55,7 @@ GROUPS: dict[str, list[str]] = {
     "work_ui": ["dashboard.py", "dashboard_nav.py", "webterm.py", "webterm_assets.py",
                 "windows_webterm.py"],
     "webauth": ["webauth.py", "webauth_cli.py", "webauth_dashboard.py"],
-    "auth": ["permissions.py", "grants.py", "cf_access.py", "enrollment.py"],
+    "auth": ["permissions.py", "grants.py", "task_grants.py", "task_grant_hook.py", "cf_access.py", "enrollment.py"],
     "security": ["access_policy.py", "redaction.py", "audit.py", "network_bind.py",
                  "network_middleware.py"],
     "queue": ["queue_engine.py", "queue_store.py", "queue_service.py", "request_governor.py",
