@@ -46,6 +46,7 @@ from terminal_mcp.observer_auth import (
     ObserverOAuthProvider,
     ObserverOAuthStore,
     PendingAuthorization,
+    _redirect_origin,
     observer_auth_settings,
     register_observer_login,
 )
@@ -572,12 +573,59 @@ def test_refresh_rotates_and_retires_the_old_token(client):
 # RegistrationError to a 400 at the HTTP layer.
 
 
-def _client_info(client_id: str) -> OAuthClientInformationFull:
+def _client_info(client_id: str, redirect_uri: str = CLIENT_REDIRECT) -> OAuthClientInformationFull:
     return OAuthClientInformationFull(
         client_id=client_id, client_name="Claude",
-        redirect_uris=[CLIENT_REDIRECT], grant_types=["authorization_code"],
+        redirect_uris=[redirect_uri], grant_types=["authorization_code"],
         response_types=["code"], token_endpoint_auth_method="none",
     )
+
+
+@pytest.mark.parametrize("redirect_uri", [
+    # Userinfo spoof: reads as claude.ai, delivers to evil.example.net.
+    "https://claude.ai@evil.example.net/cb",
+    "https://claude.ai:secret@evil.example.net/cb",
+    # Custom / dangerous schemes: handler identity cannot be stated.
+    "evilapp://callback",
+    "javascript:alert(1)",
+    "data:text/html,hi",
+    # Fragment and plain-http non-loopback.
+    "https://claude.ai/cb#frag",
+    "http://evil.example.net/cb",
+])
+@pytest.mark.anyio
+async def test_registration_rejects_spoofable_redirect_uris(oauth_store, redirect_uri):
+    provider = ObserverOAuthProvider(oauth_store, public_base_url=PUBLIC_URL)
+    with pytest.raises(RegistrationError):
+        await provider.register_client(_client_info("spoof", redirect_uri))
+    assert oauth_store.get_client("spoof") is None
+
+
+@pytest.mark.parametrize("redirect_uri", [
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://agent.meta.ai/api/hatch/oauth/callback",
+    "http://localhost:8765/cb",
+    "http://127.0.0.1:8765/cb",
+    "http://[::1]:8765/cb",
+])
+@pytest.mark.anyio
+async def test_registration_accepts_https_and_loopback_http(oauth_store, redirect_uri):
+    provider = ObserverOAuthProvider(oauth_store, public_base_url=PUBLIC_URL)
+    await provider.register_client(_client_info("ok", redirect_uri))
+    assert oauth_store.get_client("ok") is not None
+
+
+@pytest.mark.parametrize("redirect_uri,expected", [
+    ("https://claude.ai@evil.example.net/cb", "https://evil.example.net"),
+    ("https://claude.ai/api/mcp/auth_callback", "https://claude.ai"),
+    ("https://example.net:8443/cb", "https://example.net:8443"),
+    ("http://[::1]:8765/cb", "http://[::1]:8765"),
+    ("evilapp://callback", ""),
+    ("javascript:alert(1)", ""),
+    ("data:text/html,hi", ""),
+])
+def test_redirect_origin_never_shows_userinfo_or_custom_scheme(redirect_uri, expected):
+    assert _redirect_origin(redirect_uri) == expected
 
 
 @pytest.mark.anyio

@@ -74,6 +74,7 @@ without limit or to churn registrations unthrottled.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -469,6 +470,15 @@ class ObserverOAuthProvider:
         refused here. RFC 7591 has no rate-limit error code; the SDK
         maps RegistrationError to a 400 either way, so the description
         carries the real reason."""
+        for redirect_uri in client_info.redirect_uris or []:
+            problem = _redirect_uri_problem(str(redirect_uri))
+            if problem is not None:
+                _log.warning("observer-oauth: rejected registration with "
+                             "unsafe redirect_uri (%s)", problem)
+                raise RegistrationError(
+                    error="invalid_redirect_uri",
+                    error_description=f"redirect_uri rejected: {problem}",
+                )
         if self.store.get_client(client_info.client_id) is None:
             total, recent = self.store.client_counts(
                 created_since=time.time() - REGISTRATION_RATE_WINDOW_SECONDS)
@@ -711,15 +721,68 @@ def login_page_headers(redirect_uri: str) -> dict[str, str]:
     return {"Cache-Control": "no-store", "Content-Security-Policy": csp}
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _redirect_uri_problem(redirect_uri: str) -> str | None:
+    """Why a redirect URI must not be registered, or None if acceptable.
+
+    The login page asks the human to trust the redirect origin, so the
+    URI shape itself must not be spoofable: userinfo
+    (`https://claude.ai@evil.example.net/cb` delivers to evil.example.net
+    while reading as claude.ai), fragments (RFC 6749 forbids them), and
+    non-web schemes (`javascript:`, `data:`, custom app schemes whose
+    handler identity the page cannot state) are all refused. Plain http
+    is loopback-only (RFC 8252 native-app pattern); everything else must
+    be https."""
+    parsed = urlsplit(redirect_uri)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        return "scheme must be https (http only for loopback)"
+    if parsed.fragment or "#" in redirect_uri:
+        return "fragment is not allowed"
+    if parsed.username is not None or parsed.password is not None:
+        return "userinfo is not allowed"
+    hostname = parsed.hostname
+    if not hostname:
+        return "host is required"
+    try:
+        parsed.port
+    except ValueError:
+        return "port is invalid"
+    if scheme == "http" and not _is_loopback_host(hostname):
+        return "http is only allowed for loopback hosts"
+    return None
+
+
 def _redirect_origin(redirect_uri: str) -> str:
     """`scheme://host[:port]` of a redirect URI, or "" if it has none.
     This is the identity the login page asks the human to check: the
     client_name beside it is self-declared, the origin is where the
-    authorization code will actually be delivered."""
+    authorization code will actually be delivered.
+
+    Built from `parsed.hostname`, never the raw netloc: netloc carries
+    userinfo, so `https://claude.ai@evil.example.net/cb` would render
+    an origin that reads as claude.ai while delivering the code to
+    evil.example.net. Registration refuses such URIs outright; this is
+    the second line for anything already stored."""
     parsed = urlsplit(redirect_uri)
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}"
-    return ""
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if scheme not in ("https", "http") or not hostname:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host}:{port}" if port else f"{scheme}://{host}"
 
 
 def _escape(text: str) -> str:
