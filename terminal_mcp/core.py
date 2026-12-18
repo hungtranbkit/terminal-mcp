@@ -1589,6 +1589,14 @@ class TerminalService:
                 # ControllerService.terminal_status's own node-routed
                 # response unchanged, same as every other field here).
                 "cwd": info.pane_current_path or None,
+                # Instance identity of the exact tmux session observed, so a
+                # caller routing by a recorded owner can verify the live
+                # session is that instance -- not a same-name recreation.
+                # Additive; None when the backend does not know it.
+                "session_id": info.session_id or None,
+                "created_epoch": info.created_epoch or None,
+                "instance_id": (f"{info.session_id}@{info.created_epoch}"
+                                if info.session_id and info.created_epoch else None),
             }
             if permission_request:
                 payload["permission_request"] = permission_request

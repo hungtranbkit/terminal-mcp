@@ -30,6 +30,26 @@ def start(tools, **kwargs):
                       request_key='one-request', **kwargs)
 
 
+def owner_row(node_id='hp-linux', *, age=0.0, instance_id='$3@1700000000',
+              created_epoch=1700000000, generation=1, state='ACTIVE'):
+    """A fresh, identity-bearing ACTIVE owner row (P1 hint contract)."""
+    import time
+    from types import SimpleNamespace
+    return SimpleNamespace(state=state, node_id=node_id,
+                           last_confirmed_at=time.time() - age,
+                           instance_id=instance_id, created_epoch=created_epoch,
+                           generation=generation)
+
+
+def hinted_statuses(controller, node_id='hp-linux', *, created_epoch=1700000000):
+    controller.statuses[f'{node_id}/codex'] = [
+        {'state': 'IDLE', 'agent_type': 'codex', 'exists': True, 'node_id': node_id,
+         'instance_id': f'$3@{created_epoch}', 'created_epoch': created_epoch},
+        {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True, 'node_id': node_id,
+         'instance_id': f'$3@{created_epoch}', 'created_epoch': created_epoch},
+    ]
+
+
 def test_idle_codex_starts_without_queue_and_observes_running(rig):
     tools, _, controller = rig
     result = start(tools)
@@ -486,13 +506,9 @@ def test_direct_start_uses_durable_active_owner_hint_and_live_guard(rig):
     from types import SimpleNamespace
 
     tools, _, controller = rig
-    controller.ownership = SimpleNamespace(owners=lambda _session: [
-        SimpleNamespace(state="ACTIVE", node_id="hp-linux")])
+    controller.ownership = SimpleNamespace(owners=lambda _session: [owner_row()])
     controller.statuses.pop("codex")
-    controller.statuses["hp-linux/codex"] = [
-        {"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "hp-linux"},
-        {"state": "RUNNING", "agent_type": "codex", "exists": True, "node_id": "hp-linux"},
-    ]
+    hinted_statuses(controller)
 
     result = start(tools)
 
@@ -506,8 +522,7 @@ def test_direct_start_does_not_guess_with_ambiguous_owners(rig):
 
     tools, _, controller = rig
     controller.ownership = SimpleNamespace(owners=lambda _session: [
-        SimpleNamespace(state="ACTIVE", node_id="hp-linux"),
-        SimpleNamespace(state="ACTIVE", node_id="dell-linux"),
+        owner_row("hp-linux"), owner_row("dell-linux"),
     ])
     controller.statuses["codex"] = {"error": "AMBIGUOUS_SESSION"}
 
@@ -518,16 +533,17 @@ def test_direct_start_does_not_guess_with_ambiguous_owners(rig):
 
 
 def test_direct_start_rejects_stale_positive_owner_without_sending(rig):
+    """Hinted probe fails -> bare resolution decides (here: ambiguous)."""
     from types import SimpleNamespace
 
     tools, _, controller = rig
-    controller.ownership = SimpleNamespace(owners=lambda _session: [
-        SimpleNamespace(state="ACTIVE", node_id="hp-linux")])
+    controller.ownership = SimpleNamespace(owners=lambda _session: [owner_row()])
     controller.statuses["hp-linux/codex"] = {"error": "SESSION_NOT_FOUND"}
+    controller.statuses["codex"] = {"error": "AMBIGUOUS_SESSION"}
 
     result = start(tools)
 
-    assert result["error"] == "SESSION_NOT_FOUND"
+    assert result["error"] == "AMBIGUOUS_SESSION"
     assert controller.send_calls == []
 
 
@@ -536,7 +552,7 @@ def test_direct_start_preserves_explicit_qualified_target(rig):
 
     tools, _, controller = rig
     controller.ownership = SimpleNamespace(owners=lambda _session: [
-        SimpleNamespace(state="ACTIVE", node_id="dell-linux")])
+        owner_row("dell-linux")])
     controller.statuses["hp-linux/codex"] = [
         {"state": "IDLE", "agent_type": "codex", "exists": True},
         {"state": "RUNNING", "agent_type": "codex", "exists": True},
@@ -569,13 +585,11 @@ def test_real_active_owner_avoids_slow_bare_fleet_resolution(tmp_path, rig):
 
     tools, _, controller = rig
     ownership = SessionOwnershipStore(tmp_path / "ownership.db")
-    ownership.record_created("codex", "hp-linux", instance_id=None, created_epoch=None)
+    ownership.record_created("codex", "hp-linux", instance_id="$3@1700000000",
+                             created_epoch=1700000000)
     controller.ownership = ownership
     controller.statuses.pop("codex")
-    controller.statuses["hp-linux/codex"] = [
-        {"state": "IDLE", "agent_type": "codex", "exists": True},
-        {"state": "RUNNING", "agent_type": "codex", "exists": True},
-    ]
+    hinted_statuses(controller)
     original = controller.terminal_status_bounded
     def slow_bare_resolution(session, timeout_seconds):
         if session == "codex":
@@ -621,9 +635,21 @@ def test_slow_send_exhausts_overall_deadline_as_ambiguous_without_replay(rig, mo
     assert first['dispatched'] is None
     release.set()
     assert finished.wait(1)
-    replay = tools.turn(action='start', target='codex', text='inert task', timeout=.05,
-                        request_key='slow-send')
-    assert replay == first
+    # P1: the late confirmed dispatch truthfully updates the stored
+    # receipt (TASK_SUBMIT_UNCERTAIN -> TASK_DISPATCHED/START_UNVERIFIED);
+    # a same-key replay returns that receipt and never retypes.
+    import time
+    replay = None
+    for _ in range(200):
+        replay = tools.turn(action='start', target='codex', text='inert task', timeout=.05,
+                            request_key='slow-send')
+        if replay['status'] == 'TASK_DISPATCHED':
+            break
+        time.sleep(.01)
+    assert replay['status'] == 'TASK_DISPATCHED', replay
+    assert replay['dispatched'] is True
+    assert replay['task_state'] == 'START_UNVERIFIED'
+    assert replay['submission_id'] == 'sub-late'
     assert len(sends) == 1
 
 
@@ -711,8 +737,7 @@ def test_direct_start_owner_hint_never_bypasses_implicit_binding(rig):
         {"state": "IDLE", "agent_type": "codex", "exists": True},
         {"state": "RUNNING", "agent_type": "codex", "exists": True},
     ]
-    controller.ownership = SimpleNamespace(owners=lambda _session: [
-        SimpleNamespace(state="ACTIVE", node_id="hp-linux")])
+    controller.ownership = SimpleNamespace(owners=lambda _session: [owner_row()])
 
     result = start(tools)
 
@@ -788,3 +813,168 @@ def test_capacity_not_started_receipt_retries_same_key_exactly_once(rig):
     replay = start(tools)
     assert replay == retry
     assert len(controller.send_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# P1 #3: owner hint must not override ambiguity on stale/unverified rows.
+# P1 #4: bounded dispatch fences per target, gates on deadline, and
+# truthfully updates the receipt when a late dispatch lands.
+# ---------------------------------------------------------------------------
+
+def test_stale_active_owner_never_hints_past_ambiguity(rig):
+    """ACTIVE never expires in the store; an old confirmation is not a hint."""
+    from types import SimpleNamespace
+    from terminal_mcp.compact_tools import OWNER_HINT_FRESH_SECONDS
+
+    tools, _, controller = rig
+    controller.ownership = SimpleNamespace(owners=lambda _session: [
+        owner_row(age=OWNER_HINT_FRESH_SECONDS + 3600)])
+    hinted_statuses(controller)  # trap: hinted node would accept
+    controller.statuses["codex"] = {"error": "AMBIGUOUS_SESSION"}
+
+    result = start(tools)
+
+    assert result["error"] == "AMBIGUOUS_SESSION"
+    assert controller.send_calls == []
+
+
+def test_owner_without_instance_identity_never_hints(rig):
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    controller.ownership = SimpleNamespace(owners=lambda _session: [
+        owner_row(instance_id=None, created_epoch=None)])
+    hinted_statuses(controller)
+    controller.statuses["codex"] = {"error": "AMBIGUOUS_SESSION"}
+
+    result = start(tools)
+
+    assert result["error"] == "AMBIGUOUS_SESSION"
+    assert controller.send_calls == []
+
+
+def test_hinted_instance_mismatch_falls_back_to_ambiguity(rig):
+    """Same name, recreated instance on the hinted node: not the recorded
+    session, so the hint must not send there."""
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    controller.ownership = SimpleNamespace(owners=lambda _session: [owner_row()])
+    hinted_statuses(controller, created_epoch=1700009999)  # different instance
+    controller.statuses["codex"] = {"error": "AMBIGUOUS_SESSION"}
+
+    result = start(tools)
+
+    assert result["error"] == "AMBIGUOUS_SESSION"
+    assert controller.send_calls == []
+
+
+def test_hinted_status_without_identity_falls_back_to_ambiguity(rig):
+    """Unverifiable live identity (old node build) fails closed."""
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    controller.ownership = SimpleNamespace(owners=lambda _session: [owner_row()])
+    controller.statuses["hp-linux/codex"] = [
+        {"state": "IDLE", "agent_type": "codex", "exists": True},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True},
+    ]
+    controller.statuses["codex"] = {"error": "AMBIGUOUS_SESSION"}
+
+    result = start(tools)
+
+    assert result["error"] == "AMBIGUOUS_SESSION"
+    assert controller.send_calls == []
+
+
+def test_owner_hint_change_before_send_fails_closed(rig):
+    """Ownership flips to a second ACTIVE owner between probe and typing."""
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    calls = {"n": 0}
+    def owners(_session):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [owner_row()]
+        return [owner_row(), owner_row("dell-linux")]
+    controller.ownership = SimpleNamespace(owners=owners)
+    controller.statuses.pop("codex")
+    hinted_statuses(controller)
+
+    result = start(tools)
+
+    assert result["error"] == "OWNER_HINT_STALE"
+    assert result["dispatched"] is False and result["input_sent"] is False
+    assert controller.send_calls == []
+
+
+def test_dispatch_deadline_gate_never_types_after_deadline(rig):
+    tools, _, _ = rig
+    tools.monotonic = lambda: 100.0
+    typed = []
+    result = tools._bounded_dispatch(
+        "gate-key", lambda: typed.append(1) or {"status": "SUBMIT_CONFIRMED"},
+        1.0, target="codex", deadline=99.0)
+    assert result["_dispatch_state"] == "NOT_STARTED"
+    assert typed == []
+
+
+def test_per_target_fence_blocks_second_key_until_late_dispatch_lands(rig, monkeypatch):
+    """A dispatch still in flight past its deadline fences the TARGET:
+    a different idempotency key must not type concurrently/after it, gets
+    a truthful retryable nothing-sent receipt, and its same-key retry
+    dispatches exactly once after the fence clears."""
+    import threading
+    import time
+
+    tools, _, controller = rig
+    controller.statuses['codex'] = {'state': 'IDLE', 'agent_type': 'codex', 'exists': True}
+    entered = threading.Event()
+    release = threading.Event()
+    sends = []
+
+    def slow_then_fast(_target, _text, *, timeout, idempotency_key, require_idle):
+        sends.append(idempotency_key)
+        if len(sends) == 1:
+            entered.set()
+            assert release.wait(5)
+            return {'status': 'SUBMIT_CONFIRMED', 'submission_id': 'sub-late'}
+        return {'status': 'SUBMIT_CONFIRMED', 'submission_id': 'sub-second'}
+
+    monkeypatch.setattr(tools, 'send_task', slow_then_fast)
+    first = tools.turn(action='start', target='codex', text='first', timeout=.05,
+                       request_key='fence-first')
+    assert entered.is_set()
+    assert first['status'] == 'TASK_SUBMIT_UNCERTAIN'
+    assert first['dispatched'] is None
+
+    controller.statuses['codex'] = [
+        {'state': 'IDLE', 'agent_type': 'codex', 'exists': True},
+        {'state': 'IDLE', 'agent_type': 'codex', 'exists': True},
+        {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True},
+    ]
+    second = tools.turn(action='start', target='codex', text='second', timeout=1,
+                        request_key='fence-second')
+    assert second['status'] == 'FAILED'
+    assert second['error'] == 'DIRECT_TARGET_DISPATCH_IN_PROGRESS'
+    assert second['dispatched'] is False and second['input_sent'] is False
+    assert second['retryable'] is True
+    assert len(sends) == 1  # second key typed nothing
+
+    release.set()
+    replay_first = None
+    for _ in range(200):
+        replay_first = tools.turn(action='start', target='codex', text='first',
+                                  timeout=.05, request_key='fence-first')
+        if replay_first['status'] == 'TASK_DISPATCHED':
+            break
+        time.sleep(.01)
+    assert replay_first['status'] == 'TASK_DISPATCHED', replay_first
+    assert replay_first['submission_id'] == 'sub-late'
+
+    retry_second = tools.turn(action='start', target='codex', text='second', timeout=1,
+                              request_key='fence-second')
+    assert retry_second['status'] == 'TASK_STARTED', retry_second
+    assert retry_second['submission_id'] == 'sub-second'
+    assert len(sends) == 2
