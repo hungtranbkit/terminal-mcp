@@ -12,6 +12,13 @@ mcp_app.py. The reasons are the whole point of the feature:
   inspect), ten read Git and source through repo_read.py, whose read-only
   guarantee is structural (see repo_tools.py). There is no send, no
   create, no delete, no queue mutation, no config write.
+* **Other nodes, read-only too.** The config-declared remote nodes
+  (`nodes.remote` in config.yaml) are registered exactly as the full
+  server registers them (node_boot.register_remote_nodes), but this
+  process's ControllerService builds every remote client through
+  observer_nodes.read_only_remote_client: an object with no write method
+  that can only send GET. A node whose token env var is not set to this
+  process is simply not registered and stays listed as `no_client`.
 * **Process surface.** A separate entry point means the publicly reachable
   process imports the terminal and repo services and nothing else -- no
   queue engine, no supervisor loops, no integration engine, no dashboard.
@@ -60,6 +67,9 @@ from .controller import ControllerService
 from .core import TerminalService
 from .logging_setup import RequestIdMiddleware, SecurityHeadersMiddleware, configure_logging
 from .node_client import LocalNodeClient
+from .node_boot import register_remote_nodes
+from .node_identity import LOCAL_NODE_ID_ENV, local_node_identity
+from .observer_nodes import read_only_remote_client
 from .node_registry import NodeRegistry
 from .observer_auth import (
     ObserverOAuthProvider,
@@ -100,7 +110,8 @@ OBSERVER_TOOL_NAMES = frozenset({
 })
 
 _INSTRUCTIONS = (
-    "READ-ONLY remote view of one developer machine. Nothing here can change anything: "
+    "READ-ONLY remote view of one developer's machines (the host this runs on plus the "
+    "worker nodes it is configured to reach). Nothing here can change anything: "
     "there is no way to send input to a session, start or stop anything, or write a file. "
     "To see what the agents on this host are doing right now, call terminal_list_sessions "
     "and then terminal_batch_inspect with the interesting session names -- one call, not a "
@@ -171,8 +182,9 @@ def build_observer_mcp(terminal: TerminalService, controller: ControllerService,
 
     @server.tool()
     def terminal_list_sessions() -> dict:
-        """Every tmux session on the host, with node metadata and whether
-        reading it is allowed. Start here: the names this returns are what
+        """Every tmux session on every reachable node, with node metadata
+        and whether reading it is allowed. Nodes that could not be asked
+        are listed separately, never silently dropped. Start here: the names this returns are what
         terminal_batch_inspect and the repo_* tools' `session=` argument
         take. Metadata only -- never pane content."""
         _refresh_local_heartbeat()
@@ -217,23 +229,91 @@ def build_observer_mcp(terminal: TerminalService, controller: ControllerService,
     return server
 
 
+def _warn_if_identity_differs_from_registry(registry: NodeRegistry, local_node_id: str) -> None:
+    """Name the likeliest misconfiguration at startup instead of at the
+    first empty listing: this process is the placeholder `local`, but the
+    shared registry already holds a NAMED local node -- the full server on
+    this host was given TERMINAL_MCP_LOCAL_NODE_ID and this service was not
+    (it is set per systemd unit, in a drop-in). Never fatal."""
+    if local_node_id != "local":
+        return
+    try:
+        named = sorted(node.id for node in registry.list()
+                       if node.id != "local" and (node.endpoint or "") == "local")
+    except Exception:  # noqa: BLE001 -- a diagnostic must never block startup
+        return
+    if named:
+        _log.warning(
+            "observer: this process has no %s and registers as 'local', but the shared "
+            "node registry already names this host's local node %s. Give this service the "
+            "same %s as the full server, or the observer will list no sessions.",
+            LOCAL_NODE_ID_ENV, ", ".join(named), LOCAL_NODE_ID_ENV)
+
+
 def _build_services() -> tuple[TerminalService, ControllerService, object]:
     from .repo_service import build_repo_service
 
     config = load_config()
-    terminal = TerminalService(config)
+    # The SAME identity the full server resolves (server_http.main), passed
+    # to both services. This process shares the persistent NodeRegistry with
+    # the full server; when the observer called itself `local` while the
+    # server was named (dell-linux, 2026-12-16), the server retired the
+    # `local` row as a legacy ghost, and the observer was left with a client
+    # for a node that no longer existed and none for the real one:
+    # terminal_list_sessions answered `sessions: []` with the host reported
+    # `no_client`, while `tmux ls` showed 18 sessions.
+    local_node_id, local_display_name = local_node_identity()
+    terminal = TerminalService(config, registry_node_id=local_node_id)
     # An EXPLICIT, persistent registry at the real default path -- never
     # build_default_controller's private temp fallback, which would make
     # the local node invisible to this process's own session routing.
     registry = NodeRegistry(overload_thresholds=config.nodes.overload_thresholds,
                             heartbeat_thresholds=config.nodes.heartbeat_thresholds)
+    _warn_if_identity_differs_from_registry(registry, local_node_id)
     workspace_root = (config.session_lifecycle.allowed_cwd_roots[0]
                       if config.session_lifecycle.allowed_cwd_roots else "/")
-    controller = ControllerService(registry, local_client=LocalNodeClient(terminal),
+    controller = ControllerService(registry, local_node_id=local_node_id,
+                                   local_display_name=local_display_name,
+                                   local_client=LocalNodeClient(terminal),
                                    local_workspace_root=workspace_root,
-                                   node_health_config=config.nodes.health)
+                                   node_health_config=config.nodes.health,
+                                   # Every remote client is read-only by
+                                   # construction -- see observer_nodes.
+                                   remote_client_factory=read_only_remote_client)
+    _register_remote_nodes_read_only(controller, config)
     repo = build_repo_service(terminal, controller)
     return terminal, controller, repo
+
+
+def _register_remote_nodes_read_only(controller: ControllerService, config) -> list[str]:
+    """The SAME config-declared nodes the full server registers, through
+    the SAME function, so the two processes can never disagree on which
+    nodes exist, which endpoint each lives at, or which entry is refused as
+    this host. The tokens come from the same env vars (each entry's
+    `token_env`); the observer's systemd unit loads them from the same
+    EnvironmentFile as terminal-mcp-http.service.
+
+    The credential ledger is consulted when it can be opened, so a node
+    whose token was rotated boots with its ACTIVE token here too; if it
+    cannot be opened the env vars are used as they are. Never fatal: a
+    node that cannot be registered is listed as `no_client`, exactly as
+    before this existed."""
+    connection_store = credentials = None
+    try:
+        from .connection_store import ConnectionStore
+        from .node_credentials import NodeCredentialStore
+        connection_store, credentials = ConnectionStore(), NodeCredentialStore()
+    except Exception:  # noqa: BLE001 -- the ledger only refines the env token
+        _log.warning("observer: credential ledger unavailable; remote nodes use their env tokens as set",
+                     exc_info=True)
+    try:
+        registered = register_remote_nodes(controller, config, connection_store=connection_store,
+                                           credentials=credentials)
+    except Exception:  # noqa: BLE001 -- remote nodes must never stop the local view
+        _log.exception("observer: could not register remote nodes; serving the local node only")
+        return []
+    _log.warning("observer: remote nodes reachable read-only: %s", ", ".join(registered) or "none")
+    return registered
 
 
 def _port() -> int:

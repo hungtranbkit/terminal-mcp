@@ -582,9 +582,24 @@ def test_detach_nonexistent_session_reports_not_found(tmp_path):
 
 # -- delete -----------------------------------------------------------------
 
+def _quiet_pane(service, name, timeout=10.0):
+    """#167 refuses a delete while a pane has an active child; a freshly
+    started bash runs .bashrc helpers for a moment. Wait until it is idle."""
+    import time as _time
+    from terminal_mcp import delete_confirmation as _dc
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        panes = service.tmux.list_pane_processes(name)
+        if panes and not any(_dc.active_child_processes(pid, cmd) for pid, cmd in panes):
+            return
+        _time.sleep(0.1)
+    raise AssertionError("pane never went quiet")
+
+
 def test_delete_requires_explicit_confirmation(tmp_path, tmux_session_factory):
     service = TerminalService(_lifecycle_config(tmp_path))
     name = tmux_session_factory("lifecycle-confirm-required")
+    _quiet_pane(service, name)
     result = service.terminal_delete_session(name, requested_by="tester@example")
     assert result["error"] == "CONFIRMATION_REQUIRED" and result["session"] == name
     assert "confirm" in result["next_action"]
@@ -602,7 +617,8 @@ def test_delete_refuses_attached_session(tmp_path, tmux_session_factory, monkeyp
     real = service.tmux.get_session(name)
     monkeypatch.setattr(service.tmux, "get_session", lambda target: replace(real, attached=True))
     result = service.terminal_delete_session(name, confirm=True)
-    assert result == {"error": "SESSION_ATTACHED", "session": name}
+    assert (result["error"], result["session"], result["deleted"]) == ("SESSION_ATTACHED", name, False)
+    assert result["receipt"]["tmux_kill"] == "not_attempted"
     monkeypatch.undo()
     assert service.tmux.get_session(name) is not None
 
@@ -616,7 +632,8 @@ def test_delete_refuses_live_pane_lease(tmp_path, tmux_session_factory, legacy):
            else service.resolve_identity(name).lease_key)
     assert service.leases.acquire(key, "test-owner", ttl_seconds=60)
     result = service.terminal_delete_session(name, confirm=True)
-    assert result == {"error": "SESSION_LEASED", "session": name}
+    assert (result["error"], result["session"], result["deleted"]) == ("SESSION_LEASED", name, False)
+    assert result["receipt"]["tmux_kill"] == "not_attempted"
     assert service.tmux.get_session(name) is not None
     service.leases.release(key, "test-owner")
 
@@ -642,8 +659,9 @@ def test_delete_terminates_exact_target_only(tmp_path, tmux_session_factory):
     service = TerminalService(config)
     victim = tmux_session_factory("lifecycle-victim")
     bystander = tmux_session_factory("lifecycle-bystander")
+    _quiet_pane(service, victim)
     result = service.terminal_delete_session(victim, confirm=True)
-    assert result["deleted"] is True
+    assert result["deleted"] is True, result
     assert service.tmux.get_session(victim) is None
     assert service.tmux.get_session(bystander) is not None
 
@@ -701,6 +719,7 @@ def test_delete_cleans_up_stale_binding_and_grant(tmp_path, owned_name, tmux_ses
     assert service.bindings.get("lifecycle-cleanup-binding") is not None
     assert service.grants.get(name).read_enabled is True
 
+    _quiet_pane(service, name)
     result = service.terminal_delete_session(name, confirm=True)
     assert result["deleted"] is True
     # Binding removed outright -- never left pointing at a vanished session.
@@ -722,6 +741,7 @@ def test_delete_disables_supervisor_watch_without_losing_history(tmp_path, owned
     supervisor.watch(session=name)
     assert store.get_watch(watch_key("session", name)) is not None
 
+    _quiet_pane(service, name)
     result = service.terminal_delete_session(name, confirm=True)
     assert result["deleted"] is True
     # Mirrors mcp_app.py/dashboard.py's own post-delete coordination call.

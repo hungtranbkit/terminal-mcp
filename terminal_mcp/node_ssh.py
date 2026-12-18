@@ -23,6 +23,10 @@ from .node_client import NodeClientError
 from .remote_connect import validate_hostname_or_ip, validate_node_id
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# Route diagnostics describe the network path, not the node's identity. A stored one is
+# only a snapshot: once the registered route answers with OpenSSH again, status() must
+# re-run the strict pinned verification instead of replaying the old error forever.
+ROUTE_ERROR_STATUSES = frozenset({"route_collision", "route_banner_mismatch", "route_unreachable"})
 
 
 class NodeSSHService:
@@ -199,6 +203,17 @@ class NodeSSHService:
                         "agent_preflight": result.get("status"),
                         "private_key_present": key_path.exists(),
                         "pinned_host_key": known_hosts.exists()}
+        if (result.get("status") == "ready" and profile.get("status") in ROUTE_ERROR_STATUSES
+                and profile.get("host_key_fingerprint") and key_path.exists() and known_hosts.exists()):
+            try:
+                agent_fingerprint = self._fingerprint(str(result.get("host_public_key") or ""))
+            except (ValueError, TypeError):
+                agent_fingerprint = None
+            # Only the same pinned identity may heal; verify() itself still enforces
+            # StrictHostKeyChecking against the pinned known_hosts plus nonce/user/hostname.
+            if agent_fingerprint == profile.get("host_key_fingerprint"):
+                self.verify(node_id)
+                profile = self._load_profile(profile_path)
         stored_status = profile.get("status")
         observed_status = stored_status or ("not_configured" if result.get("status") == "ready"
                                             else result.get("status", "unknown"))

@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from . import contract, endpoint_policy, fleet_audit, host_metrics
 
@@ -45,7 +45,7 @@ from .session_resource import (ContextPolicy, build_resource_block,
 from .config import NodeHealthConfig
 from .connection_manager import ConnectionManager
 from .lease import ResourceLockStore
-from .scheduler import PlacementResult, choose_node
+from .scheduler import PlacementResult, agent_disk_block_reason, choose_node
 from .ephemeral_state import ephemeral_state_dir
 
 if TYPE_CHECKING:
@@ -263,8 +263,16 @@ class ControllerService:
                 node_health_config: NodeHealthConfig | None = None,
                 node_health: NodeHealthService | None = None,
                 session_health: Any = None,
-                ownership: SessionOwnershipStore | None = None) -> None:
+                ownership: SessionOwnershipStore | None = None,
+                remote_client_factory: Callable[..., NodeClient] | None = None) -> None:
         self.registry = registry
+        # How every remote node's client is built. The default is the full
+        # RemoteNodeClient. The public read-only observer passes
+        # observer_nodes.read_only_remote_client instead, so no client this
+        # controller ever holds for a remote node can send input, create,
+        # kill or write -- the guarantee holds at construction, not by the
+        # observer remembering which controller methods it calls.
+        self._remote_client_factory = remote_client_factory or RemoteNodeClient
         self.local_client = local_client
         # Durable positive ownership (session_ownership.py): the routing
         # evidence that survives cache expiry, a failed listing and a
@@ -383,9 +391,22 @@ class ControllerService:
                                                allow_public_http=allow_public_http)
         self.registry.register(node_id, display_name=display_name, hostname=hostname, endpoint=endpoint,
                                auth_token_ref=f"node:{node_id}", max_sessions=max_sessions)
-        self._clients[node_id] = RemoteNodeClient(endpoint, token, timeout=timeout)
+        self._clients[node_id] = self._remote_client_factory(endpoint, token, timeout=timeout)
         self.node_health.set_policy(node_id, NodeHealthPolicy(
             self_heal_enabled=self_heal_enabled, self_heal_action=self_heal_action))
+
+    def node_repo_evidence(self, node_id: str, cwd: str) -> dict[str, Any] | None:
+        """Read-only repo evidence for ``cwd`` on ``node_id`` through that node's
+        own client (the same /v1/repo-evidence probe create_session uses).
+        None when the node has no client or cannot answer -- never a guess."""
+        client = self._clients.get(node_id)
+        if client is None:
+            return None
+        try:
+            result = client.repo_evidence(cwd)
+        except Exception:  # noqa: BLE001 -- unavailable evidence is None, not a value
+            return None
+        return result if isinstance(result, dict) else None
 
     def _note_transport_failure(self, node_id: str, client: Any, exc: NodeClientError) -> None:
         """Feed a routed operation's network failure into node health so the
@@ -619,7 +640,9 @@ class ControllerService:
             # Treat local as an alias only; never re-register a duplicate node.
             if node_id == LOCAL_NODE_ID and self.local_node_id != LOCAL_NODE_ID:
                 node_id = self.local_node_id
-            node = self.node_status(node_id)
+            node = (self.node_status(node_id) if deadline is None else self.node_status_bounded(
+                node_id, budget_seconds=min(RESOLVE_HEALTH_BUDGET_SECONDS,
+                                            RESOLVE_HEALTH_BUDGET_FRACTION * float(timeout_seconds))))
             if node is None:
                 return {"error": "NODE_NOT_FOUND", "node_id": node_id}
             # The controller has an in-process client for its own local node;
@@ -966,7 +989,12 @@ class ControllerService:
         if client is None:
             return {"error": "NODE_UNREACHABLE", "node_id": node_id,
                     "detail": "no client configured for this node"}
-        node = self.node_status(node_id)
+        remaining = float(timeout_seconds) - (time.monotonic() - started)
+        if remaining <= MIN_BOUNDED_NODE_PROBE_SECONDS:
+            return {"error": "STATUS_PROBE_TIMEOUT", "session": session, "node_id": node_id,
+                    "detail": "session resolution consumed status probe budget"}
+        node = self.node_status_bounded(node_id, budget_seconds=min(
+            RESOLVE_HEALTH_BUDGET_SECONDS, RESOLVE_HEALTH_BUDGET_FRACTION * remaining))
         if node is None or node.status != NODE_ONLINE:
             return {"error": "NODE_UNREACHABLE", "node_id": node_id,
                     "health_state": node.health_state if node else "UNKNOWN",
@@ -1043,9 +1071,13 @@ class ControllerService:
             return {"error": "TASK_LABEL_SYNC_FAILED", "detail": f"{type(exc).__name__}: {exc}"}
 
     def terminal_delete_session(self, name: str, *, confirm: bool = False,
-                                requested_by: str | None = None) -> dict[str, Any]:
+                                requested_by: str | None = None,
+                                confirm_token: str | None = None) -> dict[str, Any]:
+        if confirm_token is None:
+            return self._route(name, "delete", lambda client, bare: client.delete_session(
+                bare, confirm=confirm, requested_by=requested_by))
         return self._route(name, "delete", lambda client, bare: client.delete_session(
-            bare, confirm=confirm, requested_by=requested_by))
+            bare, confirm=False, requested_by=requested_by, confirm_token=confirm_token))
 
     def terminal_kill_session(self, name: str, confirm_name: str, *, requested_by: str | None = None) -> dict[str, Any]:
         return self._route(name, "kill", lambda client, bare: client.kill_session(
@@ -1857,6 +1889,10 @@ class ControllerService:
                 return {"error": "REQUIRED_TOOL_UNAVAILABLE", "node_id": node_id,
                         "missing": list(missing_tools),
                         "available": list(explicit_node.capabilities)}
+            disk_reason = agent_disk_block_reason(explicit_node, required_agent_type=agent_type)
+            if disk_reason:
+                return {"error": "NODE_DISK_CAPACITY_BLOCKED", "session": name,
+                        "node_id": node_id, "detail": disk_reason}
             explicit_placement = choose_node([explicit_node], required_agent_type=agent_type,
                                              required_platform=platform,
                                              required_capabilities=required_tools)
@@ -1891,6 +1927,17 @@ class ControllerService:
                         target_volume = client.repo_evidence(effective_cwd)
                 except Exception as exc:
                     reason = type(exc).__name__
+                    if isinstance(exc, NodeClientError) and getattr(exc, "http_status", None) is None:
+                        # A transport failure is a reachability fact, not a volume
+                        # answer: feed it to node health exactly like the create
+                        # call below does, so the next list_nodes agrees with what
+                        # this create just saw (2026-10-06 flapping regression).
+                        # HTTP-level answers (old agent 404, bad evidence) are the
+                        # agent responding and stay TARGET_VOLUME_UNVERIFIED.
+                        self._note_transport_failure(node_id, client, exc)
+                        if node != "auto":
+                            return {"error": "NODE_UNREACHABLE", "node_id": node_id, "detail": str(exc),
+                                    "stage": "target_volume_admission"}
             valid_probe = (
                 effective_cwd is not None
                 and isinstance(target_volume, dict)
@@ -2151,6 +2198,36 @@ class ControllerService:
         def call() -> Node:
             return self.node_health.evaluate(node, client)
         return call
+
+    def node_status_bounded(self, node_id: str, *, budget_seconds: float) -> Node | None:
+        """node_status that cannot spend more than `budget_seconds` on a probe.
+
+        When the owner's execution-health probe is due, node_status runs it
+        inline: a transport /v1/health plus an execution probe, each with its
+        own multi-second HTTP timeout. A bounded status read (start preflight,
+        wait slices) must not inherit that. The probe keeps running on a
+        daemon thread (holding the node-health lock, so no duplicate starts)
+        and persists its verdict for the next caller; this caller uses the
+        last-known state, the same rule list_nodes applies under a deadline.
+        """
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                box["node"] = self.node_status(node_id)
+            except Exception as exc:  # noqa: BLE001 -- last-known state answers instead
+                box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=run, daemon=True, name=f"node-health-{node_id}").start()
+        if done.wait(max(0.0, float(budget_seconds))) and "error" not in box:
+            return box["node"]
+        _LOGGER.debug("controller: owner health for %s not settled within %.2fs; using last-known state",
+                      node_id, budget_seconds)
+        node = self.registry.get(node_id)
+        return None if node is None else self.node_health._cached(node)
 
     def node_status(self, node_id: str) -> Node | None:
         node = self.registry.get(node_id)
