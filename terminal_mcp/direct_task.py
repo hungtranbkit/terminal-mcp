@@ -356,12 +356,20 @@ def pane_is_plain_shell(observed: dict[str, Any]) -> bool:
 
 def _error_hop(observed: dict[str, Any]) -> str:
     code = str(observed.get("error") or "").upper()
-    if code == "SESSION_NOT_FOUND" or observed.get("exists") is False:
-        return "session"
+    # Only authoritative absence is a session hop. ``exists=False`` riding on
+    # a transport/authority error (node unreachable, location unknown, probe
+    # timeout, authorization) proves nothing about the session: classifying
+    # it as session-gone would fail the task fast and could make a merely
+    # unobservable target look confirmed-dead. A bare ``exists=False`` with
+    # no error is the local core's own definite answer and still counts.
     if code == "STATUS_PROBE_TIMEOUT":
         return "controller->node"
     if any(word in code for word in _NODE_ERRORS):
         return "node"
+    if code in {"SESSION_NOT_FOUND", "SESSION_DELETED", "SESSION_RUNTIME_MISSING"}:
+        return "session"
+    if not code and observed.get("exists") is False:
+        return "session"
     return "controller"
 
 
@@ -381,6 +389,11 @@ class DirectTaskStore:
         # Issue #118: a task started by `action=start` may only ever be typed
         # through the atomic node-side idle guard; a refusal is terminal.
         ("require_idle", "INTEGER NOT NULL DEFAULT 0"),
+        # Rescope of #145: consecutive authoritative target-absence
+        # observations, kept separate from observe_failures (which counts
+        # every consecutive failure) so transport errors neither confirm
+        # target loss nor lose their own bounded-failure liveness.
+        ("target_gone_observations", "INTEGER NOT NULL DEFAULT 0"),
     )
 
     def __init__(self, path: str | Path | None = None) -> None:
@@ -620,6 +633,37 @@ def _nothing_sent(task: dict[str, Any]) -> bool:
     """True only when no input can have reached the agent for this task."""
     return (not task.get("dispatches") and task.get("input_sent_at") is None
             and task.get("receipt") in (None, RECEIPT_PERSISTED, RECEIPT_NOT_SENT))
+
+
+#: wait_reason for a target whose absence was confirmed before any dispatch.
+TARGET_GONE_BEFORE_DISPATCH = "TARGET_GONE_BEFORE_DISPATCH"
+
+
+def _target_gone_before_dispatch(task: dict[str, Any]) -> bool:
+    """Evidence-derived alternate-executor eligibility (rescope of #145).
+
+    True only for a terminal FAILED task whose bound target was confirmed
+    absent by repeated authoritative observations while the durable receipt
+    was still PERSISTED: zero dispatches and no input/submit/acceptance
+    timestamp, so no input can have reached the original target. This is a
+    signal about evidence, never permission by itself: a replacement is a
+    separate task (bounded recovery readmission where wired, otherwise an
+    authorized operator's new task with a new idempotency key) after its
+    own identity/scope/permission/toolchain/capacity checks. Dispatched or
+    ambiguous receipts and CANCELLED tasks are never eligible.
+    """
+    return (
+        task.get("state") == "FAILED"
+        and task.get("completed_at") is not None
+        and task.get("wait_reason") == TARGET_GONE_BEFORE_DISPATCH
+        and not task.get("dispatches")
+        and task.get("receipt") == RECEIPT_PERSISTED
+        and task.get("input_sent_at") is None
+        and task.get("submit_confirmed_at") is None
+        and task.get("accepted_at") is None
+        and task.get("last_error_hop") == "session"
+        and (task.get("target_gone_observations") or 0) >= MAX_OBSERVE_FAILURES // 4
+    )
 
 
 def _admin(what: str, where: str, how: str) -> dict[str, str]:
@@ -1001,6 +1045,32 @@ class DirectTaskSupervisor:
     def _view(self, task: dict[str, Any]) -> dict[str, Any]:
         state = task["state"]
         next_action = _NEXT_ACTIONS.get(state, "inspect")
+        recovery = self._recovery_view(task)
+        alternate_executor_eligible = _target_gone_before_dispatch(task)
+        readmitted = str(recovery.get("readmission") or "").startswith("ADMITTED:")
+        if alternate_executor_eligible and readmitted:
+            next_action = (
+                "Target absence was confirmed before any dispatch; this task was not "
+                "revived or replayed. A separate verified successor was admitted (see "
+                "recovery); follow that task and do not resend this one.")
+        elif alternate_executor_eligible:
+            next_action = (
+                "Target absence was confirmed before any dispatch; do not revive or replay "
+                "this task. Bounded recovery readmission, where wired, may admit a separate "
+                "verified successor; otherwise an authorized operator may verify a separate "
+                "executor's identity, scope, permissions, toolchain and capacity, then "
+                "create a separate task with a new idempotency key if approved.")
+        elif (state == "FAILED"
+              and task.get("last_error_hop") == "session"
+              and (task.get("target_gone_observations") or 0) >= MAX_OBSERVE_FAILURES // 4
+              and ((task.get("dispatches") or 0) > 0
+                   or task.get("receipt") in {
+                       RECEIPT_INPUT_SENT, RECEIPT_SUBMIT_CONFIRMED,
+                       RECEIPT_EXECUTION_ACCEPTED, RECEIPT_UNCERTAIN})):
+            next_action = (
+                "The target disappeared after dispatch; reconcile the durable receipt and "
+                "execution evidence with an operator. Do not replay or start a replacement "
+                "task.")
         if state == "DONE" and task.get("wait_reason") == "POST_COMPLETION_ADVISORY":
             next_action = ("task is complete; the Codex rate-limit model-switch menu still needs "
                            "owner attention. No model was selected automatically.")
@@ -1029,14 +1099,21 @@ class DirectTaskSupervisor:
             "continuations": task["continuations"],
             "max_continuations": task["max_continuations"],
             "dispatches": task["dispatches"],
+            "observe_failures": task.get("observe_failures") or 0,
+            "target_gone_observations": task.get("target_gone_observations") or 0,
             "recovery_attempts": task.get("recovery_attempts") or 0,
             "reason": task.get("reason"),
             "last_error": task.get("last_error"), "last_error_hop": task.get("last_error_hop"),
+            "alternate_executor_eligible": alternate_executor_eligible,
+            # Only an eligible task with no admitted successor still needs an
+            # operator decision; other states must not claim one is required.
+            "requires_operator_authorization": bool(
+                alternate_executor_eligible and not readmitted),
             "late_completion": bool(task.get("late_completion")),
             "created_at": task["created_at"], "updated_at": task["updated_at"],
             "completed_at": task["completed_at"],
             "next_action": next_action,
-            "recovery": self._recovery_view(task),
+            "recovery": recovery,
             "watcher": self.watcher_health(),
             "marker_format": "TMCP-DONE:<task_id> | TMCP-BLOCKED:<task_id> <reason>",
         }
@@ -1213,16 +1290,44 @@ class DirectTaskSupervisor:
                          f"observation, not resending: {reason}"))
 
     def _observe_failed(self, task: dict[str, Any], observed: dict[str, Any], now: float) -> dict[str, Any]:
+        # The status probe can take seconds; re-read so a dispatch claimed by
+        # another process sharing the store (receipt PERSISTED -> INPUT_SENT)
+        # or a terminal write in the meantime is never overwritten by a
+        # stale-snapshot failure, and eligibility is judged on fresh fields.
+        fresh = self.store.get(task["task_id"])
+        if fresh is not None:
+            if fresh["completed_at"] is not None:
+                return fresh
+            task = fresh
         hop = _error_hop(observed)
         failures = task["observe_failures"] + 1
+        # Confirmation requires consecutive authoritative absence: transport
+        # or authority failures reset this count (but still advance
+        # observe_failures toward their own bounded terminal), so one
+        # SESSION_NOT_FOUND after an outage cannot confirm target loss.
+        gone = (task.get("target_gone_observations") or 0) + 1 if hop == "session" else 0
         detail = observed.get("detail") or observed.get("reason") or ""
         error = _clip(f"{observed.get('error') or 'not observable'}: {detail}")
         backoff = min(MAX_OBSERVE_BACKOFF_SECONDS, LOOP_INTERVAL_SECONDS * (2 ** min(failures, 5)))
-        fields = {"observe_failures": failures, "last_error": error, "last_error_hop": hop,
+        fields = {"observe_failures": failures, "target_gone_observations": gone,
+                  "last_error": error, "last_error_hop": hop,
                   "reason": _clip(f"target not observable ({hop}): {error}"),
                   "next_observe_at": now + backoff}
         if hop == "session":
-            if failures >= MAX_OBSERVE_FAILURES // 4:
+            if gone >= MAX_OBSERVE_FAILURES // 4:
+                if (not task["dispatches"]
+                        and task.get("receipt") == RECEIPT_PERSISTED
+                        and task.get("input_sent_at") is None
+                        and task.get("submit_confirmed_at") is None
+                        and task.get("accepted_at") is None
+                        and task["state"] not in {"CANCELLED", "DONE"}):
+                    fields.update(
+                        wait_reason=TARGET_GONE_BEFORE_DISPATCH,
+                        reason=_clip(
+                            "TARGET_GONE_BEFORE_DISPATCH: authoritative bounded status "
+                            f"observations ({gone}) confirmed the bound target absent; "
+                            "no dispatch occurred and no replacement was started by this task"),
+                    )
                 return self.store.update(task["task_id"], **fields, state="FAILED", completed_at=now)
             return self.store.update(task["task_id"], **fields)
         since = task.get("unreachable_since") or now
@@ -1243,7 +1348,8 @@ class DirectTaskSupervisor:
             return self._observe_failed(task, observed, now)
         turn_state = str(observed.get("state") or "UNKNOWN").upper()
         self._record_context(task, observed)
-        base = {"observe_failures": 0, "last_turn_state": turn_state, "unreachable_since": None,
+        base = {"observe_failures": 0, "target_gone_observations": 0,
+                "last_turn_state": turn_state, "unreachable_since": None,
                 "next_observe_at": None}
         if task.get("last_error_hop"):
             base.update(last_error=None, last_error_hop=None)
