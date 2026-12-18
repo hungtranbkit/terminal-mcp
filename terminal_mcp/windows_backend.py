@@ -896,7 +896,8 @@ class WindowsSessionBackend:
 
     def new_session(self, name: str, cwd: str, command: str | None = None, *,
                     show_on_desktop: bool = False,
-                    extra_args: tuple[str, ...] = ()) -> tuple[bool, str | None]:
+                    extra_args: tuple[str, ...] = (),
+                    path_env: str | None = None) -> tuple[bool, str | None]:
         """The session's own process is ALWAYS the normal headless ConPTY
         child (`_spawn_headless`) -- exactly the same as every other
         session, visible-requested or not. `show_on_desktop=True` does

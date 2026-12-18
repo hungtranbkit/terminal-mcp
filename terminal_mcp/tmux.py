@@ -216,7 +216,8 @@ class TmuxClient:
 
     def new_session(self, name: str, cwd: str, command: str | None = None, *,
                     show_on_desktop: bool = False,
-                    extra_args: tuple[str, ...] = ()) -> tuple[bool, str | None]:
+                    extra_args: tuple[str, ...] = (),
+                    path_env: str | None = None) -> tuple[bool, str | None]:
         """Create ONE new detached session -- `-d` (never attaches this
         process itself to it) and `-c cwd` (the session's starting working
         directory, already resolved/allowlist-checked by the caller --
@@ -243,6 +244,10 @@ class TmuxClient:
         `command` is None -- there is nothing to pass flags to when the
         session is just a plain shell."""
         args = ["new-session", "-d", "-s", name, "-c", cwd]
+        if path_env is not None:
+            # Scoped to the opt-in trusted-task launch gate only; ordinary
+            # sessions keep the inherited PATH exactly as before.
+            args += ["-e", "PATH=" + path_env]
         if command:
             args.append(command)
             args.extend(extra_args)
