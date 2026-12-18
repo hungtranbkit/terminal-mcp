@@ -24,9 +24,10 @@ automatically, because the target may have accepted the first submission.
 
 Explicit completion is either a client call (``supervise_complete``) or a
 marker line printed by the target: ``TMCP-DONE:<task_id>`` or
-``TMCP-BLOCKED:<task_id> <reason>``. The instruction text sent to an agent
-deliberately never contains the contiguous marker, so a prompt echoed in the
-pane can never complete its own task.
+``TMCP-BLOCKED:<task_id> <reason>`` (spaces/tabs after the colon are
+accepted). The instruction text sent to an agent deliberately never contains
+the contiguous marker, so a prompt echoed in the pane can never complete its
+own task.
 
 This is direct-session orchestration only. It creates no queue rows and does
 not depend on the retired queue. Prompts are stored here (they must survive a
@@ -178,7 +179,9 @@ def continuation_prompt(task_id: str, number: int, limit: int) -> str:
 def find_marker(output: str, task_id: str) -> tuple[str, str] | None:
     """Latest explicit outcome marker for ``task_id`` in ``output``."""
     pattern = re.compile(
-        _MARKER_PREFIX + r"TMCP-(DONE|BLOCKED):" + re.escape(task_id)
+        # Agents often print "TMCP-DONE: <id>" (a space after the colon, as
+        # in prose); that is still the explicit marker for this exact id.
+        _MARKER_PREFIX + r"TMCP-(DONE|BLOCKED):[ \t]*" + re.escape(task_id)
         + r"(?![0-9A-Za-z_])[ \t:\-–—]*(.*)$", re.MULTILINE)
     text = output or ""
     found = None

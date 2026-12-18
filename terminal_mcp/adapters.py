@@ -381,10 +381,28 @@ def codex_folder_trust_prompt(lines: list[str]) -> bool:
     """Recognize Codex's folder trust modal even when its composer remains visible."""
     # Like other modal detectors, limit evidence to the current pane bottom:
     # scrollback can retain a completed first-run prompt after it was answered.
-    text = "\n".join(line.strip() for line in lines if line.strip())
-    text = "\n".join(text.splitlines()[-12:]).casefold()
-    return ("folder settings can run code automatically" in text
-            and "trust and continue" in text and "quit" in text)
+    # Codex hard-wraps the modal to the pane width ("... Folder settings" /
+    # "can run code automatically" at 120 columns), so phrases are matched on
+    # the collapsed text, never per row. Detection only: nothing here (or in
+    # any caller of this predicate) answers the modal or registers trust.
+    rows = [line.strip() for line in lines if line.strip()][-12:]
+    text = " ".join(" ".join(rows).split()).casefold()
+    return ("trust and continue" in text
+            and re.search(r"\bquit\b", text) is not None
+            and ("folder settings can run code automatically" in text
+                 or "trust this folder?" in text))
+
+
+def codex_update_menu(lines: list[str]) -> bool:
+    """Codex startup "Update available" menu at the current pane bottom.
+
+    Detection only: a waiting verdict here never selects Update now (or any
+    other option); it keeps sends/Enter-recovery from answering the menu.
+    """
+    rows = [line.strip() for line in lines if line.strip()][-12:]
+    text = " ".join(" ".join(rows).split()).casefold()
+    return ("update available" in text and "1. update now" in text
+            and "2. skip" in text and "esc skip" in text)
 
 
 _WAITING_PATTERNS = tuple(
@@ -578,7 +596,8 @@ class CodexAdapter(AgentAdapter):
     def identify_target_state(self, lines: list[str]) -> str:
         if tool_permission_prompt(lines):
             return TARGET_WAITING
-        if (codex_folder_trust_prompt(lines) or codex_pending_question(lines)
+        if (codex_folder_trust_prompt(lines) or codex_update_menu(lines)
+                or codex_pending_question(lines)
                 or codex_model_choice_prompt(lines)):
             return TARGET_WAITING
         tail = _tail(lines, 6)
@@ -591,7 +610,11 @@ class CodexAdapter(AgentAdapter):
         return TARGET_UNKNOWN
 
     def can_submit_now(self, lines: list[str]) -> bool:
-        return (not codex_pending_question(lines)
+        # A trust/update modal must never receive the Enter that submits a
+        # task: that keypress would answer the modal instead.
+        return (not codex_folder_trust_prompt(lines)
+                and not codex_update_menu(lines)
+                and not codex_pending_question(lines)
                 and not codex_model_choice_prompt(lines)
                 and not _match_any(_WORKING_PATTERNS, _tail(lines, 6)))
 
@@ -634,7 +657,10 @@ class CodexAdapter(AgentAdapter):
         return not _shows_genuine_progress(before, after)
 
     def safe_recovery_allowed(self, lines: list[str]) -> bool:
-        return (not codex_pending_question(lines)
+        # Enter-only recovery would answer a live trust/update modal.
+        return (not codex_folder_trust_prompt(lines)
+                and not codex_update_menu(lines)
+                and not codex_pending_question(lines)
                 and not codex_model_choice_prompt(lines)
                 and not _match_any(_WORKING_PATTERNS, _tail(lines, 6)))
 
