@@ -799,3 +799,18 @@ def test_disk_recovery_shell_requires_structured_identity():
     healthy.controller.local_node_id = "macbook"
     assert CompactTerminalTools._first_dispatch_disk_reason(
         healthy, "binding:fixture", {"agent_type": "codex"}) is None
+    # Production shape for a BARE binding name: _status resolves it to
+    # target_type="binding" and terminal_status_bound carries no node_id.
+    # It must get the same local fallback, not a permanent disk block.
+    bare = {"target": "fixture", "target_type": "binding",
+            "agent_type": "codex", "state": "IDLE"}
+    assert "node_id" not in bare
+    assert CompactTerminalTools._first_dispatch_disk_reason(
+        healthy, "fixture", bare) is None
+    full = _NS(controller=_NS(
+        local_node_id="macbook",
+        registry={"macbook": _NS(
+            status="online", disk_used_bytes=225_449_357_312,
+            disk_free_bytes=11_579_457_536)}))
+    assert CompactTerminalTools._first_dispatch_disk_reason(
+        full, "fixture", bare) is not None

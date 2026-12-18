@@ -784,10 +784,16 @@ class CompactTerminalTools:
                     and agent_of(observed) not in {"codex", "claude"}):
                 return None
             node_id = observed.get("node_id")
-            if not node_id and str(target or "").strip().startswith("binding:"):
+            if not node_id and (
+                    str(target or "").strip().startswith("binding:")
+                    or observed.get("target_type") == "binding"):
                 # Bindings are local-node-scoped and their status payload
                 # carries no node_id; the local registry row is the
-                # authoritative capacity evidence for that target.
+                # authoritative capacity evidence for that target. A bare
+                # binding name resolves to target_type="binding" in
+                # _status, so it must get the same local fallback as the
+                # literal binding: spelling -- otherwise it is permanently
+                # disk-blocked despite a healthy local node.
                 node_id = getattr(self.controller, "local_node_id", None)
             registry = getattr(self.controller, "registry", None)
             if not isinstance(node_id, str) or not node_id or registry is None:
