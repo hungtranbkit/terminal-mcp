@@ -689,3 +689,102 @@ def test_post_submit_verification_exception_keeps_confirmed_start_unverified(rig
     assert result["execution_state"] == "UNVERIFIED"
     assert result["error"] == "EXECUTION_UNVERIFIED"
     assert len(controller.send_calls) == 1
+
+
+def test_direct_start_owner_hint_never_bypasses_implicit_binding(rig):
+    """Review P1: a bare name matching a binding is pinned to that binding
+    instance (_resolve). The owner hint must not rewrite it to node/target,
+    even when a unique ACTIVE owner exists on another node."""
+    from types import SimpleNamespace
+
+    tools, terminal, controller = rig
+    terminal.bindings["codex"] = "pinned-codex"
+    terminal.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True,
+                            "agent_type": "codex", "enter_count": 1,
+                            "submission_id": "sub-bound"}
+    controller.statuses["pinned-codex"] = [
+        {"state": "IDLE", "agent_type": "codex", "exists": True},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True},
+    ]
+    # Trap: the hinted node would also accept the start if the pin were bypassed.
+    controller.statuses["hp-linux/codex"] = [
+        {"state": "IDLE", "agent_type": "codex", "exists": True},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True},
+    ]
+    controller.ownership = SimpleNamespace(owners=lambda _session: [
+        SimpleNamespace(state="ACTIVE", node_id="hp-linux")])
+
+    result = start(tools)
+
+    assert result["status"] == "TASK_STARTED"
+    assert result["submission_id"] == "sub-bound"
+    assert len(terminal.send_calls) == 1
+    assert terminal.send_calls[0][0] == "codex"  # binding name, pinned instance
+    assert controller.send_calls == []  # never sent to hp-linux/codex
+
+
+def test_deadline_not_started_receipt_retries_same_key_exactly_once(rig, monkeypatch):
+    """Review P1: DIRECT_START_DEADLINE_EXCEEDED says retry with the same
+    key, so the receipt must be reclaimable (PREFLIGHT/retryable), and the
+    retry must dispatch exactly once."""
+    tools, _, controller = rig
+    clock = [0.0]
+    tools.monotonic = lambda: clock[0]
+    tools.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    original_read = tools._bounded_read
+    probes = []
+
+    def probe_past_deadline(_key, read, _seconds, **_kwargs):
+        probes.append(1)
+        if len(probes) == 1:
+            result = read()  # IDLE codex
+            clock[0] = 2.0  # deadline (timeout=1) already exceeded
+            return result
+        return original_read(_key, read, _seconds, **_kwargs)
+
+    monkeypatch.setattr(tools, "_bounded_read", probe_past_deadline)
+    first = start(tools)
+    assert first["error"] == "DIRECT_START_DEADLINE_EXCEEDED"
+    assert first["dispatch_state"] == "NOT_STARTED"
+    assert first["retryable"] is True and first["phase"] == "PREFLIGHT"
+    assert first["input_sent"] is False and first["dispatched"] is False
+    assert controller.send_calls == []
+
+    # Nothing was sent, so the target is still IDLE for the retry.
+    controller.statuses["codex"] = [
+        {"state": "IDLE", "agent_type": "codex", "exists": True},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True},
+    ]
+    retry = start(tools)
+    assert retry["status"] == "TASK_STARTED", retry
+    assert len(controller.send_calls) == 1
+    replay = start(tools)
+    assert replay == retry
+    assert len(controller.send_calls) == 1
+
+
+def test_capacity_not_started_receipt_retries_same_key_exactly_once(rig):
+    """Review P1: DIRECT_SUBMIT_CAPACITY is NOT_STARTED (nothing attempted),
+    so its receipt must likewise be reclaimable by a same-key retry."""
+    from concurrent.futures import Future
+
+    tools, _, controller = rig
+    tools._dispatches = {f"busy-{i}": Future() for i in range(32)}
+    first = start(tools)
+    assert first["error"] == "DIRECT_SUBMIT_CAPACITY"
+    assert first["dispatch_state"] == "NOT_STARTED"
+    assert first["retryable"] is True and first["phase"] == "PREFLIGHT"
+    assert first["input_sent"] is False and first["dispatched"] is False
+    assert controller.send_calls == []
+
+    tools._dispatches.clear()
+    controller.statuses["codex"] = [
+        {"state": "IDLE", "agent_type": "codex", "exists": True},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True},
+    ]
+    retry = start(tools)
+    assert retry["status"] == "TASK_STARTED", retry
+    assert len(controller.send_calls) == 1
+    replay = start(tools)
+    assert replay == retry
+    assert len(controller.send_calls) == 1

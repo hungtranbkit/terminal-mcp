@@ -1557,6 +1557,15 @@ class CompactTerminalTools:
         """
         if "/" in target or target.startswith(("binding:", "session:")):
             return target
+        # A bare name that matches a binding is a pinned binding instance
+        # (see _resolve), not a session name: hinting it to node/target
+        # would bypass the pin and could send to a different machine.
+        try:
+            kind, _ = self._resolve(target)
+        except Exception:  # noqa: BLE001 -- a hint must never break dispatch
+            return target
+        if kind == "binding":
+            return target
         ownership = getattr(self.controller, "ownership", None)
         if ownership is None or not hasattr(ownership, "owners"):
             return target
@@ -1829,9 +1838,15 @@ class CompactTerminalTools:
                                "task_state": before.get("state", "UNKNOWN")})
             remaining = deadline - self.monotonic()
             if remaining <= 0:
+                # Nothing was attempted, so this receipt must be reclaimable
+                # by a same-key retry exactly like a preflight error:
+                # phase PREFLIGHT + retryable + input_sent False is what
+                # decide() accepts. Without it the retry the next_action
+                # promises would return this FAILED receipt forever.
                 return finish({**base, "status": "FAILED",
                                "error": "DIRECT_START_DEADLINE_EXCEEDED",
                                "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
                                "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
                                "next_action": "Nothing was sent. Retry with the same idempotency key."})
             send_attempted["value"] = True
@@ -1853,8 +1868,12 @@ class CompactTerminalTools:
                                "task_state": "SUBMIT_UNVERIFIED",
                                "next_action": "Inspect the durable guarded-send receipt; do not retry or retype."})
             if dispatch_state == "NOT_STARTED":
+                # Same reclaimable-receipt contract as the deadline branch
+                # above: the dispatch never started, so a same-key retry
+                # must be able to re-run (decide() requires these fields).
                 return finish({**base, "status": "FAILED", "error": sent.get("error"),
                                "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
                                "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
                                "next_action": "Nothing was sent. Retry with the same idempotency key."})
             base = {**base, "send": sent, "submission_id": sent.get("submission_id")}
