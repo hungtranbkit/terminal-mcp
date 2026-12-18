@@ -234,3 +234,21 @@ def test_service_health_file_reports_queue(tmp_path):
     WorkerService(tmp_path, launch=lambda *a: None).tick()
     health = json.loads((tmp_path / 'worker-service.json').read_text())
     assert health['pid'] == os.getpid() and health['launched'] and health['max_parallel'] == 2
+
+
+def test_defaults_are_off_unit_dispatch_and_no_sandbox(tmp_path):
+    # The rescope must stay inert until the operator opts in explicitly:
+    # no service dispatch, no worktree sandbox, headless itself disabled.
+    from terminal_mcp.headless import HeadlessManager
+    manager = HeadlessManager(None, tmp_path / "state")
+    assert manager.enabled is False
+    assert manager.dispatch == "unit" and manager.sandbox is False
+    # An unrecognised dispatch value falls back to the pre-existing unit path,
+    # never to the pull-worker service.
+    assert HeadlessManager(None, tmp_path / "s2", dispatch="bogus").dispatch == "unit"
+    row = manager.store.prepare("hd-def", str(tmp_path), "codex", "p", "def")
+    assert row["dispatch"] == "unit" and row["sandbox"] is None
+    # A default (unit) READY row is never picked up by the worker service.
+    calls = []
+    WorkerService(manager.store.root, launch=lambda root, task_id: calls.append(task_id)).tick()
+    assert calls == []
