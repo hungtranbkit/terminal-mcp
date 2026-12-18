@@ -45,7 +45,7 @@ from .session_resource import (ContextPolicy, build_resource_block,
 from .config import NodeHealthConfig
 from .connection_manager import ConnectionManager
 from .lease import ResourceLockStore
-from .scheduler import PlacementResult, choose_node
+from .scheduler import PlacementResult, agent_disk_block_reason, choose_node
 from .ephemeral_state import ephemeral_state_dir
 
 if TYPE_CHECKING:
@@ -1889,6 +1889,10 @@ class ControllerService:
                 return {"error": "REQUIRED_TOOL_UNAVAILABLE", "node_id": node_id,
                         "missing": list(missing_tools),
                         "available": list(explicit_node.capabilities)}
+            disk_reason = agent_disk_block_reason(explicit_node, required_agent_type=agent_type)
+            if disk_reason:
+                return {"error": "NODE_DISK_CAPACITY_BLOCKED", "session": name,
+                        "node_id": node_id, "detail": disk_reason}
             explicit_placement = choose_node([explicit_node], required_agent_type=agent_type,
                                              required_platform=platform,
                                              required_capabilities=required_tools)
