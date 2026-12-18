@@ -6059,6 +6059,7 @@ NODES_ADMIN_HTML = """<!doctype html>
     button.icon-btn:hover { background:#233252 }
     main { flex:1; min-height:0; overflow:auto; padding:18px 24px 24px }
     #cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:14px }
+    .nc-ssh { border:1px solid var(--line); border-radius:10px; padding:10px; margin:10px 0; }
     .node-card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; cursor:pointer; transition:border-color .15s }
     .node-card:hover { border-color:var(--accent) }
     .node-card.selected { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) }
@@ -6080,6 +6081,8 @@ NODES_ADMIN_HTML = """<!doctype html>
     .meter > div { height:100%; background:var(--accent) }
     .meter.warn > div { background:var(--amber) } .meter.danger > div { background:var(--red) }
     .nc-foot { margin-top:10px; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--muted) }
+    .card-ssh { display:inline-block; margin-top:10px; padding:5px 11px; border:1px solid var(--accent); border-radius:6px; color:var(--text); text-decoration:none }
+    .card-ssh:hover, .card-ssh:focus-visible { background:#233252 }
     .empty { text-align:center; color:var(--muted); padding:48px 8px }
     #detail { margin-top:20px; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px }
     #detail[hidden] { display:none }
@@ -6570,6 +6573,10 @@ NODES_ADMIN_HTML = """<!doctype html>
       return parts.join(' · ');
     }
 
+    function sshTerminalUrl(nodeId) {
+      return '/dashboard/terminal?' + new URLSearchParams({ transport: 'ssh', node_id: nodeId });
+    }
+
     function nodeCardHtml(node) {
       const capBadge = node.capacity_status || 'unknown';
       const draining = node.draining ? '<span class="badge draining">draining</span>' : '';
@@ -6605,6 +6612,8 @@ NODES_ADMIN_HTML = """<!doctype html>
             <span>${node.tmux_session_count ?? 0} session${(node.tmux_session_count ?? 0) === 1 ? '' : 's'}</span>
             <span>heartbeat: ${heartbeatAge(node.last_heartbeat_at)}</span>
           </div>
+          ${node.endpoint === 'local' || node.id === 'local' ? '' :
+            `<a class="card-ssh" href="${sshTerminalUrl(node.id)}" target="_blank" rel="noopener">SSH Web</a>`}
           ${(node.overload_reasons && node.overload_reasons.length) ? `<div class="d-sessions-error" style="margin-top:8px">${node.overload_reasons.join('; ')}</div>` : ''}
         </div>`;
     }
@@ -6614,7 +6623,10 @@ NODES_ADMIN_HTML = """<!doctype html>
       if (!nodesCache.length) { container.innerHTML = '<div class="empty">Chưa có node nào đăng ký.</div>'; return; }
       container.innerHTML = nodesCache.map(nodeCardHtml).join('');
       container.querySelectorAll('.node-card').forEach((card) => {
-        card.addEventListener('click', () => { selectedNodeId = card.dataset.nodeId; renderCards(); loadDetail(selectedNodeId); });
+        card.addEventListener('click', (event) => {
+          if (event.target.closest('.card-ssh')) return;
+          selectedNodeId = card.dataset.nodeId; renderCards(); loadDetail(selectedNodeId);
+        });
       });
     }
 
@@ -6640,6 +6652,16 @@ NODES_ADMIN_HTML = """<!doctype html>
           </div>
         </div>
         <div class="d-msg" id="detailMsg"></div>
+        <section class="nc-ssh" aria-label="Quản lý SSH">
+          <div><b>SSH</b> <span id="nodeSshStatus" class="muted">Đang đọc trạng thái…</span></div>
+          <div id="nodeSshProfile" class="muted" style="font-size:12px;margin:4px 0"></div>
+          <div class="d-actions">
+            <button id="nodeSshSetup" type="button">Thiết lập SSH</button>
+            <button id="nodeSshVerify" type="button">Kiểm tra</button>
+            <button id="nodeSshOpen" type="button" disabled>Mở terminal</button>
+            <button id="nodeSshRevoke" type="button">Thu hồi key</button>
+          </div>
+        </section>
         <table>
           <thead><tr><th>Session</th><th>Node</th><th>Windows</th><th>Đã đính kèm</th></tr></thead>
           <tbody>
@@ -6649,6 +6671,40 @@ NODES_ADMIN_HTML = """<!doctype html>
         </table>
         <div id="nodeTransports"></div>`;
       renderOnboardingSection(nodeId);
+      const sshStatusEl = document.getElementById('nodeSshStatus');
+      const sshProfileEl = document.getElementById('nodeSshProfile');
+      const sshOpenEl = document.getElementById('nodeSshOpen');
+      async function refreshNodeSsh() {
+        const r = await api('/dashboard/api/nodes/' + encodeURIComponent(nodeId) + '/ssh');
+        const ssh = r.data || {};
+        sshStatusEl.textContent = ssh.status || ssh.error || 'UNKNOWN';
+        sshProfileEl.textContent = [ssh.username && ('user ' + ssh.username), ssh.address, ssh.port && ('port ' + ssh.port),
+          ssh.host_key_fingerprint, ssh.error || ssh.detail].filter(Boolean).join(' · ');
+        sshOpenEl.disabled = !(ssh.verified || ssh.connect_available);
+        sshOpenEl.title = (ssh.verified || ssh.connect_available) ? 'Mở SSH terminal an toàn; kết nối sẽ xác minh lại host key' : 'Cần xác minh SSH thành công trước';
+      }
+      async function sshAction(operation) {
+        sshStatusEl.textContent = operation === 'setup' ? 'Đang thiết lập…' : 'Đang kiểm tra…';
+        const r = await api('/dashboard/api/nodes/' + encodeURIComponent(nodeId) + '/ssh/' + operation, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+        });
+        const ssh = r.data || {};
+        sshStatusEl.textContent = ssh.status || ssh.error || ('HTTP ' + r.status);
+        sshProfileEl.textContent = [ssh.username && ('user ' + ssh.username), ssh.address, ssh.port && ('port ' + ssh.port),
+          ssh.host_key_fingerprint, ssh.error || ssh.reason || ssh.detail].filter(Boolean).join(' · ');
+        sshOpenEl.disabled = !(ssh.verified || ssh.connect_available || ssh.status === 'verified');
+        await refreshNodeSsh();
+      }
+      document.getElementById('nodeSshSetup').addEventListener('click', () => sshAction('setup'));
+      document.getElementById('nodeSshVerify').addEventListener('click', () => sshAction('verify'));
+      document.getElementById('nodeSshRevoke').addEventListener('click', async () => {
+        if (!window.confirm('Thu hồi đúng public key do Terminal MCP quản lý trên node này?')) return;
+        await sshAction('revoke');
+      });
+      sshOpenEl.addEventListener('click', () => {
+        if (!sshOpenEl.disabled) window.open(sshTerminalUrl(nodeId), '_blank', 'noopener');
+      });
+      refreshNodeSsh();
       document.getElementById('refreshDetailBtn').addEventListener('click', () => loadDetail(nodeId));
       const repairButton = document.getElementById('repairPairBtn');
       if (repairButton) repairButton.addEventListener('click', async () => {
@@ -12724,6 +12780,19 @@ WEBTERM_HTML = """<!doctype html>
     #banner.error { background:rgba(255,107,107,.15); color:var(--err) }
     #banner button { margin-left:10px; background:transparent; border:1px solid currentColor; border-radius:6px; color:inherit; padding:2px 8px; cursor:pointer; font:inherit; font-size:11px }
     #fontRow { display:flex; gap:2px }
+    #mobileInput { display:none; flex:0 0 auto; background:var(--panel); border-top:1px solid var(--line);
+      padding:6px 10px max(6px,env(safe-area-inset-bottom)); max-height:48vh; overflow-y:auto }
+    #mobileDraft, #mobileCopyFallback { width:100%; min-width:0; border:1px solid var(--line); border-radius:6px;
+      background:var(--bg); color:var(--text); font:16px/1.3 var(--mono); padding:7px; resize:vertical }
+    #mobileActions { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px }
+    #mobileActions button { min-height:44px; min-width:44px }
+    #mobileSend { background:#245c41; border-color:var(--green) }
+    #mobileStatus { font-size:11px; color:var(--muted); margin-top:4px; overflow-wrap:anywhere }
+    #mobileCopyFallback[hidden] { display:none }
+    @media (max-width:768px), (pointer:coarse) {
+      #mobileInput { display:block; max-height:48%; }
+      html, body { height:var(--webterm-viewport-height,100dvh) }
+    }
   </style>
 </head>
 <body>
@@ -12742,11 +12811,29 @@ WEBTERM_HTML = """<!doctype html>
   </header>
   <div id="banner"></div>
   <div id="termWrap"><div id="termHost"></div></div>
+  <section id="mobileInput" aria-label="Nhập lệnh terminal">
+    <textarea id="mobileDraft" rows="2" aria-label="Nhập hoặc dán lệnh" placeholder="Nhập hoặc dán lệnh SSH…" data-pty-input disabled
+      autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+    <div id="mobileActions">
+      <button class="hdr-btn" id="mobilePaste" type="button" data-pty-input disabled>Dán</button>
+      <button class="hdr-btn" id="mobileSendText" type="button" data-pty-input disabled title="Gửi nội dung, không nhấn Enter">Gửi</button>
+      <button class="hdr-btn" id="mobileSend" type="button" data-pty-input disabled title="Gửi nội dung rồi nhấn Enter">Gửi + Enter</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="interrupt" disabled>Ctrl+C</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="tab" disabled>Tab</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="up" aria-label="Mũi tên lên" disabled>↑</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="down" aria-label="Mũi tên xuống" disabled>↓</button>
+      <button class="hdr-btn" id="mobileCopy" type="button">Sao chép</button>
+    </div>
+    <div id="mobileStatus" role="status">Chờ kết nối. Dán lệnh vào ô, sau đó bấm Gửi + Enter để thực thi.</div>
+    <textarea id="mobileCopyFallback" rows="2" aria-label="Nội dung terminal để sao chép" readonly hidden></textarea>
+  </section>
   <script src="/dashboard/assets/xterm.js"></script>
   <script src="/dashboard/assets/xterm-addon-fit.js"></script>
   <script>
     const params = new URLSearchParams(location.search);
-    const sessionName = params.get('session') || '';
+    const sshMode = params.get('transport') === 'ssh';
+    const sshNodeId = params.get('node_id') || '';
+    const sessionName = sshMode ? `SSH ${sshNodeId}` : (params.get('session') || '');
     let takeover = params.get('takeover') === '1';
     document.getElementById('sessName').textContent = sessionName || '(thiếu tên session)';
 
@@ -12755,6 +12842,12 @@ WEBTERM_HTML = """<!doctype html>
     const attachPillEl = document.getElementById('attachPill');
     const bannerEl = document.getElementById('banner');
     const takeoverBtnEl = document.getElementById('takeoverBtn');
+    if (sshMode) {
+      takeoverBtnEl.hidden = true;
+      const backLink = document.querySelector('header a.back');
+      backLink.href = '/dashboard/nodes';
+      backLink.textContent = '← Danh sách node';
+    }
     const WS_PATH = '/dashboard/ws/terminal';
 
     const FONT_KEY = 'terminal-mcp:webterm-font-size';
@@ -12802,9 +12895,9 @@ WEBTERM_HTML = """<!doctype html>
     document.getElementById('fontMinusBtn').onclick = () => applyFontSize(fontSize - 1);
     document.getElementById('fontPlusBtn').onclick = () => applyFontSize(fontSize + 1);
 
-    if (!sessionName) {
+    if (!sessionName || (sshMode && !sshNodeId)) {
       connPillEl.textContent = '● lỗi'; connPillEl.className = 'pill err';
-      bannerEl.textContent = 'Thiếu tham số ?session=<tên session>.';
+      bannerEl.textContent = sshMode ? 'Thiếu node_id SSH.' : 'Thiếu tham số ?session=<tên session>.';
       bannerEl.className = 'show error';
       term.write('\\r\\n\\x1b[31mThiếu tham số session.\\x1b[0m\\r\\n');
       throw new Error('missing session param');
@@ -12814,12 +12907,170 @@ WEBTERM_HTML = """<!doctype html>
     let closedByUser = false;
     let reconnectAttempt = 0;
     let reconnectTimer = null;
-    let readonlyMode = false;
+    let readonlyMode = true;
+    let inputReady = false;
+    let inputAck = false;
+    let nextInputId = 0;
+    let pendingInput = null;
+    let uncertainInput = false;
     const textEncoder = new TextEncoder();
+    const mobileDraft = document.getElementById('mobileDraft');
+    const mobileStatus = document.getElementById('mobileStatus');
+    const mobileSend = document.getElementById('mobileSend');
+    const mobileSendText = document.getElementById('mobileSendText');
+    const mobileCopyFallback = document.getElementById('mobileCopyFallback');
+    const inputControls = document.querySelectorAll('[data-pty-input]');
+    const INPUT_FRAME_LIMIT = 65536; // Same as webterm.MAX_INPUT_FRAME_BYTES.
+
+    function canSendInput() {
+      return inputReady && !readonlyMode && ws && ws.readyState === WebSocket.OPEN;
+    }
+
+    const uncertainMessage = 'Một phần lệnh có thể đã đến terminal. Bản nháp được giữ lại. Kiểm tra terminal trước khi gửi lại.';
+
+    function updateInputControls() {
+      const enabled = !!canSendInput();
+      term.options.disableStdin = !enabled;
+      inputControls.forEach(control => { control.disabled = !enabled || !!pendingInput; });
+      mobileSend.disabled = !enabled || !inputAck || !!pendingInput;
+      mobileSendText.disabled = mobileSend.disabled;
+    }
+
+    function finishInput(message, uncertain) {
+      clearTimeout(pendingInput.timer);
+      pendingInput = null;
+      uncertainInput = uncertain;
+      updateInputControls();
+      mobileStatus.textContent = message;
+    }
+
+    function setInputReady(ready) {
+      inputReady = ready;
+      if (!ready && pendingInput) finishInput(uncertainMessage, true);
+      updateInputControls();
+      if (uncertainInput || pendingInput) return;
+      mobileStatus.textContent = !canSendInput()
+        ? 'Chưa kết nối hoặc chỉ có quyền xem. Không thể gửi lệnh.'
+        : inputAck
+          ? 'Dán vào ô rồi bấm Gửi + Enter để chạy, hoặc Gửi để chỉ nhập. Enter trong ô chỉ xuống dòng.'
+          : 'Kết nối này chưa hỗ trợ xác nhận gửi bản nháp.';
+    }
+
+    function sendInput(data) {
+      if (!canSendInput()) return false;
+      const bytes = textEncoder.encode(data);
+      if (bytes.length > INPUT_FRAME_LIMIT) {
+        mobileStatus.textContent = 'Lệnh quá dài (tối đa 64 KiB). Hãy chia nhỏ.';
+        return false;
+      }
+      try { ws.send(bytes); return true; }
+      catch (error) {
+        mobileStatus.textContent = 'Không gửi được lệnh. Kiểm tra kết nối.';
+        return false;
+      }
+    }
+
+    // Bracketed-paste end marker must never come from the draft itself: it would end the
+    // paste early and let the remainder run as typed keystrokes.
+    const PASTE_START = '\\x1b[200~', PASTE_END = '\\x1b[201~';
+    function draftPayload(draft, withEnter) {
+      const command = draft.replace(/\\r\\n|\\n|\\r/g, '\\r');
+      if (withEnter) return command.endsWith('\\r') ? command : command + '\\r';
+      const body = command.replace(/\\r+$/, '');
+      if (!body.includes('\\r')) return body;
+      // Multiline without Enter: only safe as a bracketed paste the running program asked
+      // for; otherwise every embedded newline would execute a line.
+      if (!term.modes.bracketedPasteMode) return null;
+      return PASTE_START + body.split('\\x1b[201~').join('') + PASTE_END;
+    }
+
+    function submitDraft(withEnter) {
+      if (!canSendInput() || !inputAck || pendingInput) return;
+      const socket = ws;
+      const draft = mobileDraft.value;
+      const data = draftPayload(draft, withEnter);
+      if (data === '') return;  // Gửi on an empty or newline-only draft sends nothing.
+      if (data === null) {
+        mobileStatus.textContent = 'Nội dung nhiều dòng: chương trình này không hỗ trợ dán an toàn. Dùng Gửi + Enter, hoặc gửi từng dòng.';
+        return;
+      }
+      const size = textEncoder.encode(data).length;
+      if (size > INPUT_FRAME_LIMIT) {
+        mobileStatus.textContent = 'Lệnh quá dài (tối đa 64 KiB). Hãy chia nhỏ.';
+        return;
+      }
+      if (uncertainInput && !confirm(uncertainMessage + ' Bạn vẫn muốn gửi?')) return;
+      const id = ++nextInputId;
+      try { socket.send(JSON.stringify({ type: 'input', id, data })); }
+      catch (error) {
+        mobileStatus.textContent = uncertainInput ? uncertainMessage : 'Không gửi được lệnh. Bản nháp được giữ lại.';
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (ws !== socket || pendingInput?.id !== id) return;
+        setInputReady(false);
+        socket.close();
+      }, 5000);
+      pendingInput = { id, size, draft, timer };
+      updateInputControls();
+      mobileStatus.textContent = 'Đang chờ terminal xác nhận đã nhận dữ liệu…';
+    }
+    mobileSend.onclick = () => submitDraft(true);
+    mobileSendText.onclick = () => submitDraft(false);
+
+    document.getElementById('mobilePaste').onclick = async () => {
+      if (!canSendInput() || pendingInput) return;
+      const socket = ws;
+      const original = mobileDraft.value;
+      const start = mobileDraft.selectionStart, end = mobileDraft.selectionEnd;
+      try {
+        const value = await navigator.clipboard.readText();
+        if (ws !== socket || !canSendInput() || pendingInput || mobileDraft.value !== original ||
+            mobileDraft.selectionStart !== start || mobileDraft.selectionEnd !== end) return;
+        mobileDraft.setRangeText(value, start, end, 'end');
+        mobileStatus.textContent = 'Đã dán vào ô. Chưa gửi lệnh.';
+      } catch (error) {
+        if (ws !== socket || !canSendInput() || pendingInput) return;
+        mobileDraft.focus();
+        mobileStatus.textContent = 'Nhấn giữ trong ô nhập để chọn Dán bằng bàn phím iPhone.';
+      }
+    };
+
+    const mobileKeys = { interrupt:'\\x03', tab:'\\t', up:'\\x1b[A', down:'\\x1b[B' };
+    document.querySelectorAll('[data-mobile-key]').forEach(button => {
+      button.onclick = () => sendInput(mobileKeys[button.dataset.mobileKey]);
+    });
+
+    document.getElementById('mobileCopy').onclick = async () => {
+      let output = term.getSelection();
+      if (!output) {
+        const buffer = term.buffer.active;
+        const lines = [];
+        for (let row = 0; row < term.rows; row++) {
+          const line = buffer.getLine(buffer.viewportY + row);
+          if (line) lines.push(line.translateToString(true));
+        }
+        output = lines.join('\\n');
+      }
+      if (!output) { mobileStatus.textContent = 'Chưa có nội dung để sao chép.'; return; }
+      try {
+        await navigator.clipboard.writeText(output);
+        mobileCopyFallback.hidden = true;
+        mobileCopyFallback.value = '';
+        mobileStatus.textContent = 'Đã sao chép nội dung terminal.';
+      } catch (error) {
+        mobileCopyFallback.value = output;
+        mobileCopyFallback.hidden = false;
+        mobileCopyFallback.focus();
+        mobileCopyFallback.select();
+        mobileStatus.textContent = 'Nhấn giữ nội dung bên dưới để sao chép.';
+      }
+    };
+    setInputReady(false);
 
     function wsUrl() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const q = new URLSearchParams({ session: sessionName });
+      const q = sshMode ? new URLSearchParams({ transport: 'ssh', node_id: sshNodeId }) : new URLSearchParams({ session: sessionName });
       if (takeover) q.set('takeover', '1');
       return `${proto}//${location.host}${WS_PATH}?${q.toString()}`;
     }
@@ -12845,33 +13096,69 @@ WEBTERM_HTML = """<!doctype html>
       reconnectTimer = setTimeout(connect, delayMs);
     }
 
-    function connect() {
+    let checkingSsh = false;
+    async function connect() {
       clearTimeout(reconnectTimer);
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      inputAck = false;
+      setInputReady(false);
+      if (sshMode) {
+        if (checkingSsh || closedByUser) return;
+        checkingSsh = true;
+        try {
+          const response = await fetch('/dashboard/api/nodes/' + encodeURIComponent(sshNodeId) + '/ssh', { cache: 'no-store' });
+          if (response.redirected || response.status === 401 || response.status === 403) {
+            throw new Error('Hãy đăng nhập lại dashboard và kiểm tra quyền truy cập.');
+          }
+          if (!response.ok) throw new Error('Không đọc được trạng thái SSH (HTTP ' + response.status + ').');
+          const ssh = await response.json();
+          if (!(ssh.verified || ssh.connect_available)) {
+            const reasons = {
+              not_configured: 'Mở chi tiết node và chọn Thiết lập SSH.',
+              needs_admin: 'Node cần quản trị viên hoàn tất thiết lập OpenSSH.',
+              route_collision: 'Đường kết nối đang trỏ tới dịch vụ SSH khác.',
+              host_key_mismatch: 'Khóa máy chủ SSH khác với khóa đã xác minh.',
+              offline: 'Node đang offline.',
+            };
+            throw new Error(reasons[ssh.status] || ('Kiểm tra SSH trong chi tiết node (' + (ssh.status || 'unknown') + ').'));
+          }
+        } catch (error) {
+          connPillEl.textContent = '● SSH chưa sẵn sàng'; connPillEl.className = 'pill err';
+          setBanner(error.message, 'error');
+          return;
+        } finally {
+          checkingSsh = false;
+        }
+        if (closedByUser) return;
+      }
       connPillEl.textContent = '● đang kết nối…'; connPillEl.className = 'pill';
-      ws = new WebSocket(wsUrl());
-      ws.binaryType = 'arraybuffer';
+      const socket = new WebSocket(wsUrl());
+      ws = socket;
+      socket.binaryType = 'arraybuffer';
 
-      ws.onopen = () => {
+      socket.onopen = () => {
+        if (ws !== socket) return;
         reconnectAttempt = 0;
         setBanner('', '');
         sendResize();
       };
 
-      ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (ws !== socket) return;
         if (typeof event.data === 'string') {
           let payload = null;
           try { payload = JSON.parse(event.data); } catch (error) { return; }
           if (!payload || typeof payload !== 'object') return;
           if (payload.type === 'ready') {
-            readonlyMode = !!payload.readonly;
+            readonlyMode = payload.readonly !== false;
+            inputAck = payload.input_ack === true;
+            setInputReady(!closedByUser && socket.readyState === WebSocket.OPEN);
             connPillEl.textContent = '● LIVE'; connPillEl.className = 'pill on';
             modePillEl.style.display = '';
             if (readonlyMode) {
               modePillEl.textContent = '👁 Chỉ xem'; modePillEl.className = 'pill warn';
-              term.options.disableStdin = true;
             } else {
               modePillEl.textContent = '⌨ Có thể gõ'; modePillEl.className = 'pill on';
-              term.options.disableStdin = false;
             }
             if (typeof payload.attached === 'boolean') {
               attachPillEl.style.display = '';
@@ -12879,7 +13166,19 @@ WEBTERM_HTML = """<!doctype html>
               attachPillEl.className = payload.attached ? 'pill warn' : 'pill';
               takeoverBtnEl.style.display = (payload.attached && !readonlyMode && !takeover) ? '' : 'none';
             }
+          } else if (payload.type === 'input_ack' && pendingInput?.id === payload.id && canSendInput()) {
+            if (payload.complete === true && payload.forwarded === pendingInput.size) {
+              if (mobileDraft.value === pendingInput.draft) mobileDraft.value = '';
+              finishInput('PTY đã nhận toàn bộ dữ liệu. Chưa xác nhận lệnh đã chạy.', false);
+            } else if (payload.complete === false && payload.forwarded === 0) {
+              finishInput('PTY chưa nhận dữ liệu. Bản nháp được giữ lại.', uncertainInput);
+            } else {
+              inputReady = false;
+              finishInput(uncertainMessage, true);
+              socket.close();
+            }
           } else if (payload.type === 'closed') {
+            setInputReady(false);
             setBanner('Phiên attach đã kết thúc (tiến trình tmux thoát hoặc session bị đóng).', 'error');
           }
           return;
@@ -12887,7 +13186,9 @@ WEBTERM_HTML = """<!doctype html>
         term.write(new Uint8Array(event.data));
       };
 
-      ws.onclose = (event) => {
+      socket.onclose = (event) => {
+        if (ws !== socket) return;
+        setInputReady(false);
         if (closedByUser) return;
         if (event.code >= 4400 && event.code < 4500) {
           // Server-side refusal (auth/permission/not-found) -- never a
@@ -12903,17 +13204,15 @@ WEBTERM_HTML = """<!doctype html>
         }
         scheduleReconnect();
       };
-      ws.onerror = () => { /* onclose always follows; handled there */ };
+      socket.onerror = () => { if (ws === socket) setInputReady(false); /* onclose handles reconnect */ };
     }
 
-    term.onData((data) => {
-      if (readonlyMode) return;
-      ws && ws.readyState === WebSocket.OPEN && ws.send(textEncoder.encode(data));
-    });
+    term.onData((data) => { sendInput(data); });
 
     takeoverBtnEl.onclick = () => {
       if (!confirm('Chiếm quyền sẽ ngắt kết nối của client khác đang gắn vào session này (không mất dữ liệu, chỉ ngắt kết nối xem). Tiếp tục?')) return;
       takeover = true;
+      setInputReady(false);
       closedByUser = true;
       if (ws) ws.close();
       closedByUser = false;
@@ -12937,7 +13236,19 @@ WEBTERM_HTML = """<!doctype html>
       });
     }
     window.addEventListener('resize', requestFit);
-    if (window.visualViewport) window.visualViewport.addEventListener('resize', requestFit);
+    if (window.visualViewport) {
+      const syncViewport = () => {
+        const v = window.visualViewport;
+        if (window.matchMedia('(max-width:768px), (pointer:coarse)').matches && Math.abs(v.scale - 1) < 0.01) {
+          document.documentElement.style.setProperty('--webterm-viewport-height', Math.floor(v.height) + 'px');
+        } else {
+          document.documentElement.style.removeProperty('--webterm-viewport-height');
+        }
+        requestFit();
+      };
+      window.visualViewport.addEventListener('resize', syncViewport);
+      syncViewport();
+    }
     new ResizeObserver(requestFit).observe(document.getElementById('termWrap'));
 
     document.addEventListener('visibilitychange', () => {
@@ -13618,6 +13929,11 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         # server_http.py's real main() always passes an explicit,
         # persistent ConnectionStore instead of relying on this fallback.
         connection_store = ConnectionStore(ephemeral_db_path("connections", "connections.db"))
+    from .node_ssh import NodeSSHService
+    node_ssh_service = getattr(server, "node_ssh_service", None)
+    if node_ssh_service is None:
+        node_ssh_service = NodeSSHService(controller, connection_store.path.parent / "node-ssh", audit=terminal.audit)
+        server.node_ssh_service = node_ssh_service
     if projects is None:
         projects = getattr(queue, "projects", None)
     if agents is None:
@@ -14921,6 +15237,57 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
                        "counts": {}}
         payload["expanded_tail_lines"] = EXPANDED_TAIL_LINES
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/session-cleanup-preview", methods=["GET"], include_in_schema=False)
+    async def dashboard_session_cleanup_preview(request: Request) -> JSONResponse:
+        blocked, _identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        reconciler = getattr(server, "session_reconciler", None)
+        if reconciler is None:
+            return JSONResponse({"error": "SESSION_LIFECYCLE_UNAVAILABLE"}, status_code=503)
+        try:
+            report = await anyio.to_thread.run_sync(reconciler.inspect)
+            rows = report.get("sessions", [])
+            capacity = []
+            for node in controller.list_nodes():
+                node_id = node.id
+                node_rows = [row for row in rows if row.get("node_id") == node_id and row.get("session") != "*"]
+                count = node.tmux_session_count
+                limit = node.max_sessions
+                capacity.append({"node_id": node_id, "node_name": node.display_name, "status": node.status,
+                                 "capacity_status": node.capacity_status, "sessions": count,
+                                 "max_sessions": limit,
+                                 "available": max(0, limit - count) if isinstance(limit, int)
+                                 and isinstance(count, int) else None,
+                                 "cleanup_candidates": sum(row.get("action") == "close" for row in node_rows),
+                                 "idle": sum(row.get("pane_state") == "IDLE" for row in node_rows),
+                                 "blocked": sum(row.get("lifecycle_state") == "BLOCKED" for row in node_rows),
+                                 "protected": sum(row.get("classification") == "PROTECTED" for row in node_rows)})
+            return JSONResponse({**report, "capacity_by_node": capacity},
+                                headers={"Cache-Control": "no-store"})
+        except Exception as exc:  # noqa: BLE001 -- preserve preview as an explicit error
+            return JSONResponse({"error": "SESSION_CLEANUP_PREVIEW_FAILED",
+                                 "detail": f"{type(exc).__name__}: {exc}"}, status_code=503)
+
+    @server.custom_route("/dashboard/api/session-cleanup-safe", methods=["POST"], include_in_schema=False)
+    async def dashboard_session_cleanup_safe(request: Request) -> JSONResponse:
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        if _role(identity) not in ("operator", "owner"):
+            return JSONResponse({"error": "OPERATOR_REQUIRED"}, status_code=403)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            return JSONResponse({"error": "CONFIRMATION_REQUIRED"}, status_code=400)
+        reconciler = getattr(server, "session_reconciler", None)
+        if reconciler is None:
+            return JSONResponse({"error": "SESSION_LIFECYCLE_UNAVAILABLE"}, status_code=503)
+        result = await anyio.to_thread.run_sync(lambda: reconciler.run(dry_run=False))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @server.custom_route("/dashboard/ai-usage", methods=["GET"], include_in_schema=False)
     async def dashboard_ai_usage_page(request: Request) -> HTMLResponse | JSONResponse:
@@ -18014,6 +18381,40 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         if not _origin_allowed(websocket):
             await websocket.close(code=4403)
             return
+        if websocket.query_params.get("transport") == "ssh":
+            blocked, _identity = _mutation_guard(websocket)
+            if blocked is not None or not terminal.config.permissions.terminal_input:
+                await websocket.close(code=4403)
+                return
+            node_id = websocket.query_params.get("node_id", "")
+            try:
+                verified = await anyio.to_thread.run_sync(lambda: node_ssh_service.verify(node_id))
+                if verified.get("status") != "verified":
+                    await websocket.close(code=4404, reason=str(verified.get("status") or "ssh_not_ready")[:100])
+                    return
+                argv = node_ssh_service.connect_argv(node_id)
+            except (ValueError, OSError):
+                await websocket.close(code=4404)
+                return
+            from .webterm import SshWebTerminalProcess
+            await websocket.accept()
+            try:
+                proc = await anyio.to_thread.run_sync(lambda: SshWebTerminalProcess(argv, readonly=False))
+            except OSError:
+                await websocket.send_json({"type": "closed", "reason": "ssh_client_unavailable"})
+                await websocket.close()
+                return
+            terminal.audit.record(action="node_ssh_terminal_open", session=None, node_id=node_id,
+                                  result="OPENED", source_transport="dashboard")
+            try:
+                await websocket.send_json({"type": "ready", "session": "managed-ssh-terminal",
+                                           "readonly": False, "input_ack": True})
+                await pump_websocket(websocket, proc)
+            finally:
+                await anyio.to_thread.run_sync(proc.close)
+                terminal.audit.record(action="node_ssh_terminal_close", session=None, node_id=node_id,
+                                      result="DETACHED", source_transport="dashboard")
+            return
         session = websocket.query_params.get("session", "")
         takeover_requested = websocket.query_params.get("takeover") == "1"
         if not valid_session_name(session):
@@ -18078,7 +18479,7 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         )
         try:
             await websocket.send_json({"type": "ready", "session": session, "readonly": not input_enabled,
-                                       "attached": access.get("attached", False)})
+                                       "attached": access.get("attached", False), "input_ack": True})
             await pump_websocket(websocket, proc)
         finally:
             await anyio.to_thread.run_sync(proc.close)
@@ -18197,6 +18598,54 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
             return {"nodes": [_node_to_dict(n) for n in nodes], "controller_endpoints": endpoints}
 
         result = await anyio.to_thread.run_sync(_compute)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/nodes/{node_id}/ssh", methods=["GET"], include_in_schema=False)
+    async def node_ssh_status(request: Request) -> JSONResponse:
+        blocked, _identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        node_id = request.path_params.get("node_id", "")
+        try:
+            from .remote_connect import validate_node_id
+            validate_node_id(node_id)
+        except ValueError:
+            return JSONResponse({"status": "error", "error": "INVALID_NODE_ID"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        result = await anyio.to_thread.run_sync(lambda: node_ssh_service.status(node_id))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/nodes/{node_id}/ssh/{operation}", methods=["POST"], include_in_schema=False)
+    async def node_ssh_mutation(request: Request) -> JSONResponse:
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        node_id, operation = request.path_params.get("node_id", ""), request.path_params.get("operation", "")
+        try:
+            from .remote_connect import validate_node_id
+            validate_node_id(node_id)
+        except ValueError:
+            return JSONResponse({"status": "error", "error": "INVALID_NODE_ID"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        if operation not in {"setup", "verify", "revoke"}:
+            return JSONResponse({"status": "error", "error": "INVALID_OPERATION"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        # Profile fields always come from the registered node and authenticated
+        # node operation. Request bodies cannot override host/user/key/command.
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"status": "error", "error": "INVALID_REQUEST"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        if body not in ({}, None):
+            return JSONResponse({"status": "error", "error": "INVALID_REQUEST"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        result = await anyio.to_thread.run_sync(lambda: getattr(node_ssh_service, operation)(node_id))
+        terminal.audit.record(action=f"node_ssh_{operation}", session=None,
+                              result=str(result.get("status") or "UNKNOWN"),
+                              reason=str(result.get("error") or result.get("reason") or "")[:200] or None,
+                              source_transport="dashboard", actor=getattr(identity, "subject", None),
+                              node_id=node_id)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @server.custom_route("/dashboard/api/node", methods=["GET"], include_in_schema=False)
@@ -18746,12 +19195,22 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         except ValueError:
             return JSONResponse({"error": "INVALID_REQUEST"}, status_code=400)
 
+        from .node_registry import valid_nonnegative_integer
+        raw_count = body.get("tmux_session_count")
+        if not valid_nonnegative_integer(raw_count):
+            return JSONResponse({"error": "INVALID_CAPACITY_EVIDENCE",
+                                 "field": "tmux_session_count"}, status_code=422)
+        metrics_raw = body.get("metrics") or {}
+        for field in ("disk_total_bytes", "disk_used_bytes", "disk_free_bytes"):
+            value = metrics_raw.get(field)
+            if value is not None and not valid_nonnegative_integer(value):
+                return JSONResponse({"error": "INVALID_CAPACITY_EVIDENCE", "field": field}, status_code=422)
+
         def _compute() -> dict:
             from .host_metrics import NodeMetrics
-            metrics_raw = body.get("metrics") or {}
             metrics = NodeMetrics(**{k: metrics_raw.get(k) for k in NodeMetrics.__dataclass_fields__})
             node = controller.receive_remote_heartbeat(
-                node_id, metrics=metrics, tmux_session_count=int(body.get("tmux_session_count") or 0),
+                node_id, metrics=metrics, tmux_session_count=raw_count,
                 agent_counts=dict(body.get("agent_counts") or {}),
                 agent_types=tuple(body.get("agent_types") or ()),
                 agent_version=body.get("agent_version"), labels=tuple(body.get("labels") or ()),

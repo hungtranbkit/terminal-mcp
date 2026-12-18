@@ -30,6 +30,32 @@ Security posture, and how it differs from the dashboard's cookie session:
 * Authorization codes are single use: `exchange_authorization_code`
   deletes the row it just consumed, so a replayed code is an invalid_grant
   rather than a second token.
+* The login page shows WHERE the code will go, not just who claims to
+  be asking. A client's `client_name` is self-declared at registration,
+  so any caller can register as "Claude" pointing at its own callback;
+  the page therefore prints the redirect origin, the full redirect URI
+  and the client_id next to the name, and warns that the name can be
+  spoofed. The origin is the one thing the registrant cannot fake --
+  it is where the browser will actually deliver the code.
+* A duplicate login-form submit (browser/password-manager resubmission
+  seconds after a successful login) replays the SAME continue page for a
+  few minutes instead of landing on the expired-request page. It mints no
+  second code: the replayed page carries the original single-use
+  code, still PKCE-bound and client-authenticated at the token endpoint.
+  The replay is bound to the account that logged in: the resubmitted
+  form must re-authenticate as that same subject (the duplicate submit
+  carries the username/password fields, so this costs the legitimate
+  browser nothing). The pending request id alone -- which whoever
+  started the flow necessarily knows -- never yields the code.
+* A successful login answers 200 with a continue page (meta refresh plus
+  a visible link to the client's callback) rather than a bare 303.
+  Observed in the wild: some browsers/webviews simply do not follow a
+  cross-origin 303 answering a form POST -- the code was minted, the
+  user clicked again, and the token exchange never arrived. A link the
+  user can see and tap is a navigation no form-action policy can eat.
+  The code therefore sits in an HTML body instead of a Location header;
+  the page is no-store, the global Referrer-Policy is no-referrer, and
+  the URL is escaped before it is interpolated.
 * Refresh rotates. `exchange_refresh_token` revokes the presented token
   and issues a new pair, so a stolen refresh token stops working the
   moment the legitimate client next refreshes.
@@ -39,12 +65,16 @@ Security posture, and how it differs from the dashboard's cookie session:
 
 Dynamic client registration is ENABLED, because a hosted client registers
 itself and there is no operator step where a client_id could be pasted in.
-That is not the hole it sounds like: registering a client gets you nothing
-at all until a human passes the password login above.
+Registering a client gets you nothing at all until a human passes the
+password login above, but it is still bounded -- a per-hour rate limit
+and a hard cap on stored clients (oldest tokenless registrations are
+pruned first) -- so the endpoint cannot be used to grow the database
+without limit or to churn registrations unthrottled.
 """
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -64,13 +94,14 @@ from mcp.server.auth.provider import (
     AuthorizationParams,
     AuthorizeError,
     RefreshToken,
+    RegistrationError,
     TokenError,
     construct_redirect_uri,
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, RedirectResponse
+from starlette.responses import HTMLResponse
 
 from .webauth import WebAuthStore
 
@@ -91,6 +122,21 @@ ACCESS_TOKEN_TTL_SECONDS = 3600
 REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 AUTHORIZATION_CODE_TTL_SECONDS = 300
 PENDING_AUTHORIZATION_TTL_SECONDS = 600
+# How long a duplicate login submit may replay the original redirect.
+# Matches the authorization code's own lifetime: after that the code in
+# the redirect is dead anyway, so replaying it would help nobody.
+LOGIN_REPLAY_TTL_SECONDS = AUTHORIZATION_CODE_TTL_SECONDS
+_LOGIN_REPLAY_MAX_ENTRIES = 128
+
+# Bounds on dynamic client registration. A legitimate hosted client
+# registers once per connect setup, so both numbers are far above real
+# use; they exist so an unauthenticated caller cannot grow the clients
+# table without limit. At the cap, the oldest registrations holding no
+# live token (and no in-flight authorization) are pruned to make room;
+# registration is refused only when every stored client is in use.
+MAX_REGISTERED_CLIENTS = 256
+REGISTRATION_RATE_LIMIT = 30
+REGISTRATION_RATE_WINDOW_SECONDS = 3600
 
 _TOKEN_BYTES = 32
 
@@ -220,6 +266,40 @@ class ObserverOAuthStore:
         except Exception:  # noqa: BLE001 -- a row this process can no longer parse is a row it must not trust
             _log.warning("observer-oauth: dropping unparseable client record %r", client_id)
             return None
+
+    def client_counts(self, *, created_since: float) -> tuple[int, int]:
+        """(total stored clients, clients created at/after `created_since`).
+
+        The registration bounds in `register_client` read both numbers
+        in one pass."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS total,"
+                " COALESCE(SUM(created_at >= ?), 0) AS recent FROM clients",
+                (created_since,),
+            ).fetchone()
+        return int(row["total"]), int(row["recent"])
+
+    def prune_idle_clients(self, limit: int) -> int:
+        """Delete up to `limit` oldest clients that hold no live token
+        and have no in-flight authorization. Returns how many went.
+        A client with a live grant is never pruned: evicting it would
+        silently break that grant's refresh."""
+        if limit <= 0:
+            return 0
+        now = time.time()
+        with self._connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM clients WHERE client_id IN ("
+                " SELECT client_id FROM clients"
+                " WHERE client_id NOT IN"
+                "   (SELECT client_id FROM tokens WHERE expires_at >= ?)"
+                " AND client_id NOT IN (SELECT client_id FROM pending)"
+                " AND client_id NOT IN (SELECT client_id FROM codes)"
+                " ORDER BY created_at ASC LIMIT ?)",
+                (int(now), limit),
+            )
+            return cursor.rowcount or 0
 
     # -- pending authorizations -------------------------------------------
 
@@ -370,10 +450,14 @@ class ObserverOAuthProvider:
     mismatch should fail loudly at call time in a test rather than be
     silently accepted by a base class."""
 
-    def __init__(self, store: ObserverOAuthStore, *, public_base_url: str) -> None:
+    def __init__(self, store: ObserverOAuthStore, *, public_base_url: str,
+                 max_registered_clients: int = MAX_REGISTERED_CLIENTS,
+                 registration_rate_limit: int = REGISTRATION_RATE_LIMIT) -> None:
         self.store = store
         # No trailing slash, so every f-string below composes one URL shape.
         self.public_base_url = public_base_url.rstrip("/")
+        self.max_registered_clients = max_registered_clients
+        self.registration_rate_limit = registration_rate_limit
 
     # -- clients ----------------------------------------------------------
 
@@ -381,6 +465,41 @@ class ObserverOAuthProvider:
         return self.store.get_client(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        """Dynamic registration, bounded. The SDK mints a fresh
+        client_id per call, so every call is a new stored row unless
+        refused here. RFC 7591 has no rate-limit error code; the SDK
+        maps RegistrationError to a 400 either way, so the description
+        carries the real reason."""
+        for redirect_uri in client_info.redirect_uris or []:
+            problem = _redirect_uri_problem(str(redirect_uri))
+            if problem is not None:
+                _log.warning("observer-oauth: rejected registration with "
+                             "unsafe redirect_uri (%s)", problem)
+                raise RegistrationError(
+                    error="invalid_redirect_uri",
+                    error_description=f"redirect_uri rejected: {problem}",
+                )
+        if self.store.get_client(client_info.client_id) is None:
+            total, recent = self.store.client_counts(
+                created_since=time.time() - REGISTRATION_RATE_WINDOW_SECONDS)
+            if recent >= self.registration_rate_limit:
+                _log.warning("observer-oauth: registration rate limit hit "
+                             "(%s in the last hour)", recent)
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description="client registration rate limit exceeded; try again later",
+                )
+            if total >= self.max_registered_clients:
+                pruned = self.store.prune_idle_clients(
+                    total - self.max_registered_clients + 1)
+                if total - pruned >= self.max_registered_clients:
+                    _log.warning("observer-oauth: client cap %s reached and "
+                                 "no idle client could be pruned",
+                                 self.max_registered_clients)
+                    raise RegistrationError(
+                        error="invalid_client_metadata",
+                        error_description="client registration limit reached",
+                    )
         self.store.put_client(client_info)
         _log.info("observer-oauth: registered client %s (%s)",
                   client_info.client_id, client_info.client_name or "unnamed")
@@ -542,6 +661,10 @@ _PAGE_STYLE = """
   .grant { margin:0 0 18px; padding:10px 12px; border-radius:8px; background:rgba(91,140,255,.10);
            border:1px solid rgba(91,140,255,.35); color:var(--muted); font-size:13px }
   .grant b { color:var(--text) }
+  .dest { margin:0 0 18px; padding:10px 12px; border-radius:8px; background:rgba(255,193,7,.08);
+          border:1px solid rgba(255,193,7,.4); color:var(--muted); font-size:13px; word-break:break-all }
+  .dest b { color:var(--text) }
+  .dest .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px }
   label { display:block; font-size:13px; color:var(--muted); margin:14px 0 6px }
   input[type=text], input[type=password] {
     width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--line); background:#0f1730;
@@ -550,13 +673,17 @@ _PAGE_STYLE = """
   button { width:100%; margin-top:20px; padding:11px; border-radius:8px; border:none; background:var(--accent);
            color:#fff; font-size:15px; font-weight:600; cursor:pointer }
   button:hover { filter:brightness(1.08) }
+  a.continue { display:block; width:100%; margin-top:20px; padding:11px; border-radius:8px;
+               background:var(--accent); color:#fff; font-size:15px; font-weight:600;
+               text-align:center; text-decoration:none }
+  a.continue:hover { filter:brightness(1.08) }
   .error { margin-top:14px; padding:10px 12px; border-radius:8px; background:rgba(255,107,107,.12);
            border:1px solid rgba(255,107,107,.4); color:var(--err); font-size:13px }
 """
 
 _GENERIC_LOGIN_ERROR = "Sai tên đăng nhập hoặc mật khẩu."
 _EXPIRED_REQUEST_ERROR = (
-    "Yêu cầu kết nối đã hết hạn hoặc không hợp lệ. Hãy bấm Connect lại từ Claude."
+    "Yêu cầu kết nối đã hết hạn hoặc không hợp lệ. Hãy bấm Connect lại từ ứng dụng của bạn."
 )
 
 
@@ -569,19 +696,17 @@ def login_page_headers(redirect_uri: str) -> dict[str, str]:
 
     The Content-Security-Policy is set here, per response, rather than
     left to SecurityHeadersMiddleware's global one, for exactly one
-    directive: `form-action`. Submitting this form ends in a 303 to the
-    OAuth client's own origin, and Chrome and Firefox both check
-    form-action against the REDIRECT target as well as the immediate
-    one -- so the middleware's `form-action 'self'` silently breaks the
-    last hop of the flow, in the browser only. A smoke test driven by
-    curl or urllib never sees it, because neither enforces CSP.
+    directive: `form-action`. Submitting this form ends on a continue
+    page whose meta refresh and link lead to the OAuth client's own
+    origin; the client's origin is allowed here so no browser policy
+    variant can strand that last hop. A smoke test driven by curl or
+    urllib never sees CSP effects, because neither enforces it.
 
     Only the client's origin is added, taken from the redirect_uri the
     SDK already validated against that client's registration -- not a
     blanket `https:`.
     """
-    parsed = urlsplit(redirect_uri)
-    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    origin = _redirect_origin(redirect_uri)
     form_action = f"form-action 'self' {origin}".strip()
     csp = (
         "default-src 'self'; "
@@ -596,23 +721,104 @@ def login_page_headers(redirect_uri: str) -> dict[str, str]:
     return {"Cache-Control": "no-store", "Content-Security-Policy": csp}
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _redirect_uri_problem(redirect_uri: str) -> str | None:
+    """Why a redirect URI must not be registered, or None if acceptable.
+
+    The login page asks the human to trust the redirect origin, so the
+    URI shape itself must not be spoofable: userinfo
+    (`https://claude.ai@evil.example.net/cb` delivers to evil.example.net
+    while reading as claude.ai), fragments (RFC 6749 forbids them), and
+    non-web schemes (`javascript:`, `data:`, custom app schemes whose
+    handler identity the page cannot state) are all refused. Plain http
+    is loopback-only (RFC 8252 native-app pattern); everything else must
+    be https."""
+    parsed = urlsplit(redirect_uri)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        return "scheme must be https (http only for loopback)"
+    if parsed.fragment or "#" in redirect_uri:
+        return "fragment is not allowed"
+    if parsed.username is not None or parsed.password is not None:
+        return "userinfo is not allowed"
+    hostname = parsed.hostname
+    if not hostname:
+        return "host is required"
+    try:
+        parsed.port
+    except ValueError:
+        return "port is invalid"
+    if scheme == "http" and not _is_loopback_host(hostname):
+        return "http is only allowed for loopback hosts"
+    return None
+
+
+def _redirect_origin(redirect_uri: str) -> str:
+    """`scheme://host[:port]` of a redirect URI, or "" if it has none.
+    This is the identity the login page asks the human to check: the
+    client_name beside it is self-declared, the origin is where the
+    authorization code will actually be delivered.
+
+    Built from `parsed.hostname`, never the raw netloc: netloc carries
+    userinfo, so `https://claude.ai@evil.example.net/cb` would render
+    an origin that reads as claude.ai while delivering the code to
+    evil.example.net. Registration refuses such URIs outright; this is
+    the second line for anything already stored."""
+    parsed = urlsplit(redirect_uri)
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if scheme not in ("https", "http") or not hostname:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{scheme}://{host}:{port}" if port else f"{scheme}://{host}"
+
+
 def _escape(text: str) -> str:
     return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             .replace('"', "&quot;"))
 
 
-def _login_page_html(request_id: str, client_label: str, error: str = "") -> str:
+def _login_page_html(request_id: str, client_label: str, *, client_id: str,
+                     redirect_uri: str, error: str = "") -> str:
+    """The consent decision, with the destination stated plainly.
+
+    `client_label` is whatever name the client declared when it
+    registered -- anyone can register as "Claude" -- so it is labelled
+    as self-declared and the redirect origin, full redirect URI and
+    client_id are printed beside it. The origin is the part the
+    registrant cannot spoof: it is where the code will be sent."""
     error_html = f'<div class="error">{_escape(error)}</div>' if error else ""
+    origin = _redirect_origin(redirect_uri) or redirect_uri
     return f"""<!doctype html>
 <html lang="vi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Kết nối Claude</title><style>{_PAGE_STYLE}</style></head>
+<title>Kết nối Terminal MCP</title><style>{_PAGE_STYLE}</style></head>
 <body><div class="card">
   <h1>Terminal MCP</h1>
-  <p class="sub">Cho phép một ứng dụng Claude đọc trạng thái máy này.</p>
+  <p class="sub">Cho phép một ứng dụng đọc trạng thái máy này.</p>
   <div class="grant">
-    <b>{_escape(client_label)}</b> xin quyền <b>chỉ đọc</b>: danh sách session, output terminal,
-    và nội dung repo trong thư mục được phép. Không gửi được phím, không sửa được gì.
+    <b>{_escape(client_label)}</b> (tên ứng dụng tự khai) xin quyền <b>chỉ đọc</b>:
+    danh sách session, output terminal, và nội dung repo trong thư mục được phép.
+    Không gửi được phím, không sửa được gì.
+  </div>
+  <div class="dest">
+    Mã kết nối sẽ được gửi về <b>{_escape(origin)}</b><br>
+    <span class="mono">{_escape(redirect_uri)}</span><br>
+    Client ID: <span class="mono">{_escape(client_id)}</span><br>
+    Tên ứng dụng có thể bị giả mạo. Chỉ bấm Cho phép nếu bạn vừa bấm Connect
+    từ đúng địa chỉ trên.
   </div>
   <form method="POST" action="{LOGIN_PATH}">
     <input type="hidden" name="req" value="{_escape(request_id)}">
@@ -626,24 +832,118 @@ def _login_page_html(request_id: str, client_label: str, error: str = "") -> str
 </div></body></html>"""
 
 
+def _continue_page_html(redirect_to: str) -> str:
+    """The 200 page a successful login lands on.
+
+    Meta refresh takes the common case straight to the client's
+    callback; the visible link is the fallback for browsers/webviews
+    that ignore refreshes or cross-origin form-post redirects alike.
+    """
+    escaped = _escape(redirect_to)
+    return f"""<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0; url={escaped}">
+<title>Kết nối Terminal MCP</title><style>{_PAGE_STYLE}</style></head>
+<body><div class="card">
+  <h1>Terminal MCP</h1>
+  <p class="sub">Đăng nhập thành công. Đang chuyển về ứng dụng để hoàn tất kết nối chỉ đọc…</p>
+  <a class="continue" href="{escaped}">Tiếp tục kết nối</a>
+  <p class="sub" style="margin-top:14px">Nếu trang không tự chuyển, hãy bấm nút trên.</p>
+</div></body></html>"""
+
+
+def _continue_response(redirect_to: str) -> HTMLResponse:
+    # The body carries a live authorization code: login_page_headers
+    # sets Cache-Control no-store, and the global security-headers
+    # middleware sets Referrer-Policy no-referrer on every response, so
+    # the code is neither cached nor leaked as a referrer.
+    return HTMLResponse(_continue_page_html(redirect_to),
+                        headers=login_page_headers(redirect_to))
+
+
 def _expired_page_html() -> str:
     return f"""<!doctype html>
 <html lang="vi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Kết nối Claude</title><style>{_PAGE_STYLE}</style></head>
+<title>Kết nối Terminal MCP</title><style>{_PAGE_STYLE}</style></head>
 <body><div class="card">
   <h1>Terminal MCP</h1>
   <div class="error">{_EXPIRED_REQUEST_ERROR}</div>
 </div></body></html>"""
 
 
+class _LoginReplayCache:
+    """Short-lived idempotency record for successful login submits.
+
+    Keyed by the SHA-256 of the pending request id, never the id itself,
+    and held in memory only: the redirect it stores contains a live
+    authorization code, so it must not outlive the process or land in a
+    database. Bounded and pruned on every access; the observer is a
+    single process, and every operation here is synchronous, so no lock
+    is needed against the event loop interleaving two submits -- a
+    concurrent duplicate can only observe the cache before the first
+    submit stores its redirect (and then loses `take_pending` and finds
+    the replay) or after it.
+
+    Each entry also records the subject that logged in, and `lookup`
+    only answers for that same subject. The request id is not a secret
+    from whoever started the flow -- they were handed the login URL --
+    so it must never be sufficient on its own to collect the code; the
+    duplicate submit has to re-authenticate as the original account
+    (its form carries the credentials, so the legitimate resubmission
+    does this transparently).
+    """
+
+    def __init__(self, *, ttl_seconds: float = LOGIN_REPLAY_TTL_SECONDS,
+                 max_entries: int = _LOGIN_REPLAY_MAX_ENTRIES,
+                 clock: Any = time.monotonic) -> None:
+        self._ttl = ttl_seconds
+        self._max_entries = max_entries
+        self._clock = clock
+        self._entries: dict[str, tuple[str, str, float]] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [key for key, (_, _, expires_at) in self._entries.items()
+                   if expires_at <= now]
+        for key in expired:
+            del self._entries[key]
+        while len(self._entries) > self._max_entries:
+            # Insertion order is age order: evict oldest first.
+            self._entries.pop(next(iter(self._entries)))
+
+    def remember(self, request_id: str, redirect_to: str, subject: str) -> None:
+        now = self._clock()
+        self._prune(now)
+        self._entries[_hash_token(request_id)] = (redirect_to, subject, now + self._ttl)
+        self._prune(now)
+
+    def subject_for(self, request_id: str) -> str | None:
+        """The subject a replay entry is bound to, if one is live.
+        Internal only -- lets the login route skip credential checks
+        for request ids that have no replay at all."""
+        self._prune(self._clock())
+        entry = self._entries.get(_hash_token(request_id))
+        return entry[1] if entry is not None else None
+
+    def lookup(self, request_id: str, subject: str) -> str | None:
+        self._prune(self._clock())
+        entry = self._entries.get(_hash_token(request_id))
+        if entry is None or entry[1] != subject:
+            return None
+        return entry[0]
+
+
 def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
-                            webauth: WebAuthStore) -> None:
+                            webauth: WebAuthStore,
+                            replay_cache: _LoginReplayCache | None = None) -> None:
     """Mount GET/POST `/observer/login` -- the human half of the OAuth flow.
 
     `webauth` is the same store the dashboard authenticates against, so
     there is exactly one set of accounts and one rate limiter for this
     host."""
+    if replay_cache is None:
+        replay_cache = _LoginReplayCache()
 
     def _client_key(request: Request) -> str:
         # CF-Connecting-IP is Cloudflare's real-visitor-IP header, read
@@ -659,38 +959,23 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
     def _label_for(client_id: str) -> str:
         client = provider.store.get_client(client_id)
         if client is None:
-            return "Ứng dụng Claude"
-        return client.client_name or str(client.client_uri or "Ứng dụng Claude")
+            return "Ứng dụng chưa đặt tên"
+        return client.client_name or str(client.client_uri or "Ứng dụng chưa đặt tên")
 
-    @server.custom_route(LOGIN_PATH, methods=["GET"], include_in_schema=False)
-    async def observer_login_page(request: Request):
-        request_id = request.query_params.get("req", "")
-        pending = provider.store.peek_pending(request_id) if request_id else None
-        if pending is None:
-            return HTMLResponse(_expired_page_html(), status_code=400,
-                                headers={"Cache-Control": "no-store"})
-        return HTMLResponse(_login_page_html(request_id, _label_for(pending.client_id)),
-                            headers=login_page_headers(pending.redirect_uri))
+    def _page(pending: PendingAuthorization, error: str = "") -> str:
+        return _login_page_html(pending.request_id, _label_for(pending.client_id),
+                                client_id=pending.client_id,
+                                redirect_uri=pending.redirect_uri, error=error)
 
-    @server.custom_route(LOGIN_PATH, methods=["POST"], include_in_schema=False)
-    async def observer_login_submit(request: Request):
-        try:
-            form = await request.form()
-        except Exception:  # noqa: BLE001 -- a malformed body is just a failed login
-            form = {}
-        request_id = str(form.get("req") or "")
-        pending = provider.store.peek_pending(request_id) if request_id else None
-        if pending is None:
-            return HTMLResponse(_expired_page_html(), status_code=400,
-                                headers={"Cache-Control": "no-store"})
-
-        client_key = _client_key(request)
+    async def _verify(form: Any, client_key: str):
+        """(user, wait_seconds): the shared credential check for the
+        first submit and for a replayed one, rate limiter included, so
+        neither path is a cheaper password oracle than the other.
+        Records the failure/success with the limiter; the caller
+        decides what page each outcome gets."""
         wait = await anyio.to_thread.run_sync(webauth.seconds_until_allowed, client_key)
         if wait > 0:
-            return HTMLResponse(
-                _login_page_html(request_id, _label_for(pending.client_id), _rate_limited_error(wait)),
-                status_code=429, headers=login_page_headers(pending.redirect_uri))
-
+            return None, wait
         username = str(form.get("username") or "")[:128]
         password = str(form.get("password") or "")[:256]
         user = None
@@ -700,29 +985,90 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
             user = await anyio.to_thread.run_sync(webauth.verify_password, username, password)
         if user is None:
             await anyio.to_thread.run_sync(webauth.record_failure, client_key)
-            _log.info("observer-oauth: login failed username=%s client=%s app=%s",
-                      username or "(empty)", client_key, pending.client_id)
+            _log.info("observer-oauth: login failed username=%s client=%s",
+                      username or "(empty)", client_key)
+        else:
+            await anyio.to_thread.run_sync(webauth.record_success, client_key)
+        return user, 0.0
+
+    @server.custom_route(LOGIN_PATH, methods=["GET"], include_in_schema=False)
+    async def observer_login_page(request: Request):
+        request_id = request.query_params.get("req", "")
+        pending = provider.store.peek_pending(request_id) if request_id else None
+        if pending is None:
+            return HTMLResponse(_expired_page_html(), status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        return HTMLResponse(_page(pending),
+                            headers=login_page_headers(pending.redirect_uri))
+
+    @server.custom_route(LOGIN_PATH, methods=["POST"], include_in_schema=False)
+    async def observer_login_submit(request: Request):
+        try:
+            form = await request.form()
+        except Exception:  # noqa: BLE001 -- a malformed body is just a failed login
+            form = {}
+        request_id = str(form.get("req") or "")
+        client_key = _client_key(request)
+        pending = provider.store.peek_pending(request_id) if request_id else None
+        if pending is None:
+            # A resubmitted form (double click, password-manager replay,
+            # back-button resend) arrives after the first submit consumed
+            # the pending request and already minted its code. Answer it
+            # with the same redirect rather than the expired page, which
+            # strands the user mid-connect with a live code nobody uses --
+            # but only after it re-authenticates as the account that
+            # logged in. Whoever started this flow knows the request id,
+            # so the id alone must never collect the live code; the
+            # resubmitted form carries the credentials, so the
+            # legitimate duplicate proves itself transparently. Every
+            # failure here gets the same expired page: no oracle for
+            # which part (id, password, account) was wrong.
+            if request_id and replay_cache.subject_for(request_id) is not None:
+                user, _wait = await _verify(form, client_key)
+                if user is not None and not user.must_change_password:
+                    replay = replay_cache.lookup(request_id, user.username)
+                    if replay is not None:
+                        _log.info("observer-oauth: duplicate login submit "
+                                  "replayed redirect for %s", user.username)
+                        return _continue_response(replay)
+            return HTMLResponse(_expired_page_html(), status_code=400,
+                                headers={"Cache-Control": "no-store"})
+
+        user, wait = await _verify(form, client_key)
+        if wait > 0:
             return HTMLResponse(
-                _login_page_html(request_id, _label_for(pending.client_id), _GENERIC_LOGIN_ERROR),
+                _page(pending, _rate_limited_error(wait)),
+                status_code=429, headers=login_page_headers(pending.redirect_uri))
+        if user is None:
+            return HTMLResponse(
+                _page(pending, _GENERIC_LOGIN_ERROR),
                 status_code=401, headers=login_page_headers(pending.redirect_uri))
         if user.must_change_password:
             # A bootstrap password must not be spendable into a long-lived
             # remote grant -- the dashboard forces the change first, and so
             # does this.
             return HTMLResponse(
-                _login_page_html(request_id, _label_for(pending.client_id),
-                                 "Tài khoản này phải đổi mật khẩu trên dashboard trước đã."),
+                _page(pending,
+                      "Tài khoản này phải đổi mật khẩu trên dashboard trước đã."),
                 status_code=403, headers=login_page_headers(pending.redirect_uri))
 
-        await anyio.to_thread.run_sync(webauth.record_success, client_key)
         # Consume the pending record only now that it is actually being
         # spent, so a mistyped password does not burn the connect attempt.
         consumed = provider.store.take_pending(request_id)
-        if consumed is None:  # pragma: no cover -- lost a race with expiry
+        if consumed is None:
+            # Lost a race with a concurrent duplicate submit (or expiry).
+            # This submit already authenticated above; if the winner
+            # stored its redirect for the same account, replay it.
+            replay = replay_cache.lookup(request_id, user.username)
+            if replay is not None:
+                _log.info("observer-oauth: duplicate login submit replayed redirect")
+                return _continue_response(replay)
             return HTMLResponse(_expired_page_html(), status_code=400,
                                 headers={"Cache-Control": "no-store"})
         redirect_to = provider.complete_authorization(consumed, subject=user.username)
+        # Remember BEFORE returning, synchronously, so a duplicate submit
+        # can never observe the consumed-pending/no-replay gap.
+        replay_cache.remember(request_id, redirect_to, user.username)
         _log.info("observer-oauth: login succeeded username=%s client=%s app=%s",
                   user.username, client_key, consumed.client_id)
-        return RedirectResponse(redirect_to, status_code=303,
-                                headers={"Cache-Control": "no-store"})
+        return _continue_response(redirect_to)

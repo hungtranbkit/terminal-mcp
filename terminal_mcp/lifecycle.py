@@ -27,6 +27,7 @@ from typing import Any, Callable
 from .config import AppConfig
 from .adapters import codex_folder_trust_prompt, tool_permission_prompt
 from .launcher_resolution import resolve_launcher
+from .host_metrics import local_agent_disk_block_reason
 from .permissions import SENSITIVE_SESSION_WORDS, valid_new_session_name, session_input_denied_by_pattern
 from .session_backend import SessionBackend
 from .tmux import TmuxError
@@ -244,6 +245,11 @@ class SessionLifecycleService:
         resolved_cwd, error = resolve_cwd(cwd, self.config)
         if error is not None:
             return {**error, "state": "FAILED"}
+        if agent_type != "shell":
+            reason = local_agent_disk_block_reason(str(resolved_cwd))
+            if reason:
+                return {"error": "NODE_DISK_CAPACITY_BLOCKED", "session": name,
+                        "detail": reason, "state": "FAILED"}
         command = self.launch_command_for(agent_type)
         if agent_type != "shell" and not command:
             return {"error": "LAUNCHER_NOT_CONFIGURED", "agent_type": agent_type, "state": "FAILED"}
@@ -463,7 +469,8 @@ class SessionLifecycleService:
             return {"error": "TMUX_ERROR", "reason": str(exc)}
         return {"session": name, "attached": False, "action": "detached"}
 
-    def delete(self, name: str, *, protected_sessions: tuple[str, ...]) -> dict[str, Any]:
+    def delete(self, name: str, *, protected_sessions: tuple[str, ...],
+               expected_instance: dict[str, Any] | None = None) -> dict[str, Any]:
         """Terminate and remove exactly one session (`kill-session`,
         never `kill-server`). Idempotent: a session already gone returns
         a success-shaped result (deleted=False, action=already_gone), not
@@ -478,8 +485,18 @@ class SessionLifecycleService:
             return {"error": "TMUX_ERROR", "reason": str(exc)}
         if info is None:
             return {"session": name, "deleted": False, "action": "already_gone"}
+        target = name
+        if expected_instance and expected_instance.get("session_id"):
+            # Scoped confirm: re-check the CHECKED instance's full generation
+            # (tmux "$N" id, creation epoch, pane pid -- the id alone repeats
+            # after a tmux server restart) and kill it by its id, never by
+            # name, so a same-name replacement cannot be the one killed.
+            for key, want in expected_instance.items():
+                if want is not None and getattr(info, key, None) != want:
+                    return {"error": "SESSION_GENERATION_CHANGED", "session": name}
+            target = expected_instance["session_id"]
         try:
-            self.tmux.kill_session(name)
+            self.tmux.kill_session(target)
         except TmuxError as exc:
             return {"error": "TMUX_ERROR", "reason": str(exc)}
         return {"session": name, "deleted": True, "action": "deleted"}

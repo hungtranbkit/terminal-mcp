@@ -47,6 +47,16 @@ output. Not a shell. That is the whole design constraint.
   that is returned goes through `redaction.redact_output` first.
 * Every repo read is audited with an actor of `observer:<username>`, so a
   remote read is always distinguishable from a local one.
+* Worker nodes (`nodes.remote`) are readable too when the observer is given
+  their tokens (the same `node-agent-tokens.env` the full server loads; see
+  `deploy/systemd/terminal-mcp-observer.service.example`). They are
+  registered by the same `node_boot.register_remote_nodes` the full server
+  uses, but every remote client is an `observer_nodes.ReadOnlyNodeClient`:
+  a fixed list of read calls, GET only, no send/create/kill/write method at
+  all. A node whose token is not set stays listed as `no_client`.
+  Trade-off: those tokens are full node tokens (the node agent has no
+  read-only one), so this process holding them means a compromise of the
+  observer reaches every node, not only this host.
 
 ## Setup
 
