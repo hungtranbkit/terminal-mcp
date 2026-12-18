@@ -36,6 +36,7 @@ from terminal_mcp.observer_app import (
 )
 from terminal_mcp.observer_auth import (
     OBSERVE_SCOPE,
+    _LoginReplayCache,
     AuthorizationCode,
     ObserverOAuthProvider,
     ObserverOAuthStore,
@@ -320,6 +321,61 @@ def test_wrong_password_does_not_burn_the_connect_attempt(client):
                        data={"req": req, "username": "dell", "password": PASSWORD},
                        follow_redirects=False)
     assert good.status_code == 303
+
+
+def test_duplicate_login_submit_replays_the_same_redirect(client):
+    """Regression: a browser/password-manager resubmission seconds after a
+    successful login used to land on the expired-request page, stranding
+    the connect flow with a live code nobody exchanged. The duplicate
+    must get the identical 303 -- same single-use code, no second mint."""
+    client_id = _register(client)
+    verifier, challenge = _pkce()
+    req = _authorize(client, client_id, challenge, state="state-dup")
+    form = {"req": req, "username": "dell", "password": PASSWORD}
+
+    first = client.post("/observer/login", data=form, follow_redirects=False)
+    assert first.status_code == 303
+    duplicate = client.post("/observer/login", data=form, follow_redirects=False)
+    assert duplicate.status_code == 303
+    assert duplicate.headers["location"] == first.headers["location"]
+
+    # Still exactly one grant: the shared code exchanges once, then dies.
+    code = parse_qs(urlparse(first.headers["location"]).query)["code"][0]
+    token = client.post("/token", data={
+        "grant_type": "authorization_code", "code": code, "client_id": client_id,
+        "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
+    })
+    assert token.status_code == 200, token.text
+    replay = client.post("/token", data={
+        "grant_type": "authorization_code", "code": code, "client_id": client_id,
+        "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
+    })
+    assert replay.status_code == 400
+
+
+def test_login_submit_with_unknown_request_id_still_refused(client):
+    response = client.post(
+        "/observer/login",
+        data={"req": "not-a-real-request", "username": "dell", "password": PASSWORD},
+        follow_redirects=False)
+    assert response.status_code == 400
+
+
+def test_login_replay_cache_expires_and_stays_bounded():
+    now = [1000.0]
+    cache = _LoginReplayCache(ttl_seconds=300, max_entries=2,
+                              clock=lambda: now[0])
+    cache.remember("req-a", "https://client.example/cb?code=a")
+    assert cache.lookup("req-a") == "https://client.example/cb?code=a"
+    assert cache.lookup("req-unknown") is None
+    now[0] += 301
+    assert cache.lookup("req-a") is None
+
+    cache.remember("req-1", "https://client.example/cb?code=1")
+    cache.remember("req-2", "https://client.example/cb?code=2")
+    cache.remember("req-3", "https://client.example/cb?code=3")
+    assert cache.lookup("req-1") is None  # oldest evicted at the bound
+    assert cache.lookup("req-3") == "https://client.example/cb?code=3"
 
 
 def test_full_authorization_code_flow_yields_a_working_token(client):
