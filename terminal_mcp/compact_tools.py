@@ -23,6 +23,35 @@ MAX_TAIL_LINES = 20
 MAX_TAIL_CHARS_PER_TARGET = 1_000
 MAX_TOTAL_TAIL_CHARS = 16_000
 MAX_REASON_CHARS = 500
+# start's pre/post observation budget. A cold bare-name status read (location-cache
+# miss -> fleet scan) measured 2.9-4.1 s on live HP 591b411 on 2026-12-02; the old fixed
+# 2.0 s wait turned every first start into STATUS_PROBE_TIMEOUT dispatched=false. The same
+# value is handed to the status read itself so its own deadline matches the wait.
+DIRECT_START_PREFLIGHT_SECONDS = 6.0
+# send_wait baseline probe cap. The probe shares the send_wait sync budget
+# (at most half of what remains, so send + first wait slice still fit) and
+# never exceeds the direct-start preflight budget a cold bare-name status
+# read was measured to need.
+SEND_WAIT_BASELINE_MAX_SECONDS = DIRECT_START_PREFLIGHT_SECONDS
+# States that can prove a send executed -- but only as a transition from the
+# pre-send baseline (see _wait_slice), never as a pre-existing condition.
+_EXECUTION_EVIDENCE_STATES = frozenset({"RUNNING", "WAITING_INPUT"})
+# Errors a pre-send probe may retry inside its own budget: nothing was sent,
+# and a node that missed one health beat is not a failed start.
+DIRECT_START_TRANSIENT_ERRORS = frozenset({"STATUS_PROBE_TIMEOUT", "NODE_UNREACHABLE"})
+# A PREFLIGHT record older than this belongs to a crashed call (nothing sent).
+DIRECT_START_PREFLIGHT_STALE_SECONDS = 60.0
+DIRECT_START_DELEGATED = "DELEGATED_TO_LEGACY"
+# A bare NULL claim (AuditStore.claim_idempotency_key, written only by older
+# versions for this key namespace) younger than this is an in-flight writer.
+# Older ones are HELD: no per-record evidence says whether it sent anything.
+DIRECT_START_LEGACY_NULL_FRESH_SECONDS = 30.0
+# An ACTIVE ownership row is a routing hint only while freshly confirmed.
+# ACTIVE otherwise never expires (only a complete listing from the owner
+# marks MISSING; an offline owner never reconciles), so a stale row must
+# fall back to bare-name resolution with its AMBIGUOUS_SESSION check.
+OWNER_HINT_FRESH_SECONDS = 120.0
+OWNER_HINT_CLOCK_SKEW_SECONDS = 60.0
 SYNC_WAIT_BUDGET_SECONDS = min(15, max(1, int(os.environ.get("MCP_LONG_CALL_MAX_SEC", "10"))))
 DEFAULT_WAIT_SECONDS = 20
 MAX_SEND_WAIT_SECONDS = 20
@@ -115,6 +144,13 @@ START_SERVER_PENDING_STATUSES = frozenset({"WAITING_SESSION", "DISPATCH_UNCERTAI
 #: already been asked for).
 START_SETTLED_STATUSES = (START_UNDERWAY_STATUSES | START_NEEDS_HUMAN_STATUSES
                           | START_SERVER_PENDING_STATUSES)
+
+NODE_SSH_FAILURE_STATUSES = frozenset({
+    "error", "offline", "auth_failed", "unsupported", "needs_admin",
+    "host_key_mismatch", "timeout", "port_closed", "not_configured",
+    "command_failed", "route_collision", "route_banner_mismatch",
+    "route_unreachable",
+})
 # action -> handler key in CompactTerminalTools.handlers
 # `compact=True` is terminal_turn's DEFAULT, but until 2026-09-21 only
 # batch_inspect honoured it -- list_nodes and list_sessions were dispatched as
@@ -129,7 +165,7 @@ START_SETTLED_STATUSES = (START_UNDERWAY_STATUSES | START_NEEDS_HUMAN_STATUSES
 _NODE_COMPACT_FIELDS = (
     "id", "status", "platform", "capacity_status", "draining",
     "tmux_session_count", "cpu_percent", "ram_percent",
-    "claude_available", "codex_available", "last_error",
+    "claude_available", "codex_available", "last_error", "capabilities",
 )
 _SESSION_COMPACT_FIELDS = (
     "name", "node_id", "attached", "activity", "allowed",
@@ -191,6 +227,38 @@ def _slim_session(row: Any) -> Any:
     if isinstance(slim, dict) and isinstance(lifecycle, dict) and lifecycle.get("state"):
         slim["lifecycle_state"] = lifecycle["state"]
     return slim
+
+
+# ProjectFlow #97 B06: `required_tools` is a placement requirement, so it is
+# only accepted where a placement happens. Elsewhere it would be silently
+# ignored, which is exactly the defect it exists to prevent.
+MAX_REQUIRED_TOOLS = 16
+REQUIRED_TOOL_NAME = re.compile(r"[a-z0-9][a-z0-9._+-]{0,63}")
+REQUIRED_TOOLS_ACTIONS = frozenset({"create_session"})
+
+
+def _validated_required_tools(value: Any) -> tuple[tuple[str, ...] | None, str | None]:
+    """Strict shape check for the public `required_tools` argument.
+
+    Names are the node capability names reported by capability_probe
+    (`git`, `python`, `docker`, ... plus operator-added probes). Whether a
+    name is actually available is decided by the scheduler from the fresh
+    node snapshot, never here: an unknown or unavailable name is denied
+    there (NO_ELIGIBLE_NODE / REQUIRED_TOOL_UNAVAILABLE)."""
+    if value is None:
+        return (), None
+    if not isinstance(value, (list, tuple)):
+        return None, "required_tools must be a list of capability names"
+    if len(value) > MAX_REQUIRED_TOOLS:
+        return None, f"at most {MAX_REQUIRED_TOOLS} required_tools"
+    names: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not REQUIRED_TOOL_NAME.fullmatch(item):
+            return None, ("each required_tools entry must be a lowercase capability name "
+                          "matching [a-z0-9][a-z0-9._+-]{0,63}")
+        if item not in names:
+            names.append(item)
+    return tuple(names), None
 
 
 TURN_HANDLER_ACTIONS: dict[str, str] = {
@@ -434,7 +502,8 @@ class CompactTerminalTools:
                  run_journal: Any = None,
                  handlers: dict[str, Callable[..., Any]] | None = None,
                  monotonic: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 wall_clock: Callable[[], float] = time.time) -> None:
         self.terminal = terminal
         self.controller = controller
         self.run_journal = run_journal
@@ -459,29 +528,42 @@ class CompactTerminalTools:
         self._repo_context_cache = RepoContextCache()
         self.monotonic = monotonic
         self.sleep = sleep
+        self.wall_clock = wall_clock
         self._read_lock = threading.Lock()
         self._reads: dict[tuple, Future] = {}
+        self._dispatch_lock = threading.Lock()
+        self._dispatches: dict[str, Future] = {}
+        self._dispatch_targets: dict[str, Future] = {}
 
-    def _bounded_read(self, key: tuple, read: Callable, seconds: float) -> dict[str, Any]:
+    def _bounded_read(self, key: tuple, read: Callable, seconds: float, *,
+                      owner: object = None) -> dict[str, Any]:
         """Bound read-only I/O without cancelling or duplicating an in-flight probe.
 
         A stalled node may ignore its transport timeout. Keep at most 32 daemon
         readers and one per operation/target; never run a mutation here. A result
         left over from an earlier timed-out call is discarded before a fresh
         probe, since a stale IDLE observation must not complete new work.
+
+        `owner` identifies the request that started a reader. The SAME request
+        may wait on its own in-flight reader again (it began inside this
+        request, so its answer is not stale); any other caller is still refused.
+        Without this, a request whose first wait expired could never observe
+        the target again until that reader finished -- the "inspect says IDLE
+        but start says STATUS_PROBE_TIMEOUT" symptom.
         """
         if seconds <= 0:
             return {"error": "STATUS_PROBE_TIMEOUT"}
         with self._read_lock:
             self._reads = {k: f for k, f in self._reads.items() if not f.done()}
             future = self._reads.get(key)
-            if future is not None:
+            if future is not None and (owner is None or getattr(future, "tmcp_owner", None) is not owner):
                 # Do not reuse an observation begun before this request.
                 return {"error": "STATUS_PROBE_TIMEOUT"}
             if future is None:
                 if len(self._reads) >= 32:
                     return {"error": "STATUS_PROBE_TIMEOUT"}
                 future = Future()
+                future.tmcp_owner = owner  # type: ignore[attr-defined]
                 self._reads[key] = future
                 def run():
                     try:
@@ -493,6 +575,143 @@ class CompactTerminalTools:
             return future.result(timeout=seconds)
         except FutureTimeout:
             return {"error": "STATUS_PROBE_TIMEOUT"}
+
+    def _fence_key(self, target: str) -> str | None:
+        """Canonical per-pane fence key for any target spelling.
+
+        Resolves through `_resolve` so `binding:alias` and a bare binding
+        name map to the binding's session, `session:name` maps to `name`,
+        and whitespace/prefix variants collapse. Falls back to lexical
+        normalization if resolution itself fails -- over-fencing is safe,
+        under-fencing is the bug."""
+        if not isinstance(target, str) or not target.strip():
+            return None
+        name = target.strip()
+        try:
+            kind, value = self._resolve(name)
+        except Exception:  # noqa: BLE001 -- fence must never break dispatch
+            kind, value = None, name
+        if kind is not None:
+            name = str(value).strip()
+            if kind == "binding":
+                try:
+                    bound = self.terminal.terminal_get_binding(name)
+                except Exception:  # noqa: BLE001
+                    bound = None
+                if isinstance(bound, dict) and isinstance(bound.get("session"), str) \
+                        and bound["session"].strip():
+                    name = bound["session"].strip()
+        # Lexical cleanup for spellings _resolve leaves nested/unstripped
+        # (e.g. "binding: codex", "session: node/codex").
+        changed = True
+        while changed:
+            changed = False
+            name = name.strip()
+            for prefix in ("binding:", "session:"):
+                if name.startswith(prefix):
+                    name = name.removeprefix(prefix).strip()
+                    changed = True
+        name = name.rsplit("/", 1)[-1].strip()
+        return name or None
+
+    def _bounded_dispatch(self, key: str, dispatch: Callable[[], dict[str, Any]],
+                          seconds: float, *, target: str | None = None,
+                          deadline: float | None = None,
+                          on_late_result: Callable[[dict[str, Any]], None] | None = None,
+                          ) -> dict[str, Any]:
+        """Bound the caller wait for a mutation without ever replaying it.
+
+        Rescoped from #139. A timeout or an exception from the dispatch
+        itself is AMBIGUOUS: the input may or may not have reached the
+        pane, so the caller must not assert dispatched or not, and must
+        never auto-replay. NOT_STARTED means nothing was attempted.
+
+        Per-target fence + deadline gate (P1): the fence is keyed by the
+        bare session name, not only the idempotency key, and is held by
+        the dispatch thread until it actually finishes -- a caller timeout
+        does NOT release it. A second dispatch to the same target (any
+        key) while one is in flight is TARGET_FENCED (nothing attempted
+        by that caller), never a concurrent/late interleave. The thread
+        re-checks `deadline` immediately before invoking the mutation:
+        if the deadline already passed, it must not type at all. Once the
+        mutation has been entered before the deadline it cannot be
+        recalled, so a result that lands after the caller timed out is
+        handed to `on_late_result` to truthfully update the stored
+        receipt instead of leaving TASK_SUBMIT_UNCERTAIN forever.
+        """
+        if seconds <= 0:
+            return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_START_DEADLINE_EXCEEDED"}
+        # Canonical fence key: every spelling of the same pane must fence
+        # together -- bare `name`, `node/name`, `session:name`,
+        # `binding:alias` (and a bare binding name), with stray
+        # whitespace. Keying on the raw spelling let `binding:alias`
+        # type concurrently with `name` into the same pane. Same bare
+        # name on two nodes over-fences while a dispatch is in flight;
+        # that fails closed (retryable) rather than typing into the wrong
+        # session, which is the safe direction for a name collision.
+        fence = self._fence_key(target) if target else None
+        with self._dispatch_lock:
+            self._dispatches = {k: f for k, f in self._dispatches.items() if not f.done()}
+            self._dispatch_targets = {k: f for k, f in self._dispatch_targets.items()
+                                      if not f.done()}
+            if key in self._dispatches:
+                return {"_dispatch_state": "IN_PROGRESS", "error": "DIRECT_SUBMIT_IN_PROGRESS"}
+            if fence is not None and fence in self._dispatch_targets:
+                return {"_dispatch_state": "TARGET_FENCED",
+                        "error": "DIRECT_TARGET_DISPATCH_IN_PROGRESS"}
+            if len(self._dispatches) >= 32:
+                return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_SUBMIT_CAPACITY"}
+            future: Future = Future()
+            self._dispatches[key] = future
+            if fence is not None:
+                self._dispatch_targets[fence] = future
+
+        timed_out = threading.Event()
+        late_lock = threading.Lock()
+        late_fired = {"value": False}
+
+        def fire_late(result: dict[str, Any]) -> None:
+            if on_late_result is None:
+                return
+            with late_lock:
+                if late_fired["value"]:
+                    return
+                late_fired["value"] = True
+            try:
+                on_late_result(result)
+            except Exception:  # noqa: BLE001 -- receipt update must not kill the thread
+                pass
+
+        def run() -> None:
+            try:
+                if deadline is not None and self.monotonic() >= deadline:
+                    # Deadline gate: the caller is about to (or already
+                    # did) answer TASK_SUBMIT_UNCERTAIN. Typing now would
+                    # land after that receipt with no truthful update
+                    # path for the caller, so do not type at all.
+                    result = {"_dispatch_state": "NOT_STARTED",
+                              "error": "DIRECT_START_DEADLINE_EXCEEDED"}
+                else:
+                    result = dispatch()
+            except BaseException as exc:  # noqa: BLE001 -- re-raised to the caller below
+                future.set_exception(exc)
+                return
+            future.set_result(result)
+            if timed_out.is_set():
+                fire_late(result)
+
+        threading.Thread(target=run, daemon=True, name="terminal-bounded-dispatch").start()
+        try:
+            return future.result(timeout=seconds)
+        except FutureTimeout:
+            timed_out.set()
+            # Completed between the timeout and the flag: the thread may
+            # have missed the late path, so fire it here (exactly once).
+            if future.done() and not future.cancelled() and future.exception() is None:
+                fire_late(future.result())
+            return {"_dispatch_state": "AMBIGUOUS", "error": "DIRECT_SUBMIT_TIMEOUT"}
+        except Exception:  # noqa: BLE001 -- send may have happened; never claim it did not
+            return {"_dispatch_state": "AMBIGUOUS", "error": "DIRECT_SUBMIT_UNCERTAIN"}
 
     def _resolve(self, target: str) -> tuple[str, str] | tuple[None, dict[str, Any]]:
         if (not isinstance(target, str) or not target.strip()
@@ -733,6 +952,13 @@ class CompactTerminalTools:
             "resume_token": wait["resume_token"],
             "checkpoint_id": self._checkpoint_id(wait),
             "desired_states": wait["desired_states"],
+            "execution_required": wait.get("require_execution", False),
+            "execution_observed": wait.get("execution_observed", False),
+            # Pre-send baseline for send_wait (None for a plain wait / legacy
+            # row); execution_armed records that a post-send IDLE (or an IDLE
+            # baseline) makes the next active state count as new evidence.
+            "baseline_state": wait.get("baseline_state"),
+            "execution_armed": bool(wait.get("execution_armed", False)),
             "last_observed_state": wait["last_observed_state"] or "UNKNOWN",
             # Compatibility aliases from the original response.
             "state": wait["last_observed_state"] or "UNKNOWN",
@@ -778,6 +1004,9 @@ class CompactTerminalTools:
         polls = 0
         final: dict[str, Any] = {}
         matched = False
+        execution_observed = bool(wait.get("execution_observed"))
+        execution_armed = bool(wait.get("execution_armed"))
+        baseline_state = str(wait.get("baseline_state") or "").upper() or None
         probe_timed_out = False
         while True:
             remaining = deadline - self.monotonic()
@@ -795,7 +1024,41 @@ class CompactTerminalTools:
                 break
             if "error" in final:
                 break
-            if str(final.get("state", "UNKNOWN")).upper() in set(wait["desired_states"]):
+            state = str(final.get("state", "UNKNOWN")).upper()
+            if state in _EXECUTION_EVIDENCE_STATES:
+                # Execution evidence must be a transition attributable to
+                # THIS send, not a condition that already held before it
+                # (#188 follow-up). A session already RUNNING/WAITING_INPUT
+                # from earlier work used to satisfy the wait the moment that
+                # earlier work went IDLE (or immediately, for a pre-existing
+                # WAITING_INPUT in the default desired states), even though
+                # the new prompt was still queued or never ran. So an active
+                # state counts only when armed: the baseline was IDLE, or an
+                # IDLE has been observed since the send (the previous turn
+                # ended, so the next active state is a new turn). The one
+                # direct transition that also counts is WAITING_INPUT ->
+                # RUNNING: the target was blocked on input and our confirmed
+                # submit is what it was waiting for. RUNNING -> WAITING_INPUT
+                # deliberately does not count; earlier work hitting a prompt
+                # looks exactly like that. Activity/pane change is not used
+                # as evidence either: earlier work still running produces
+                # both, so neither distinguishes the new send. The known
+                # trade-off is preserved -- an agent that runs and finishes
+                # before the first poll (or a queued prompt whose IDLE gap
+                # falls between polls) stays PENDING, never a false MATCHED.
+                # A plain wait keeps the old reporting: it observes state,
+                # it does not attribute execution to a send.
+                if (not wait.get("require_execution") or execution_armed
+                        or (baseline_state == "WAITING_INPUT" and state == "RUNNING")):
+                    execution_observed = True
+            elif state == "IDLE" and wait.get("require_execution"):
+                # The previous turn has ended since the send; the next
+                # active state is a new turn. IDLE itself is never evidence.
+                execution_armed = True
+            # A send_wait must not match a pre-existing IDLE: SUBMIT_CONFIRMED
+            # alone is not proof the agent executed anything (#75 part B).
+            if (state in set(wait["desired_states"])
+                    and (not wait.get("require_execution") or execution_observed)):
                 matched = True
                 break
             remaining = deadline - self.monotonic()
@@ -813,6 +1076,8 @@ class CompactTerminalTools:
             wait["resume_token"], status=status, last_observed_state=state,
             input_required=bool(final.get("input_required", False)), reason=reason,
             polls=polls, waited_ms=waited_ms,
+            execution_observed=execution_observed,
+            execution_armed=execution_armed,
         )
         # Preserve the useful final tail for the legacy MATCHED shape. A
         # PENDING slice deliberately does no extra remote read after its wait
@@ -836,9 +1101,36 @@ class CompactTerminalTools:
         result["tail_unavailable"] = bool(tail.get("error"))
         return result
 
+    def _capture_send_baseline(self, target: str, deadline: float) -> str:
+        """Target state BEFORE a send_wait submit, for execution evidence.
+
+        Best-effort and bounded by the caller's sync budget: a probe that
+        errors or times out yields "UNKNOWN", which the wait slice treats
+        conservatively (an active state alone is then not evidence; an
+        IDLE -> active cycle after the send still is). The baseline never
+        blocks or alters the send itself -- the guarded submit remains the
+        authority on whether input was accepted.
+        """
+        remaining = deadline - self.monotonic()
+        if remaining <= 0:
+            return "UNKNOWN"
+        budget = min(SEND_WAIT_BASELINE_MAX_SECONDS, remaining / 2)
+        try:
+            result = self._bounded_read(
+                ("status", target),
+                lambda: self._status(target, timeout_seconds=budget),
+                budget)
+        except Exception:  # noqa: BLE001 -- baseline is evidence, not a gate
+            return "UNKNOWN"
+        if not isinstance(result, dict) or "error" in result:
+            return "UNKNOWN"
+        return str(result.get("state") or "UNKNOWN").upper()
+
     def wait_for_state(self, target: str, desired_states: list[str], timeout: float = DEFAULT_WAIT_SECONDS,
                        poll_interval: float = 1, tail_lines: int = 20,
-                       _deadline: float | None = None) -> dict[str, Any]:
+                       _deadline: float | None = None,
+                       _require_execution: bool = False,
+                       _baseline_state: str | None = None) -> dict[str, Any]:
         if (not isinstance(target, str) or not target.strip() or len(target) > _MAX_TARGET_CHARS
                 or redact_text(target) != target):
             return {"status": "FAILED", "error": "INVALID_TARGET"}
@@ -863,6 +1155,12 @@ class CompactTerminalTools:
                 target=target.strip(), target_type=kind,
                 desired_states=normalized_states, tail_lines=tail_lines,
                 requested_timeout_seconds=float(timeout),
+                require_execution=_require_execution,
+                # Persisted with the wait so resume applies the same
+                # baseline; a plain wait stores no baseline and is unchanged.
+                baseline_state=_baseline_state if _require_execution else None,
+                execution_armed=bool(_require_execution
+                                     and _baseline_state == "IDLE"),
             )
         except Exception as exc:  # noqa: BLE001 -- persistence is mandatory here
             return {"status": "FAILED", "error": "CONTINUATION_PERSIST_FAILED",
@@ -895,6 +1193,7 @@ class CompactTerminalTools:
              overwrite: bool = False, mode: str | None = None,
              idempotency_key: str | None = None,
              agent_type: str = "shell", working_directory: str | None = None,
+             required_tools: list[str] | tuple[str, ...] | None = (),
              initial_prompt: str | None = None, grant_mode: str = "none",
              binding: str | None = None, node: str = "auto",
              title: str | None = None, priority: int = 0,
@@ -903,14 +1202,15 @@ class CompactTerminalTools:
              task_ids: list[str] | None = None,
              long_task: bool = False,
              url: str | None = None, args: dict | None = None,
-             confirm: bool | None = None, node_id: str | None = None) -> dict[str, Any]:
+             confirm: bool | None = None, node_id: str | None = None,
+             confirm_token: str | None = None) -> dict[str, Any]:
         """One MCP-call surface for one logical terminal turn.
 
         Pane actions, implemented here:
         - inspect: status+tail for one target or many targets (`targets`), each
           row carrying the `resource` context/quota health block.
         - send: guarded/idempotent direct submission. With queue disabled,
-          legacy start aliases and long_task=True use this same guarded path.
+          start aliases and long_task=True use the durable guarded supervisor.
           Queue-enabled operators retain the legacy durable receipt path.
         - send_wait: submit, then create one durable bounded wait in the same call.
         - wait: create one durable bounded wait.
@@ -921,10 +1221,14 @@ class CompactTerminalTools:
         - list_sessions (list, sessions), list_nodes (nodes)
         - create_session (create): `target` is the new name; agent_type,
           working_directory, initial_prompt, grant_mode, binding, node apply.
-        - delete_session (delete, kill): `target` is the name; requires
-          `confirm=true` (or `args={"confirm": true}`; omitted ->
-          CONFIRMATION_REQUIRED, nothing deleted). Attached,
-          leased, recovering, protected and active-work sessions are refused
+        - delete_session (delete, kill): two calls. 1) `target` only ->
+          CONFIRMATION_REQUIRED, nothing deleted, plus `confirmation`: a
+          one-time `confirm_token` bound to this node, session, tmux
+          instance and caller, valid 300s. 2) the owner repeats with
+          `confirm=true, confirm_token=<token>` (or the same keys in args).
+          confirm=true alone is answered like step 1. Attached, leased,
+          recovering, protected, RUNNING, active-child (tool/background
+          job), queued/active-task and recreated sessions are refused
           regardless of confirmation.
         - enqueue_task (enqueue): `target` is the session, `text` the prompt;
           title, priority, metadata, request_key apply.
@@ -941,6 +1245,14 @@ class CompactTerminalTools:
         """
         normalized = str(action or "").strip().lower().replace("-", "_")
         normalized = TURN_ACTION_ALIASES.get(normalized, normalized)
+        required_tools, required_tools_error = _validated_required_tools(required_tools)
+        if required_tools_error is not None:
+            return {"status": "FAILED", "error": "INVALID_REQUIRED_TOOLS", "action": normalized,
+                    "detail": required_tools_error}
+        if required_tools and normalized not in REQUIRED_TOOLS_ACTIONS:
+            return {"status": "FAILED", "error": "REQUIRED_TOOLS_NOT_APPLICABLE", "action": normalized,
+                    "detail": "required_tools constrains node placement and is only honoured by create_session",
+                    "applies_to": ["create_session"]}
         if normalized == "node_ssh":
             if not isinstance(node_id, str) or not node_id.strip():
                 return {"status": "FAILED", "error": "NODE_ID_REQUIRED", "action": normalized}
@@ -965,7 +1277,7 @@ class CompactTerminalTools:
                 return {"status": "FAILED", "error": "ACTION_UNAVAILABLE", "action": normalized}
             result = (self.node_ssh.exec(node_id.strip(), args.get("argv"), timeout=args.get("timeout", 15.0))
                       if operation == "exec" else getattr(self.node_ssh, operation)(node_id.strip()))
-            return {"status": "OK" if result.get("status") not in {"error", "offline", "auth_failed", "unsupported", "needs_admin", "host_key_mismatch", "timeout", "port_closed", "not_configured", "command_failed"} else "FAILED",
+            return {"status": "OK" if result.get("status") not in NODE_SSH_FAILURE_STATUSES else "FAILED",
                     "action": normalized, "result": result}
 
         if normalized not in TURN_ACTIONS:
@@ -979,6 +1291,22 @@ class CompactTerminalTools:
             return {"status": "FAILED", "error": "INVALID_ACTION",
                     "allowed": allowed, "aliases": aliases}
 
+        # Issue #118: with the legacy queue retired (production), `start`
+        # persists a supervised direct task FIRST and returns its durable
+        # task_id; the send is the atomic node-side idle guard only. Before
+        # this, start returned TASK_STARTED/SUBMIT_CONFIRMED with task_id=null.
+        if (normalized == "start" or (normalized in {"send", "send_wait"} and long_task)) and not queue_submission_enabled():
+            if not target or not text:
+                return {"status": "FAILED", "error": "TARGET_REQUIRED" if not target else "TEXT_REQUIRED", "dispatched": False}
+            if self.direct_tasks is None:
+                return {"status": "FAILED", "error": "DURABLE_SUPERVISOR_UNAVAILABLE",
+                        "action": "start", "dispatched": False,
+                        "next_action": "Restore the durable supervisor before starting work; nothing was sent."}
+            return self._supervised_start(
+                target, text, timeout=timeout,
+                request_key=idempotency_key if idempotency_key is not None else request_key,
+                title=title, metadata=metadata)
+
         # Codex start is an immediate guarded dispatch, regardless of the
         # historical queue opt-in. Never enqueue an idle Codex as a fallback.
         if normalized == "start" and target and text:
@@ -989,17 +1317,6 @@ class CompactTerminalTools:
                     return self._with_label(direct, self._label_send(
                         target, text, direct.get("send", {}), title, metadata))
                 return direct
-
-        # Cached clients may still say start or long_task. With queue off,
-        # translate those into the SAME guarded direct send, never a new
-        # session, queue row, dispatch tick or implicit supervision loop.
-        if not queue_submission_enabled():
-            if normalized == "start" or (normalized in {"send", "send_wait"} and long_task):
-                if normalized == "start":
-                    normalized = "send"
-                if idempotency_key is None:
-                    idempotency_key = request_key
-                long_task = False
 
         # Queue submission is retired for normal public use.  The legacy
         # engine remains for historical/running tasks, but no new queue row is
@@ -1020,6 +1337,17 @@ class CompactTerminalTools:
                 return {"status": "FAILED", "error": "INVALID_ARGUMENT", "action": normalized,
                         "detail": "confirm and args.confirm disagree"}
             args = {**(args if isinstance(args, dict) else {}), "confirm": confirm}
+        if normalized == "delete_session" and confirm_token is not None:
+            # First-class in the published schema (a client that renders
+            # only top-level fields can still confirm); args.confirm_token is
+            # the same value spelled inside args.
+            if not isinstance(confirm_token, str):
+                return {"status": "FAILED", "error": "INVALID_ARGUMENT", "action": normalized,
+                        "detail": "confirm_token must be a string"}
+            if isinstance(args, dict) and "confirm_token" in args and args["confirm_token"] != confirm_token:
+                return {"status": "FAILED", "error": "INVALID_ARGUMENT", "action": normalized,
+                        "detail": "confirm_token and args.confirm_token disagree"}
+            args = {**(args if isinstance(args, dict) else {}), "confirm_token": confirm_token}
 
         if normalized in HEADLESS_ACTIONS:
             manager = getattr(self, "headless", None)
@@ -1034,6 +1362,7 @@ class CompactTerminalTools:
         if normalized in TURN_HANDLER_ACTIONS:
             return self._handler_turn(
                 normalized, target=target, text=text, agent_type=agent_type,
+                required_tools=required_tools,
                 working_directory=working_directory, initial_prompt=initial_prompt,
                 grant_mode=grant_mode, binding=binding, node=node, title=title,
                 priority=priority, metadata=metadata, request_key=request_key,
@@ -1097,6 +1426,7 @@ class CompactTerminalTools:
                 queued = self._handler_turn(
                     "enqueue_task", target=target, text=text,
                     agent_type=agent_type, working_directory=working_directory,
+                    required_tools=required_tools,
                     initial_prompt=initial_prompt, grant_mode=grant_mode,
                     binding=binding, node=node, title=title, priority=priority,
                     metadata={**(metadata or {}), "long_task": True},
@@ -1164,6 +1494,10 @@ class CompactTerminalTools:
         if error := self._validate_wait(timeout, poll_interval):
             return error
         deadline = self.monotonic() + min(float(timeout), SYNC_WAIT_BUDGET_SECONDS)
+        # Capture the pre-send baseline first: execution evidence for this
+        # send is a transition from that state, so work already RUNNING /
+        # WAITING_INPUT before the send cannot satisfy the wait (#188).
+        baseline_state = self._capture_send_baseline(target, deadline)
         sent = self.send_task(target, text, wait_for_accept=True,
                               timeout=min(float(timeout), MAX_SEND_WAIT_SECONDS),
                               idempotency_key=idempotency_key)
@@ -1175,7 +1509,9 @@ class CompactTerminalTools:
         label = self._label_send(target, text, sent, title, metadata)
         waited = self.wait_for_state(target, states, timeout=timeout,
                                      poll_interval=poll_interval,
-                                     tail_lines=tail_lines, _deadline=deadline)
+                                     tail_lines=tail_lines, _deadline=deadline,
+                                     _require_execution=True,
+                                     _baseline_state=baseline_state)
         return self._with_label(
             self._annotate({"status": waited.get("status", "FAILED"),
                             "action": normalized, "send": sent, "wait": waited}, target),
@@ -1296,13 +1632,265 @@ class CompactTerminalTools:
         return {**result, "action": action}
 
 
+    def _supervised_start(self, target: str, text: str, *, timeout: float,
+                          request_key: str | None, title: str | None = None,
+                          metadata: dict | None = None) -> dict[str, Any]:
+        """`action=start` as a durable, deduplicated, idle-guarded task.
+
+        Order matters: (1) replay of a known key returns the SAME task and
+        never sends; (2) the authorization/idle preflight refuses without
+        persisting anything (start is not a queue); (3) the supervisor
+        persists the dt_ row, then types through `send_guarded` only.
+        """
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or not 0 < timeout <= MAX_SEND_WAIT_SECONDS):
+            return {"status": "FAILED", "error": "INVALID_TIMEOUT"}
+        if request_key is not None and (not isinstance(request_key, str) or
+                not request_key or len(request_key) > 200 or "\x00" in request_key):
+            return {"status": "FAILED", "error": "INVALID_IDEMPOTENCY_KEY"}
+        key = request_key or str(uuid.uuid4())
+        base = {"action": "start", "mode": "supervised", "session": target,
+                "request_key": key, "client_polling": False}
+        supervisor = self.direct_tasks
+        task_key = "turn-start:" + key
+        existing = supervisor.store.by_idempotency_key(task_key)
+        if existing is not None:
+            if not self._same_start(existing, target, text):
+                return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT",
+                        "task_id": existing["task_id"]}
+            return self._supervised_receipt(base, supervisor.get(existing["task_id"], refresh=False),
+                                            deduplicated=True)
+        # A key already answered by the pre-#118 direct path is never re-sent.
+        audit = getattr(self.terminal, "audit", None)
+        if audit is not None:
+            legacy_direct = audit.get_idempotent_result(
+                "codex-direct-start:" + hashlib.sha256(key.encode()).hexdigest())
+            if legacy_direct is not None:
+                return {**base, "status": "FAILED", "error": "EXISTING_DIRECT_START",
+                        "previous": legacy_direct.get("result"),
+                        "next_action": "Inspect the earlier direct start; no automatic resend."}
+        legacy_lookup = self.handlers.get("legacy_task_by_request_key")
+        legacy = legacy_lookup(key) if legacy_lookup is not None else None
+        if legacy:
+            return {**base, "status": "FAILED", "error": "EXISTING_QUEUE_TASK",
+                    "task_id": legacy["id"], "task_state": legacy["status"],
+                    "next_action": "Inspect the existing queue task; no automatic migration or resend."}
+        try:
+            before = self._bounded_read(("supervised-start", target),
+                lambda: self._status(target, timeout_seconds=float(timeout)), min(float(timeout), 2.0))
+        except Exception:
+            return {**base, "status": "FAILED", "error": "DIRECT_STATUS_UNAVAILABLE", "dispatched": False}
+        if before.get("error"):
+            return {**base, "status": "FAILED", "error": before["error"], "dispatched": False}
+        if before.get("allowed") is False or before.get("exists") is False:
+            return {**base, "status": "FAILED", "error": "TARGET_NOT_AUTHORIZED", "dispatched": False}
+        if before.get("state") != "IDLE" or before.get("input_required"):
+            return {**base, "status": "FAILED", "error": "DIRECT_TARGET_NOT_IDLE", "dispatched": False,
+                    "task_state": before.get("state", "UNKNOWN")}
+        result = supervisor.start(target, text=text, idempotency_key=task_key, require_idle=True)
+        if result.get("deduplicated"):
+            # Lost a race with a concurrent start under the same key: the
+            # store dedups on the key alone, so re-check the content here or
+            # this caller would be told its never-persisted prompt is running.
+            winner = supervisor.store.by_idempotency_key(task_key)
+            if winner is not None and not self._same_start(winner, target, text):
+                return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT",
+                        "task_id": winner["task_id"], "dispatched": False}
+        if result.get("status") == "FAILED" and "task" not in result:
+            return {**base, **result, "dispatched": False}
+        if result.get("error") == "TARGET_HAS_ACTIVE_SUPERVISED_TASK":
+            return {**base, **result, "dispatched": False}
+        receipt = self._supervised_receipt(base, result, deduplicated=bool(result.get("deduplicated")))
+        # Label the actual accepted target, including logical bindings. Replays
+        # and refused/uncertain input never replace existing task labels.
+        if (self.task_labels is not None and receipt.get("task_id")
+                and not receipt.get("deduplicated") and not result.get("error")
+                and receipt.get("receipt") in {"SUBMIT_CONFIRMED", "EXECUTION_ACCEPTED"}):
+            try:
+                node_id, name = self.task_labels.split_target(target)
+                label = self.task_labels.on_task(
+                    node_id=before.get("node_id") or node_id,
+                    session=before.get("session") or name, text=text,
+                    title=title, metadata=metadata, task_id=receipt["task_id"],
+                    request_key=key, source="supervised")
+                self._with_label(receipt, label)
+            except Exception:
+                pass
+        return receipt
+
+    @staticmethod
+    def _same_start(task: dict[str, Any], target: str, text: str) -> bool:
+        from .direct_task import TASK_ID_PLACEHOLDER
+        # The supervisor stores executable steps with its generated ID
+        # substituted. Compare the replay in that same representation.
+        replay_text = text.replace(TASK_ID_PLACEHOLDER, task["task_id"])
+        return task["target"] == target and (task["steps"] or [None])[0] == replay_text
+
+    @staticmethod
+    def _supervised_receipt(base: dict[str, Any], result: dict[str, Any], *,
+                            deduplicated: bool) -> dict[str, Any]:
+        task = result.get("task") or {}
+        state = task.get("state")
+        if state in ("BLOCKED", "DISPATCH_UNCERTAIN") or result.get("status") == "BLOCKED":
+            status = "BLOCKED"
+        elif state in ("FAILED", "CANCELLED"):
+            status = "FAILED"
+        elif state == "DONE":
+            status = "DONE"
+        elif task.get("running_confirmed"):
+            status = "TASK_STARTED"
+        else:
+            status = "TASK_ACCEPTED"
+        return {**base, "status": status, "task_id": task.get("task_id"), "task_state": state,
+                "receipt": task.get("receipt"), "running_confirmed": bool(task.get("running_confirmed")),
+                "dispatched": (task.get("dispatches") or 0) > 0 and task.get("receipt") != "NOT_SENT",
+                "deduplicated": deduplicated, "submission_id": task.get("submission_id"),
+                "reason": task.get("reason"),
+                "next_action": task.get("next_action") or "supervise_status(task_id) when asked",
+                "task": task}
+
+    def _direct_owner_hint(self, target: str) -> tuple[str, Any | None]:
+        """Use one fresh, identity-bearing ACTIVE owner as a hint.
+
+        Rescoped from #139/#105, fenced by the P1 owner-hint fix. A
+        bare-name status read can trigger a slow fleet scan; a unique
+        durable ACTIVE owner lets the probe go straight to the qualified
+        target. The hint is never authority and must not override
+        AMBIGUOUS_SESSION on stale evidence:
+
+        * exactly one ACTIVE owner (two or more never guesses);
+        * freshly confirmed -- ACTIVE rows never expire on their own
+          (only a complete listing from the owner marks MISSING), so
+          `last_confirmed_at` must be within OWNER_HINT_FRESH_SECONDS;
+        * identity-bearing -- the row must name the instance
+          (`instance_id` and/or `created_epoch`) so the live status can
+          be verified against it before anything is typed (see
+          `_owner_identity_matches`); a row without identity, a stale
+          row, or a live status that does not match falls back to
+          bare-name resolution, ambiguity check included.
+
+        Explicit qualified targets and bindings are exact and never
+        hinted. Returns (probe_target, owner_row_or_None).
+        """
+        if "/" in target or target.startswith(("binding:", "session:")):
+            return target, None
+        # A bare name that matches a binding is a pinned binding instance
+        # (see _resolve), not a session name: hinting it to node/target
+        # would bypass the pin and could send to a different machine.
+        try:
+            kind, _ = self._resolve(target)
+        except Exception:  # noqa: BLE001 -- a hint must never break dispatch
+            return target, None
+        if kind == "binding":
+            return target, None
+        ownership = getattr(self.controller, "ownership", None)
+        if ownership is None or not hasattr(ownership, "owners"):
+            return target, None
+        try:
+            active = [row for row in ownership.owners(target)
+                      if getattr(row, "state", None) == "ACTIVE"]
+        except Exception:  # noqa: BLE001 -- a hint must never break dispatch
+            return target, None
+        if len(active) != 1:
+            return target, None
+        row = active[0]
+        node_id = getattr(row, "node_id", None)
+        if not isinstance(node_id, str) or not node_id or "/" in node_id:
+            return target, None
+        confirmed = getattr(row, "last_confirmed_at", None)
+        if (isinstance(confirmed, bool) or not isinstance(confirmed, (int, float))
+                or not math.isfinite(confirmed)):
+            return target, None
+        age = self.wall_clock() - float(confirmed)
+        if age > OWNER_HINT_FRESH_SECONDS or age < -OWNER_HINT_CLOCK_SKEW_SECONDS:
+            return target, None
+        instance_id = getattr(row, "instance_id", None)
+        created_epoch = getattr(row, "created_epoch", None)
+        has_instance = isinstance(instance_id, str) and bool(instance_id)
+        has_created = (isinstance(created_epoch, (int, float))
+                       and not isinstance(created_epoch, bool) and created_epoch > 0)
+        if not (has_instance or has_created):
+            return target, None
+        return f"{node_id}/{target}", row
+
+    @staticmethod
+    def _owner_identity_matches(owner: Any, status: dict[str, Any]) -> bool:
+        """Live status must be the very instance the owner row names.
+
+        At least one identity pair must be comparable and every
+        comparable pair must agree; unverifiable is a mismatch
+        (fail closed to bare-name resolution). `instance_id` is
+        `session_id@created_epoch`; status may carry it directly or as
+        `session_id` + `created_epoch` (core._status_payload).
+        """
+        node_id = status.get("node_id")
+        if node_id is not None and node_id != getattr(owner, "node_id", None):
+            return False
+        owner_instance = getattr(owner, "instance_id", None)
+        status_instance = status.get("instance_id")
+        if not (isinstance(status_instance, str) and status_instance):
+            session_id, created = status.get("session_id"), status.get("created_epoch")
+            status_instance = (f"{session_id}@{int(created)}"
+                               if session_id and isinstance(created, (int, float))
+                               and not isinstance(created, bool) else None)
+        owner_created = getattr(owner, "created_epoch", None)
+        if not (isinstance(owner_created, (int, float))
+                and not isinstance(owner_created, bool) and owner_created > 0):
+            owner_created = None
+            if isinstance(owner_instance, str) and "@" in owner_instance:
+                tail = owner_instance.rsplit("@", 1)[1]
+                owner_created = int(tail) if tail.isdigit() else None
+        status_created = status.get("created_epoch")
+        if not (isinstance(status_created, (int, float))
+                and not isinstance(status_created, bool) and status_created > 0):
+            status_created = None
+        checks: list[bool] = []
+        if isinstance(owner_instance, str) and owner_instance and status_instance:
+            checks.append(owner_instance == status_instance)
+        if owner_created is not None and status_created is not None:
+            checks.append(int(owner_created) == int(status_created))
+        return bool(checks) and all(checks)
+
+    def _owner_hint_still_valid(self, target: str, owner: Any) -> bool:
+        """Re-check the hint immediately before typing: still the unique,
+        fresh ACTIVE owner, same instance/generation as probed."""
+        probe_target, current = self._direct_owner_hint(target)
+        if current is None or probe_target != f"{getattr(owner, 'node_id', None)}/{target}":
+            return False
+        for field in ("node_id", "instance_id", "created_epoch", "generation"):
+            if getattr(current, field, None) != getattr(owner, field, None):
+                return False
+        return True
+
     def _codex_direct_start(self, target: str, text: str, *, timeout: float,
                             request_key: str | None) -> dict[str, Any] | None:
         """Immediate Codex startup; None preserves non-Codex legacy behavior.
 
-        The audit reservation is written before input. Its pending result is
-        durable too: a crash or concurrent retry can inspect/recover the same
-        submission, but can never replay the text through this entry point.
+        The audit reservation is written before the first status probe (phase
+        PREFLIGHT) and again before input (phase SEND). A probe that cannot
+        observe the target is stored as retryable with input_sent=False; the
+        same key may then re-run exactly once at a time (compare-and-swap).
+        Anything past PREFLIGHT is never replayed through this entry point.
+
+        OWNERSHIP FENCE. Each call that takes the key gets a fresh random
+        ``generation`` in its PREFLIGHT record. Every later write by that call
+        (the preflight error receipt, the non-Codex delegation marker, the
+        PREFLIGHT -> SEND step and every final receipt) is a compare-and-swap
+        from the exact record this call last wrote. If a newer call reclaimed
+        the key meanwhile (a stale PREFLIGHT), the swap fails and this call
+        returns the CURRENT receipt without sending, delegating or writing.
+
+        ATOMIC INITIAL CLAIM. A keyed call claims the key and writes its
+        complete PREFLIGHT record (digest, generation, timestamps,
+        input_sent=False) in one SQLite transaction, timed after the write
+        lock; it owns the key only once that commits, and the committed record
+        is the start of its compare-and-swap chain. The key is never visible
+        as a bare NULL claim, so a stalled claimant can never later write
+        over a newer owner. A bare NULL claim left by an older writer is in
+        progress while fresh and HELD for an operator once stale: age alone
+        is never proof that nothing was sent. A database error or an
+        uncertain commit fails closed: no probe, no send, reconcile with the
+        same key only.
         """
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(timeout) or not 0 < timeout <= MAX_SEND_WAIT_SECONDS):
@@ -1314,43 +1902,294 @@ class CompactTerminalTools:
         cache_key = "codex-direct-start:" + hashlib.sha256(key.encode()).hexdigest()
         digest = hashlib.sha256(json.dumps([target, text], ensure_ascii=False).encode()).hexdigest()
         audit = getattr(self.terminal, "audit", None)
-        if audit is not None:
-            saved = audit.get_idempotent_result(cache_key)
-            if saved is not None:
-                if saved.get("request_digest") != digest:
-                    return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
-                return saved["result"]
         if not hasattr(self.controller, "terminal_status"):
-            return None
-        deadline = self.monotonic() + float(timeout)
-        def observe() -> dict[str, Any]:
-            remaining = max(0.0, deadline - self.monotonic())
-            return self._bounded_read(("direct-start", target),
-                lambda: self._status(target, timeout_seconds=remaining), min(remaining, 2.0))
-        try:
-            before = observe()
-        except Exception:
-            return {"status": "FAILED", "error": "DIRECT_STATUS_UNAVAILABLE", "dispatched": False}
-        if before.get("error"):
-            return {"status": "FAILED", "error": before["error"], "dispatched": False}
-        if before.get("agent_type") != "codex":
-            return None
+            saved = audit.get_idempotent_result(cache_key) if audit is not None else None
+            if saved is None:
+                return None
+            if saved.get("request_digest") != digest:
+                return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+            prior = saved.get("result") or {}
+            return None if prior.get("status") == DIRECT_START_DELEGATED else prior
         base = {"action": "start", "mode": "direct", "session": target,
                 "request_key": key, "idempotency_key": cache_key,
                 "dispatched": False, "client_polling": False}
-        if audit is None:
-            return {**base, "status": "FAILED", "error": "DIRECT_AUDIT_UNAVAILABLE"}
         pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS",
                    "next_action": "Inspect this request; do not resend with a new key."}
-        if not audit.claim_idempotency_key(cache_key):
+        generation = uuid.uuid4().hex
+
+        def record(result: dict[str, Any]) -> dict[str, Any]:
+            return {"request_digest": digest, "result": result}
+
+        def uncertain(error: str) -> dict[str, Any]:
+            return {**base, "status": "FAILED", "error": error,
+                    "next_action": ("Ownership of this request is uncertain after a database "
+                                    "error. Reconcile with the same idempotency key only; "
+                                    "do not resend with a new key.")}
+
+        # The stored record this call owns, or None while it owns nothing.
+        held: dict[str, Any] = {"record": None}
+
+        def current_receipt() -> dict[str, Any]:
+            """What a call that lost the key answers: the newer owner's
+            receipt, unchanged. A delegation marker is not a receipt, and the
+            loser must not delegate a second time, so it gets an explicit
+            nothing-sent answer instead."""
+            try:
+                saved = audit.get_idempotent_result(cache_key)
+            except Exception:  # noqa: BLE001 -- unknown state: never guess a receipt
+                return uncertain("DIRECT_START_STATE_UNCERTAIN")
+            latest = (saved or {}).get("result")
+            if not latest:
+                # No stored outcome (bare claim): whether anything was sent is unknown.
+                return {**pending, "dispatched": None, "input_sent": None}
+            if saved.get("request_digest") != digest:
+                # Not this request's record: never echo another request's receipt.
+                return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+            if latest.get("status") == DIRECT_START_DELEGATED:
+                return {**base, "status": "FAILED", "error": "DIRECT_START_OWNERSHIP_LOST",
+                        "input_sent": False, "delegated_by": "another call with this key",
+                        "next_action": "Another call with this key owns it. Inspect; do not resend."}
+            return latest
+
+        def owned_write(result: dict[str, Any]) -> bool:
+            """Compare-and-swap from the record this call holds. False means
+            ownership was lost: nothing was written."""
+            if held["record"] is None:
+                return False
+            try:
+                swapped = audit.reclaim_idempotent_result(cache_key, held["record"], record(result))
+            except Exception:  # noqa: BLE001 -- a failed or uncertain write is not ownership
+                held["record"] = None
+                return False
+            if not swapped:
+                return False
+            held["record"] = record(result)
+            return True
+
+        # Set just before send_task: from then on input may have reached the
+        # target, and SEND is never reclaimed by another call.
+        send_attempted = {"value": False}
+
+        def truthful_prior(prior: dict[str, Any]) -> bool:
+            """A stored receipt that proves what happened; a racing
+            UNCERTAIN/pending write must never clobber it."""
+            return (prior.get("status") in ("TASK_DISPATCHED", "TASK_STARTED")
+                    or (prior.get("status") == "FAILED"
+                        and prior.get("retryable") is True
+                        and prior.get("input_sent") is False))
+
+        def finish(result: dict[str, Any]) -> dict[str, Any]:
+            if not persist_preflight:  # keyless start: the key is unique to this call
+                if audit is None:
+                    return result
+                if held["record"] is None:
+                    # First write settles the owned bare claim
+                    # (owner-checked, P1 #6): a blind store here could
+                    # clobber a newer owner's record if this call lost
+                    # the claim while stalled. On failure fall through
+                    # to the lost-ownership answers below, which return
+                    # a truthful prior instead of overwriting it.
+                    if audit.store_idempotent_result(cache_key, record(result),
+                                                     owner_id=generation):
+                        held["record"] = record(result)
+                        return result
+                else:
+                    # CAS, never unconditional store: at the deadline the
+                    # late-dispatch updater races this write, and a blind
+                    # store clobbered its truthful receipt with UNCERTAIN
+                    # (check-then-store was still a race). Every write
+                    # swaps from the record this call holds, and a lost
+                    # swap re-reads: a truthful prior wins, an eligible
+                    # prior is retried from (bounded).
+                    for _attempt in range(8):
+                        try:
+                            swapped = audit.reclaim_idempotent_result(
+                                cache_key, held["record"], record(result))
+                        except Exception:  # noqa: BLE001
+                            swapped = False
+                        if swapped:
+                            held["record"] = record(result)
+                            return result
+                        try:
+                            saved = audit.get_idempotent_result(cache_key)
+                        except Exception:  # noqa: BLE001
+                            return result
+                        if not saved or saved.get("request_digest") != digest:
+                            return result
+                        prior = saved.get("result") or {}
+                        stronger = (result.get("status") == "TASK_STARTED"
+                                    and prior.get("status") == "TASK_DISPATCHED")
+                        if truthful_prior(prior) and not stronger:
+                            held["record"] = saved
+                            return prior
+                        if (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
+                                or prior.get("phase") == "SEND" or stronger):
+                            held["record"] = saved
+                            continue
+                        return prior or result
+                    return result
+            if owned_write(result):
+                return result
+            if send_attempted["value"]:
+                # The late-dispatch updater may have won the CAS and stored
+                # the truthful outcome (confirmed, or gate-prevented
+                # NOT_STARTED) before this UNCERTAIN write: return it.
+                try:
+                    saved = audit.get_idempotent_result(cache_key)
+                except Exception:  # noqa: BLE001
+                    saved = None
+                prior = (saved or {}).get("result") or {}
+                if ((saved or {}).get("request_digest") == digest
+                        and (prior.get("status") in ("TASK_DISPATCHED", "TASK_STARTED")
+                             or (prior.get("status") == "FAILED"
+                                 and prior.get("retryable") is True
+                                 and prior.get("input_sent") is False))):
+                    return prior
+                # The receipt could not be stored after the send. The stored
+                # record is still the SEND pending one (dispatched=False), so
+                # echoing it would wrongly say nothing was sent.
+                return {**base, "status": "FAILED", "error": "DIRECT_RECEIPT_UNCERTAIN",
+                        "dispatched": None, "input_sent": None,
+                        "observed_status": result.get("status"),
+                        "observed_error": result.get("error"),
+                        "next_action": ("Input may have been sent but its receipt could not be "
+                                        "stored. Inspect the target; do not resend.")}
+            return current_receipt()
+
+        # PERSIST BEFORE PROBE. The key is claimed and a PREFLIGHT record is
+        # durable before any status read, so a probe that times out leaves a
+        # recoverable, inspectable "nothing was sent" receipt instead of no
+        # trace at all (the live HP failures had no row anywhere).
+        # A keyless start cannot be retried, so it gets no pre-probe row.
+        persist_preflight = audit is not None and request_key is not None
+        if persist_preflight:
+            def decide(state: str, saved: dict[str, Any] | None, now: float,
+                       age: float | None) -> dict[str, Any] | None:
+                """Runs under the claim's write lock: what to write, if anything."""
+                fresh = record({**pending, "phase": "PREFLIGHT", "input_sent": False,
+                                "preflight_started_at": now, "generation": generation})
+                if state == "ABSENT":
+                    return fresh
+                if state != "RESULT" or saved.get("request_digest") != digest:
+                    return None
+                prior = saved.get("result") or {}
+                # Only a PREFLIGHT that sent nothing is ever re-run; SEND and
+                # completed receipts are final for this entry point.
+                if prior.get("phase") != "PREFLIGHT" or prior.get("input_sent") is not False:
+                    return None
+                if prior.get("retryable") is True:
+                    return fresh
+                try:
+                    started = float(prior.get("preflight_started_at") or 0)
+                except (TypeError, ValueError):
+                    return None
+                stale = (prior.get("error") == "DIRECT_DISPATCH_IN_PROGRESS"
+                         and now - started > DIRECT_START_PREFLIGHT_STALE_SECONDS)
+                return fresh if stale else None
+
+            try:
+                claim = audit.claim_idempotent_record(cache_key, decide)
+            except Exception:  # noqa: BLE001 -- lock, write or commit failure
+                return {**uncertain("DIRECT_START_CLAIM_UNCERTAIN"), "input_sent": False}
+            if claim["committed"] is not None:
+                held["record"] = claim["committed"]  # owned only now, after commit
+            elif claim["state"] == "NULL":
+                age = claim["age"]
+                # A bare NULL claim records no outcome: an older writer may
+                # already have sent, so dispatch is unknown, never False.
+                if age is not None and 0 <= age <= DIRECT_START_LEGACY_NULL_FRESH_SECONDS:
+                    # claimed by a concurrent call that has not stored yet
+                    return {**pending, "dispatched": None, "input_sent": None}
+                return {**base, "status": "FAILED", "error": "DIRECT_START_LEGACY_CLAIM_HOLD",
+                        "dispatched": None,
+                        "prior_dispatch": "UNKNOWN", "operator_gate": "verified legacy recovery",
+                        "next_action": ("An older writer claimed this key and recorded no "
+                                        "outcome, so whether it sent is unknown. An operator "
+                                        "must verify it before any retry; do not resend with "
+                                        "a new key.")}
+            else:
+                saved = claim["saved"] or {}
+                if saved.get("request_digest") != digest:
+                    return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
+                prior = saved.get("result") or {}
+                if prior.get("status") == DIRECT_START_DELEGATED:
+                    return None  # first call decided: not Codex, legacy path owns it
+                return prior
+
+        status_target, hint_owner = self._direct_owner_hint(target)
+        deadline = self.monotonic() + float(timeout)
+        # The pre-send probe may retry inside the request, but leaves a reserve
+        # for the post-send RUNNING confirmation.
+        preflight_deadline = deadline - min(DIRECT_START_PREFLIGHT_SECONDS, float(timeout) / 2)
+        owner = object()
+        probe = {"attempts": 0, "started": self.monotonic()}
+
+        def observe(until: float, *, retry: bool = False,
+                    probe_target: str | None = None) -> dict[str, Any]:
+            probe_target = probe_target or status_target
+            while True:
+                budget = min(max(0.0, until - self.monotonic()), DIRECT_START_PREFLIGHT_SECONDS)
+                probe["attempts"] += 1
+                result = self._bounded_read(
+                    ("direct-start", probe_target),
+                    lambda budget=budget: self._status(probe_target, timeout_seconds=budget),
+                    budget, owner=owner)
+                if (not retry or result.get("error") not in DIRECT_START_TRANSIENT_ERRORS
+                        or until - self.monotonic() <= 0.05):
+                    return result
+                self.sleep(min(.25, max(0.0, until - self.monotonic())))
+
+        def preflight_view(error: str | None) -> dict[str, Any]:
+            return {"attempts": probe["attempts"], "error": error,
+                    "elapsed_ms": int(1000 * max(0.0, self.monotonic() - probe["started"]))}
+
+        try:
+            before = observe(max(preflight_deadline, self.monotonic() + 0.001), retry=True)
+        except Exception:
+            before = {"error": "DIRECT_STATUS_UNAVAILABLE"}
+        if hint_owner is not None and (before.get("error")
+                                       or not self._owner_identity_matches(hint_owner, before)):
+            # The hint is never authority: a hinted probe that errors or
+            # whose live instance is not the recorded instance must not
+            # decide routing (that is how a stale ACTIVE row sent input
+            # to the wrong session, bypassing AMBIGUOUS_SESSION). Fall
+            # back to bare-name resolution, ambiguity check included,
+            # inside the same preflight budget.
+            status_target, hint_owner = target, None
+            try:
+                before = observe(max(preflight_deadline, self.monotonic() + 0.001),
+                                 retry=True, probe_target=target)
+            except Exception:
+                before = {"error": "DIRECT_STATUS_UNAVAILABLE"}
+        if before.get("error"):
+            failed = {**base, "status": "FAILED", "error": before["error"], "dispatched": False,
+                      "input_sent": False, "retryable": True, "phase": "PREFLIGHT",
+                      "preflight": preflight_view(before["error"]),
+                      "next_action": "Nothing was sent. Retry with the same idempotency key."}
+            return finish(failed) if persist_preflight else failed
+        if before.get("agent_type") != "codex":
+            if persist_preflight and not owned_write({"status": DIRECT_START_DELEGATED}):
+                return current_receipt()  # a newer owner decides; never delegate twice
+            return None
+        if audit is None:
+            return {**base, "status": "FAILED", "error": "DIRECT_AUDIT_UNAVAILABLE"}
+        base = {**base, "preflight": preflight_view(None)}
+        pending = {**base, "status": "FAILED", "error": "DIRECT_DISPATCH_IN_PROGRESS", "phase": "SEND",
+                   "next_action": "Inspect this request; do not resend with a new key."}
+        if persist_preflight:
+            pending = {**pending, "generation": generation}
+            # PREFLIGHT -> SEND is a compare-and-swap from THIS call's own
+            # PREFLIGHT record (generation included): if a stalled call was
+            # reclaimed as stale in the meantime, exactly one may go on to send.
+            if not owned_write(pending):
+                return current_receipt()
+        elif not audit.claim_idempotency_key(cache_key, owner_id=generation):
             saved = audit.get_idempotent_result(cache_key)
             if saved is not None and saved.get("request_digest") != digest:
                 return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
             return saved["result"] if saved else pending
-        def finish(result: dict[str, Any]) -> dict[str, Any]:
-            audit.store_idempotent_result(cache_key, {"request_digest": digest, "result": result})
-            return result
-        finish(pending)
+        else:
+            finish(pending)
         try:
             legacy_lookup = self.handlers.get("legacy_task_by_request_key")
             legacy = legacy_lookup(key) if legacy_lookup is not None else None
@@ -1362,25 +2201,176 @@ class CompactTerminalTools:
                     or before.get("exists") is False or before.get("allowed") is False):
                 return finish({**base, "status": "FAILED", "error": "DIRECT_TARGET_NOT_IDLE",
                                "task_state": before.get("state", "UNKNOWN")})
-            sent = self.send_task(target, text, timeout=float(timeout), idempotency_key=cache_key + ":send",
-                                  require_idle=True)
+            if hint_owner is not None and not self._owner_hint_still_valid(target, hint_owner):
+                # Ownership changed between probe and typing (new instance,
+                # second ACTIVE owner, freshness expired): nothing was
+                # sent, so a same-key retry re-resolves from scratch.
+                return finish({**base, "status": "FAILED", "error": "OWNER_HINT_STALE",
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
+                               "next_action": "Nothing was sent. Retry with the same idempotency key."})
+            remaining = deadline - self.monotonic()
+            if remaining <= 0:
+                # Nothing was attempted, so this receipt must be reclaimable
+                # by a same-key retry exactly like a preflight error:
+                # phase PREFLIGHT + retryable + input_sent False is what
+                # decide() accepts. Without it the retry the next_action
+                # promises would return this FAILED receipt forever.
+                return finish({**base, "status": "FAILED",
+                               "error": "DIRECT_START_DEADLINE_EXCEEDED",
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
+                               "next_action": "Nothing was sent. Retry with the same idempotency key."})
+            send_attempted["value"] = True
+            dispatch_base = dict(base)
+
+            def late_update(sent_late: dict[str, Any]) -> None:
+                """Truthfully replace the UNCERTAIN receipt when the bounded
+                dispatch lands after the caller deadline. CAS from the exact
+                stored record, only over this request's SEND-pending or
+                TASK_SUBMIT_UNCERTAIN receipt; anything else is left alone.
+                Only outcomes that prove what happened update the receipt:
+                SUBMIT_CONFIRMED, the deadline gate's NOT_STARTED (nothing
+                typed), and IDLE_GUARD_UNSUPPORTED (nothing reached the
+                pane). Every other late result keeps UNCERTAIN."""
+                if sent_late.get("_dispatch_state") == "NOT_STARTED":
+                    updated = {**dispatch_base, "status": "FAILED",
+                               "error": sent_late.get("error"),
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED",
+                               "task_state": "NOT_STARTED",
+                               "late_dispatch_gate": True,
+                               "next_action": "Nothing was sent. Retry with the same idempotency key."}
+                elif sent_late.get("status") == "SUBMIT_CONFIRMED":
+                    updated = {**dispatch_base, "status": "TASK_DISPATCHED",
+                               "error": "EXECUTION_UNVERIFIED",
+                               "task_state": "START_UNVERIFIED",
+                               "execution_state": "UNVERIFIED",
+                               "dispatched": True, "input_sent": True,
+                               "delivery_state": "SUBMIT_CONFIRMED",
+                               "dispatch_state": "CONFIRMED",
+                               "send": sent_late,
+                               "submission_id": sent_late.get("submission_id"),
+                               "late_dispatch_confirmed": True,
+                               "next_action": ("Inspect the confirmed submission; execution is "
+                                               "unverified. Do not resend.")}
+                elif sent_late.get("reason") == "IDLE_GUARD_UNSUPPORTED":
+                    updated = {**dispatch_base, "status": "FAILED",
+                               "error": "IDLE_GUARD_UNSUPPORTED",
+                               "dispatched": False, "input_sent": False,
+                               "send": sent_late,
+                               "submission_id": sent_late.get("submission_id"),
+                               "next_action": ("Do not retry start on this node: the node agent "
+                                               "lacks the idle-guarded route. Upgrade the node agent, "
+                                               "or use action=supervise for a durable task_id.")}
+                else:
+                    return
+                # Bounded CAS retry: at the deadline the caller's own
+                # UNCERTAIN write races this update -- a one-shot swap
+                # from the SEND-pending record lost that race and left
+                # TASK_SUBMIT_UNCERTAIN standing forever even though the
+                # outcome was proven. Re-read and swap again from the
+                # fresh record while it is still this request's SEND /
+                # UNCERTAIN receipt; a truthful receipt already stored
+                # (by either writer) ends the loop.
+                for _attempt in range(8):
+                    try:
+                        saved = audit.get_idempotent_result(cache_key)
+                    except Exception:  # noqa: BLE001 -- leave UNCERTAIN standing
+                        return
+                    if not saved or saved.get("request_digest") != digest:
+                        return
+                    prior = saved.get("result") or {}
+                    if truthful_prior(prior):
+                        return
+                    if not (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
+                            or prior.get("phase") == "SEND"):
+                        return
+                    try:
+                        if audit.reclaim_idempotent_result(
+                                cache_key, saved, record(updated)):
+                            return
+                    except Exception:  # noqa: BLE001 -- retry bounded, then leave UNCERTAIN
+                        continue
+
+            sent = self._bounded_dispatch(
+                cache_key,
+                lambda: self.send_task(status_target, text, timeout=remaining,
+                                       idempotency_key=cache_key + ":send",
+                                       require_idle=True),
+                remaining, target=status_target, deadline=deadline,
+                on_late_result=late_update)
+            dispatch_state = sent.get("_dispatch_state")
+            if dispatch_state in ("AMBIGUOUS", "IN_PROGRESS"):
+                # The guarded send may or may not have reached the pane.
+                # Never assert dispatched or not, and never auto-replay.
+                return finish({**base, "status": "TASK_SUBMIT_UNCERTAIN",
+                               "error": sent.get("error", "DIRECT_SUBMIT_UNCERTAIN"),
+                               "dispatch_state": "AMBIGUOUS", "dispatched": None,
+                               "input_sent": None,
+                               "delivery_state": "SUBMIT_UNKNOWN",
+                               "task_state": "SUBMIT_UNVERIFIED",
+                               "next_action": "Inspect the durable guarded-send receipt; do not retry or retype."})
+            if dispatch_state == "TARGET_FENCED":
+                # Another dispatch to this target is still in flight (its
+                # caller may already hold TASK_SUBMIT_UNCERTAIN). This call
+                # attempted nothing: truthful, reclaimable, never typed
+                # concurrently with or after the fenced dispatch.
+                return finish({**base, "status": "FAILED", "error": sent.get("error"),
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
+                               "next_action": ("A dispatch to this target is still in flight. "
+                                               "Inspect the target, then retry with the same "
+                                               "idempotency key.")})
+            if dispatch_state == "NOT_STARTED":
+                # Same reclaimable-receipt contract as the deadline branch
+                # above: the dispatch never started, so a same-key retry
+                # must be able to re-run (decide() requires these fields).
+                return finish({**base, "status": "FAILED", "error": sent.get("error"),
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
+                               "next_action": "Nothing was sent. Retry with the same idempotency key."})
             base = {**base, "send": sent, "submission_id": sent.get("submission_id")}
+            if sent.get("reason") == "IDLE_GUARD_UNSUPPORTED":
+                # Nothing reached the pane. Name the capability gap and the
+                # durable alternative instead of a generic failure (issue #118).
+                return finish({**base, "status": "FAILED", "error": "IDLE_GUARD_UNSUPPORTED",
+                               "next_action": ("Do not retry start on this node: the node agent "
+                                               "lacks the idle-guarded route. Upgrade the node agent, "
+                                               "or use action=supervise for a durable task_id.")})
             if sent.get("status") != "SUBMIT_CONFIRMED":
                 return finish({**base, "status": "FAILED", "error": "DIRECT_SUBMIT_NOT_ACCEPTED",
                                "next_action": "Inspect submission evidence; do not retype the prompt."})
+            # Submission is confirmed from here on: dispatched is True even
+            # if RUNNING is never observed inside the deadline.
+            base = {**base, "dispatched": True, "input_sent": True,
+                    "delivery_state": "SUBMIT_CONFIRMED",
+                    "dispatch_state": "CONFIRMED", "task_state": "START_UNVERIFIED",
+                    "execution_state": "UNVERIFIED"}
             state = "UNKNOWN"
             while self.monotonic() < deadline:
-                after = observe()
+                after = observe(deadline)
                 state = after.get("state", "UNKNOWN")
                 if after.get("error") or after.get("input_required") or state == "WAITING_INPUT":
                     break
                 if state == "RUNNING" and after.get("exists") is not False and after.get("allowed") is not False:
                     return finish({**base, "status": "TASK_STARTED", "task_state": "RUNNING",
+                                   "execution_state": "RUNNING_VERIFIED",
                                    "dispatched": True, "next_action": "none"})
                 self.sleep(min(.25, max(0.0, deadline - self.monotonic())))
-            return finish({**base, "status": "FAILED", "error": "DIRECT_START_NOT_RUNNING",
-                           "task_state": state, "next_action": "Inspect the submission; acceptance is not proof of a running task. Do not resend."})
+            return finish({**base, "status": "TASK_DISPATCHED", "error": "EXECUTION_UNVERIFIED",
+                           "task_state": "START_UNVERIFIED", "verification_state": state,
+                           "next_action": "Inspect the confirmed submission; execution is unverified. Do not resend."})
         except Exception:
+            if base.get("dispatched") is True:
+                return finish({**base, "status": "TASK_DISPATCHED", "error": "EXECUTION_UNVERIFIED",
+                               "task_state": "START_UNVERIFIED", "execution_state": "UNVERIFIED",
+                               "next_action": "Inspect the confirmed submission; execution is unverified. Do not resend."})
             return finish({**base, "status": "FAILED", "error": "DIRECT_DISPATCH_UNCERTAIN",
                            "next_action": "Inspect the durable submission; do not resend."})
 
@@ -1608,7 +2598,7 @@ class CompactTerminalTools:
         return result if isinstance(result, dict) else {"following": bool(result)}
 
     def _handler_turn(self, action: str, *, target: str | None, text: str | None,
-                      agent_type: str, working_directory: str | None,
+                      agent_type: str, required_tools: tuple[str, ...], working_directory: str | None,
                       initial_prompt: str | None, grant_mode: str,
                       binding: str | None, node: str, title: str | None,
                       priority: int, metadata: dict[str, Any] | None,
@@ -1631,6 +2621,13 @@ class CompactTerminalTools:
         is the same function the standalone tool calls -- so routing a verb
         through `turn` can never be a weaker path than calling it directly.
         """
+        if (action == "task_status" and isinstance(task_id, str)
+                and task_id.strip().startswith("dt_") and self.direct_tasks is not None):
+            # Issue #118: `start` returns supervised dt_ ids. The monitor
+            # bridge (ProjectFlow) reads receipts back through task_status, so
+            # answer them from the durable supervisor, not the legacy queue.
+            result = self.direct_tasks.get(task_id.strip(), refresh=False)
+            return {"status": result.get("status", "FAILED"), "action": action, "result": result}
         handler = self.handlers.get(TURN_HANDLER_ACTIONS[action])
         if handler is None:
             # An honest refusal, not a silent no-op: this deployment did not
@@ -1766,9 +2763,11 @@ class CompactTerminalTools:
             return {"status": status, "action": action, "result": result}
 
         if action == "delete_session" and args is not None:
-            if not isinstance(args, dict) or set(args) - {"confirm"} or type(args.get("confirm", False)) is not bool:
+            if (not isinstance(args, dict) or set(args) - {"confirm", "confirm_token"}
+                    or type(args.get("confirm", False)) is not bool
+                    or not isinstance(args.get("confirm_token", ""), str)):
                 return {"status": "FAILED", "error": "INVALID_ARGUMENT", "action": action,
-                        "detail": "delete args must contain only boolean confirm"}
+                        "detail": "delete args may contain only boolean confirm and string confirm_token"}
 
         calls: dict[str, Callable[[], Any]] = {
             # Not routed through `args`: the payload is large and the path is
@@ -1788,9 +2787,9 @@ class CompactTerminalTools:
             "create_session": lambda: handler(
                 target.strip(), agent_type=agent_type, working_directory=working_directory,
                 initial_prompt=initial_prompt, grant_mode=grant_mode, binding=binding,
-                node=node),
-            "delete_session": lambda: (handler(target.strip(), confirm=args["confirm"])
-                                        if args and "confirm" in args else handler(target.strip())),
+                node=node, **({"required_tools": required_tools} if required_tools else {})),
+            "delete_session": lambda: handler(target.strip(), **{
+                key: args[key] for key in ("confirm", "confirm_token") if args and key in args}),
             "enqueue_task": lambda: handler(
                 target.strip(), text, title=title, priority=priority,
                 metadata=metadata, request_key=request_key),
@@ -1816,3 +2815,44 @@ class CompactTerminalTools:
                 label = None
             self._with_label(response, label)
         return response
+
+
+def make_direct_task_supervisor(tools: "CompactTerminalTools", store: Any, *,
+                                accept_wait_seconds: float = 6.0, clock: Any = None,
+                                sleep: Any = None, admit: Any = None,
+                                repo_probe: Any = None) -> Any:
+    """Production wiring for DirectTaskSupervisor (one place, also used by tests).
+
+    Every dispatch and observation goes through `tools`' own guarded, bounded
+    send/status/tail, so authorization is re-checked on every call.
+    `send_guarded` is the atomic node-side idle guard (issue #118).
+    """
+    from .direct_task import DirectTaskSupervisor
+
+    extra: dict[str, Any] = {}
+    if clock is not None:
+        extra["clock"] = clock
+    if sleep is not None:
+        extra["sleep"] = sleep
+    if admit is not None:
+        extra["admit"] = admit
+    if repo_probe is not None:
+        extra["repo_probe"] = repo_probe
+    return DirectTaskSupervisor(
+        store,
+        send=lambda target, text, key: tools.send_task(target, text, idempotency_key=key),
+        send_guarded=lambda target, text, key: tools.send_task(
+            target, text, idempotency_key=key, require_idle=True),
+        status=lambda target: tools._bounded_read(
+            ("direct-task-status", target),
+            lambda: tools._status(target, timeout_seconds=8), 10),
+        tail=lambda target, lines: tools._bounded_read(
+            ("direct-task-tail", target, lines),
+            lambda: tools._tail(target, lines), 10),
+        # Stuck-composer recovery: the guarded activate-only send (empty
+        # text + Enter) submits the composer's OWN content and refuses on
+        # an empty composer -- it can never retype or duplicate a prompt.
+        activate=lambda target, key: tools.send_task(target, "", idempotency_key=key),
+        accept_wait_seconds=accept_wait_seconds,
+        **extra,
+    )

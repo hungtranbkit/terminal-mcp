@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
+import re
 import json
 import secrets
 import time
@@ -34,12 +36,17 @@ from terminal_mcp.observer_app import (
     observer_actor,
     observer_asgi_app,
 )
+from mcp.server.auth.provider import RegistrationError
+from mcp.shared.auth import OAuthClientInformationFull
+
 from terminal_mcp.observer_auth import (
     OBSERVE_SCOPE,
+    _LoginReplayCache,
     AuthorizationCode,
     ObserverOAuthProvider,
     ObserverOAuthStore,
     PendingAuthorization,
+    _redirect_origin,
     observer_auth_settings,
     register_observer_login,
 )
@@ -49,6 +56,7 @@ from terminal_mcp.webauth import WebAuthStore
 PUBLIC_URL = "https://watch.example.net"
 PASSWORD = "correct-horse-battery-staple"
 CLIENT_REDIRECT = "https://claude.ai/api/mcp/auth_callback"
+MUSE_REDIRECT = "https://agent.meta.ai/api/hatch/oauth/callback"
 
 
 # -- fixtures ----------------------------------------------------------------
@@ -251,9 +259,10 @@ def _pkce() -> tuple[str, str]:
     return verifier, challenge
 
 
-def _register(client: TestClient) -> str:
+def _register(client: TestClient, *, name: str = "Claude",
+              redirect_uri: str = CLIENT_REDIRECT) -> str:
     response = client.post("/register", json={
-        "client_name": "Claude", "redirect_uris": [CLIENT_REDIRECT],
+        "client_name": name, "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"], "token_endpoint_auth_method": "none",
     })
@@ -261,10 +270,11 @@ def _register(client: TestClient) -> str:
     return response.json()["client_id"]
 
 
-def _authorize(client: TestClient, client_id: str, challenge: str, state: str = "xyz") -> str:
+def _authorize(client: TestClient, client_id: str, challenge: str, state: str = "xyz",
+               redirect_uri: str = CLIENT_REDIRECT) -> str:
     """Returns the `req` id the login page was handed."""
     response = client.get("/authorize", params={
-        "client_id": client_id, "redirect_uri": CLIENT_REDIRECT, "response_type": "code",
+        "client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
         "code_challenge": challenge, "code_challenge_method": "S256",
         "state": state, "scope": OBSERVE_SCOPE,
     }, follow_redirects=False)
@@ -272,6 +282,27 @@ def _authorize(client: TestClient, client_id: str, challenge: str, state: str = 
     location = response.headers["location"]
     assert location.startswith(f"{PUBLIC_URL}/observer/login?req="), location
     return parse_qs(urlparse(location).query)["req"][0]
+
+
+def _continue_url(response) -> str:
+    """Extract the callback URL from a successful login's continue page.
+
+    Success is a 200 HTML page (meta refresh + visible link), not a 303:
+    some browsers/webviews do not follow a cross-origin redirect that
+    answers a form POST, which stranded real connect attempts with a
+    minted code and no token exchange. Both the refresh and the link
+    must carry the exact same URL.
+    """
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert "Tiếp tục kết nối" in response.text
+    refresh = re.search(r'http-equiv="refresh" content="0; url=([^"]+)"', response.text)
+    link = re.search(r'<a class="continue" href="([^"]+)">', response.text)
+    assert refresh is not None, response.text
+    assert link is not None, response.text
+    assert html.unescape(refresh.group(1)) == html.unescape(link.group(1))
+    return html.unescape(link.group(1))
 
 
 def test_protected_resource_metadata_is_published(client):
@@ -299,6 +330,46 @@ def test_login_page_names_the_app_and_says_read_only(client):
     assert page.status_code == 200
     assert "Claude" in page.text
     assert "chỉ đọc" in page.text
+    # The destination is part of the consent decision: redirect origin,
+    # full redirect URI and client_id are printed next to the name.
+    assert "https://claude.ai" in page.text
+    assert CLIENT_REDIRECT in page.text
+    assert client_id in page.text
+
+
+def test_login_page_exposes_a_spoofed_client_name(client):
+    """Regression (P1 phishing): registration is open and client_name is
+    self-declared, so an attacker can register as "Claude" pointing at
+    its own callback. The login page must show where the code will
+    actually go -- the attacker's origin -- and warn the name can be
+    spoofed, instead of presenting the name as identity."""
+    evil_redirect = "https://evil.example.net/oauth/callback"
+    client_id = _register(client, name="Claude", redirect_uri=evil_redirect)
+    _, challenge = _pkce()
+    req = _authorize(client, client_id, challenge, redirect_uri=evil_redirect)
+    page = client.get("/observer/login", params={"req": req})
+    assert page.status_code == 200
+    assert "https://evil.example.net" in page.text
+    assert evil_redirect in page.text
+    assert client_id in page.text
+    assert "giả mạo" in page.text
+
+
+def test_muse_connect_flow_reaches_its_callback(client):
+    """The Muse connector's redirect must keep working end to end:
+    login page names its origin, and a successful login's continue
+    page delivers the code to agent.meta.ai."""
+    client_id = _register(client, name="Muse", redirect_uri=MUSE_REDIRECT)
+    _, challenge = _pkce()
+    req = _authorize(client, client_id, challenge, redirect_uri=MUSE_REDIRECT)
+    page = client.get("/observer/login", params={"req": req})
+    assert page.status_code == 200
+    assert "https://agent.meta.ai" in page.text
+    assert MUSE_REDIRECT in page.text
+    login = client.post("/observer/login",
+                        data={"req": req, "username": "dell", "password": PASSWORD},
+                        follow_redirects=False)
+    assert _continue_url(login).startswith(MUSE_REDIRECT)
 
 
 def test_login_page_refuses_an_unknown_request_id(client):
@@ -319,7 +390,102 @@ def test_wrong_password_does_not_burn_the_connect_attempt(client):
     good = client.post("/observer/login",
                        data={"req": req, "username": "dell", "password": PASSWORD},
                        follow_redirects=False)
-    assert good.status_code == 303
+    assert _continue_url(good).startswith(CLIENT_REDIRECT)
+
+
+def test_duplicate_login_submit_replays_the_same_redirect(client):
+    """Regression: a browser/password-manager resubmission seconds after a
+    successful login used to land on the expired-request page, stranding
+    the connect flow with a live code nobody exchanged. The duplicate
+    must get the identical continue page -- same single-use code, no
+    second mint."""
+    client_id = _register(client)
+    verifier, challenge = _pkce()
+    req = _authorize(client, client_id, challenge, state="state-dup")
+    form = {"req": req, "username": "dell", "password": PASSWORD}
+
+    first = client.post("/observer/login", data=form, follow_redirects=False)
+    first_url = _continue_url(first)
+    duplicate = client.post("/observer/login", data=form, follow_redirects=False)
+    assert _continue_url(duplicate) == first_url
+    assert duplicate.text == first.text
+
+    # Still exactly one grant: the shared code exchanges once, then dies.
+    code = parse_qs(urlparse(first_url).query)["code"][0]
+    token = client.post("/token", data={
+        "grant_type": "authorization_code", "code": code, "client_id": client_id,
+        "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
+    })
+    assert token.status_code == 200, token.text
+    replay = client.post("/token", data={
+        "grant_type": "authorization_code", "code": code, "client_id": client_id,
+        "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
+    })
+    assert replay.status_code == 400
+
+
+def test_login_replay_requires_the_same_account_credentials(client, webauth):
+    """Regression (P1 phishing): the replay used to answer anyone who
+    presented the request id -- which whoever started the flow knows,
+    since they were handed the login URL -- with the live code, no
+    password asked. Now the duplicate submit must re-authenticate as
+    the account that logged in; the id alone, a wrong password, or a
+    different account's valid password all get the expired page and
+    never see the code."""
+    webauth.create_or_replace_user("other", "other-password-123")
+    client_id = _register(client)
+    _, challenge = _pkce()
+    req = _authorize(client, client_id, challenge)
+    first = client.post("/observer/login",
+                        data={"req": req, "username": "dell", "password": PASSWORD},
+                        follow_redirects=False)
+    code = parse_qs(urlparse(_continue_url(first)).query)["code"][0]
+
+    for form in (
+        {"req": req},  # request id only -- the attacker's position
+        {"req": req, "username": "dell", "password": "wrong"},
+        {"req": req, "username": "other", "password": "other-password-123"},
+    ):
+        refused = client.post("/observer/login", data=form, follow_redirects=False)
+        assert refused.status_code == 400, refused.text
+        assert code not in refused.text
+
+    # The legitimate duplicate (same form, credentials included) still
+    # replays the identical continue page.
+    duplicate = client.post("/observer/login",
+                            data={"req": req, "username": "dell", "password": PASSWORD},
+                            follow_redirects=False)
+    assert duplicate.status_code == 200
+    assert duplicate.text == first.text
+
+
+def test_login_submit_with_unknown_request_id_still_refused(client):
+    response = client.post(
+        "/observer/login",
+        data={"req": "not-a-real-request", "username": "dell", "password": PASSWORD},
+        follow_redirects=False)
+    assert response.status_code == 400
+
+
+def test_login_replay_cache_expires_and_stays_bounded():
+    now = [1000.0]
+    cache = _LoginReplayCache(ttl_seconds=300, max_entries=2,
+                              clock=lambda: now[0])
+    cache.remember("req-a", "https://client.example/cb?code=a", "dell")
+    assert cache.lookup("req-a", "dell") == "https://client.example/cb?code=a"
+    # Bound to the account that logged in: another subject gets nothing.
+    assert cache.lookup("req-a", "someone-else") is None
+    assert cache.lookup("req-unknown", "dell") is None
+    assert cache.subject_for("req-a") == "dell"
+    now[0] += 301
+    assert cache.lookup("req-a", "dell") is None
+    assert cache.subject_for("req-a") is None
+
+    cache.remember("req-1", "https://client.example/cb?code=1", "dell")
+    cache.remember("req-2", "https://client.example/cb?code=2", "dell")
+    cache.remember("req-3", "https://client.example/cb?code=3", "dell")
+    assert cache.lookup("req-1", "dell") is None  # oldest evicted at the bound
+    assert cache.lookup("req-3", "dell") == "https://client.example/cb?code=3"
 
 
 def test_full_authorization_code_flow_yields_a_working_token(client):
@@ -330,8 +496,7 @@ def test_full_authorization_code_flow_yields_a_working_token(client):
     login = client.post("/observer/login",
                         data={"req": req, "username": "dell", "password": PASSWORD},
                         follow_redirects=False)
-    assert login.status_code == 303
-    location = login.headers["location"]
+    location = _continue_url(login)
     assert location.startswith(CLIENT_REDIRECT)
     query = parse_qs(urlparse(location).query)
     assert query["state"] == ["state-123"]
@@ -363,7 +528,7 @@ def test_token_exchange_rejects_a_wrong_pkce_verifier(client):
     login = client.post("/observer/login",
                         data={"req": req, "username": "dell", "password": PASSWORD},
                         follow_redirects=False)
-    code = parse_qs(urlparse(login.headers["location"]).query)["code"][0]
+    code = parse_qs(urlparse(_continue_url(login)).query)["code"][0]
 
     response = client.post("/token", data={
         "grant_type": "authorization_code", "code": code, "client_id": client_id,
@@ -380,7 +545,7 @@ def test_refresh_rotates_and_retires_the_old_token(client):
     login = client.post("/observer/login",
                         data={"req": req, "username": "dell", "password": PASSWORD},
                         follow_redirects=False)
-    code = parse_qs(urlparse(login.headers["location"]).query)["code"][0]
+    code = parse_qs(urlparse(_continue_url(login)).query)["code"][0]
     first = client.post("/token", data={
         "grant_type": "authorization_code", "code": code, "client_id": client_id,
         "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
@@ -398,6 +563,111 @@ def test_refresh_rotates_and_retires_the_old_token(client):
         "client_id": client_id,
     })
     assert replay.status_code == 400
+
+
+# -- 3b. dynamic registration is bounded ---------------------------------------
+#
+# Registration stays open (a hosted client has no other way in) but is
+# rate-limited and capped, so it cannot grow the clients table without
+# limit. Exercised at the provider, where the bounds live; the SDK maps
+# RegistrationError to a 400 at the HTTP layer.
+
+
+def _client_info(client_id: str, redirect_uri: str = CLIENT_REDIRECT) -> OAuthClientInformationFull:
+    return OAuthClientInformationFull(
+        client_id=client_id, client_name="Claude",
+        redirect_uris=[redirect_uri], grant_types=["authorization_code"],
+        response_types=["code"], token_endpoint_auth_method="none",
+    )
+
+
+@pytest.mark.parametrize("redirect_uri", [
+    # Userinfo spoof: reads as claude.ai, delivers to evil.example.net.
+    "https://claude.ai@evil.example.net/cb",
+    "https://claude.ai:secret@evil.example.net/cb",
+    # Custom / dangerous schemes: handler identity cannot be stated.
+    "evilapp://callback",
+    "javascript:alert(1)",
+    "data:text/html,hi",
+    # Fragment and plain-http non-loopback.
+    "https://claude.ai/cb#frag",
+    "http://evil.example.net/cb",
+])
+@pytest.mark.anyio
+async def test_registration_rejects_spoofable_redirect_uris(oauth_store, redirect_uri):
+    provider = ObserverOAuthProvider(oauth_store, public_base_url=PUBLIC_URL)
+    with pytest.raises(RegistrationError):
+        await provider.register_client(_client_info("spoof", redirect_uri))
+    assert oauth_store.get_client("spoof") is None
+
+
+@pytest.mark.parametrize("redirect_uri", [
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://agent.meta.ai/api/hatch/oauth/callback",
+    "http://localhost:8765/cb",
+    "http://127.0.0.1:8765/cb",
+    "http://[::1]:8765/cb",
+])
+@pytest.mark.anyio
+async def test_registration_accepts_https_and_loopback_http(oauth_store, redirect_uri):
+    provider = ObserverOAuthProvider(oauth_store, public_base_url=PUBLIC_URL)
+    await provider.register_client(_client_info("ok", redirect_uri))
+    assert oauth_store.get_client("ok") is not None
+
+
+@pytest.mark.parametrize("redirect_uri,expected", [
+    ("https://claude.ai@evil.example.net/cb", "https://evil.example.net"),
+    ("https://claude.ai/api/mcp/auth_callback", "https://claude.ai"),
+    ("https://example.net:8443/cb", "https://example.net:8443"),
+    ("http://[::1]:8765/cb", "http://[::1]:8765"),
+    ("evilapp://callback", ""),
+    ("javascript:alert(1)", ""),
+    ("data:text/html,hi", ""),
+])
+def test_redirect_origin_never_shows_userinfo_or_custom_scheme(redirect_uri, expected):
+    assert _redirect_origin(redirect_uri) == expected
+
+
+@pytest.mark.anyio
+async def test_registration_rate_limit_refuses_a_burst(oauth_store):
+    provider = ObserverOAuthProvider(oauth_store, public_base_url=PUBLIC_URL,
+                                     registration_rate_limit=2)
+    await provider.register_client(_client_info("c1"))
+    await provider.register_client(_client_info("c2"))
+    with pytest.raises(RegistrationError):
+        await provider.register_client(_client_info("c3"))
+    assert oauth_store.get_client("c3") is None
+
+
+@pytest.mark.anyio
+async def test_registration_cap_prunes_oldest_idle_client(oauth_store):
+    provider = ObserverOAuthProvider(oauth_store, public_base_url=PUBLIC_URL,
+                                     max_registered_clients=2)
+    await provider.register_client(_client_info("c1"))
+    await provider.register_client(_client_info("c2"))
+    # At the cap, the oldest registration holding no live grant is
+    # pruned to make room instead of refusing a legitimate connect.
+    await provider.register_client(_client_info("c3"))
+    assert oauth_store.get_client("c1") is None
+    assert oauth_store.get_client("c2") is not None
+    assert oauth_store.get_client("c3") is not None
+
+
+@pytest.mark.anyio
+async def test_registration_cap_never_prunes_a_client_with_a_live_grant(oauth_store):
+    provider = ObserverOAuthProvider(oauth_store, public_base_url=PUBLIC_URL,
+                                     max_registered_clients=1)
+    await provider.register_client(_client_info("c1"))
+    now = int(time.time())
+    oauth_store.put_token_pair(
+        access_token="access-1", refresh_token="refresh-1", client_id="c1",
+        scopes=(OBSERVE_SCOPE,), resource=None, subject="dell",
+        access_expires_at=now + 3600, refresh_expires_at=now + 86400,
+    )
+    with pytest.raises(RegistrationError):
+        await provider.register_client(_client_info("c2"))
+    assert oauth_store.get_client("c1") is not None
+    assert oauth_store.get_client("c2") is None
 
 
 # -- 4. the MCP route itself is actually protected ------------------------------
@@ -418,7 +688,7 @@ def _obtain_token(client: TestClient) -> str:
     login = client.post("/observer/login",
                         data={"req": req, "username": "dell", "password": PASSWORD},
                         follow_redirects=False)
-    code = parse_qs(urlparse(login.headers["location"]).query)["code"][0]
+    code = parse_qs(urlparse(_continue_url(login)).query)["code"][0]
     return client.post("/token", data={
         "grant_type": "authorization_code", "code": code, "client_id": client_id,
         "redirect_uri": CLIENT_REDIRECT, "code_verifier": verifier,
@@ -478,12 +748,11 @@ def test_authenticated_caller_sees_exactly_the_read_only_tools(client):
 def test_login_page_csp_permits_the_redirect_back_to_the_client(client):
     """Regression guard for a browser-only failure.
 
-    Chrome and Firefox check `form-action` against the REDIRECT target of a
-    form submission, not just its immediate target. The global policy in
-    logging_setup.py is `form-action 'self'`, which would block the 303
-    back to the OAuth client and break the last hop of the flow -- in a
-    browser only. curl, urllib and this test client all happily follow it,
-    so nothing else in this file would notice."""
+    The login form posts same-origin and lands on a continue page whose
+    meta refresh/link lead back to the OAuth client; the page policy
+    allows the client's origin so no browser variant strands that last
+    hop -- in a browser only. curl, urllib and this test client do not
+    enforce CSP, so nothing else in this file would notice."""
     client_id = _register(client)
     _, challenge = _pkce()
     req = _authorize(client, client_id, challenge)

@@ -431,7 +431,8 @@ def _service(tmp_path, **lifecycle):
 def test_confirmation_required_names_the_supported_path(tmp_path):
     result = _service(tmp_path).terminal_delete_session("rc-x")
     assert result["error"] == "CONFIRMATION_REQUIRED"
-    assert "args={'confirm': true}" in result["next_action"]
+    token = result["confirmation"]["confirm_token"]
+    assert "confirm=true" in result["next_action"] and f"confirm_token='{token}'" in result["next_action"]
 
 
 def test_capacity_reclaim_supplies_confirmation(tmp_path):
