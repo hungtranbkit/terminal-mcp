@@ -217,7 +217,11 @@ def detect_waiting_input(output: str) -> tuple[bool, str]:
     if adapters.tool_permission_prompt(lines):
         return True, "tool approval requires an explicit owner decision; no automatic permission grant"
     if adapters.codex_folder_trust_prompt(lines):
-        return True, "Codex folder trust prompt requires an explicit owner decision"
+        return True, ("CODEX_FOLDER_TRUST: Codex folder trust dialog is open; "
+                      "requires an explicit owner decision; never answered automatically")
+    if adapters.codex_update_menu(lines):
+        return True, ("CODEX_UPDATE_MENU: Codex update menu is open; "
+                      "requires an explicit owner decision; no update selected automatically")
     if adapters.codex_model_choice_prompt(lines):
         return True, "Codex model selection menu requires input; no model selected automatically"
     recent = lines[-12:]
