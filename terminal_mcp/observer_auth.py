@@ -30,6 +30,13 @@ Security posture, and how it differs from the dashboard's cookie session:
 * Authorization codes are single use: `exchange_authorization_code`
   deletes the row it just consumed, so a replayed code is an invalid_grant
   rather than a second token.
+* A duplicate login-form submit (browser/password-manager resubmission
+  seconds after a successful login) replays the SAME redirect for a few
+  minutes instead of landing on the expired-request page. It mints no
+  second code: the replayed redirect carries the original single-use
+  code, still PKCE-bound and client-authenticated at the token endpoint,
+  and the pending request id needed to trigger the replay is a random
+  token only ever shown in that browser's login URL/form.
 * Refresh rotates. `exchange_refresh_token` revokes the presented token
   and issues a new pair, so a stolen refresh token stops working the
   moment the legitimate client next refreshes.
@@ -91,6 +98,11 @@ ACCESS_TOKEN_TTL_SECONDS = 3600
 REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 AUTHORIZATION_CODE_TTL_SECONDS = 300
 PENDING_AUTHORIZATION_TTL_SECONDS = 600
+# How long a duplicate login submit may replay the original redirect.
+# Matches the authorization code's own lifetime: after that the code in
+# the redirect is dead anyway, so replaying it would help nobody.
+LOGIN_REPLAY_TTL_SECONDS = AUTHORIZATION_CODE_TTL_SECONDS
+_LOGIN_REPLAY_MAX_ENTRIES = 128
 
 _TOKEN_BYTES = 32
 
@@ -637,13 +649,59 @@ def _expired_page_html() -> str:
 </div></body></html>"""
 
 
+class _LoginReplayCache:
+    """Short-lived idempotency record for successful login submits.
+
+    Keyed by the SHA-256 of the pending request id, never the id itself,
+    and held in memory only: the redirect it stores contains a live
+    authorization code, so it must not outlive the process or land in a
+    database. Bounded and pruned on every access; the observer is a
+    single process, and every operation here is synchronous, so no lock
+    is needed against the event loop interleaving two submits -- a
+    concurrent duplicate can only observe the cache before the first
+    submit stores its redirect (and then loses `take_pending` and finds
+    the replay) or after it.
+    """
+
+    def __init__(self, *, ttl_seconds: float = LOGIN_REPLAY_TTL_SECONDS,
+                 max_entries: int = _LOGIN_REPLAY_MAX_ENTRIES,
+                 clock: Any = time.monotonic) -> None:
+        self._ttl = ttl_seconds
+        self._max_entries = max_entries
+        self._clock = clock
+        self._entries: dict[str, tuple[str, float]] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [key for key, (_, expires_at) in self._entries.items()
+                   if expires_at <= now]
+        for key in expired:
+            del self._entries[key]
+        while len(self._entries) > self._max_entries:
+            # Insertion order is age order: evict oldest first.
+            self._entries.pop(next(iter(self._entries)))
+
+    def remember(self, request_id: str, redirect_to: str) -> None:
+        now = self._clock()
+        self._prune(now)
+        self._entries[_hash_token(request_id)] = (redirect_to, now + self._ttl)
+        self._prune(now)
+
+    def lookup(self, request_id: str) -> str | None:
+        self._prune(self._clock())
+        entry = self._entries.get(_hash_token(request_id))
+        return entry[0] if entry is not None else None
+
+
 def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
-                            webauth: WebAuthStore) -> None:
+                            webauth: WebAuthStore,
+                            replay_cache: _LoginReplayCache | None = None) -> None:
     """Mount GET/POST `/observer/login` -- the human half of the OAuth flow.
 
     `webauth` is the same store the dashboard authenticates against, so
     there is exactly one set of accounts and one rate limiter for this
     host."""
+    if replay_cache is None:
+        replay_cache = _LoginReplayCache()
 
     def _client_key(request: Request) -> str:
         # CF-Connecting-IP is Cloudflare's real-visitor-IP header, read
@@ -681,6 +739,16 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
         request_id = str(form.get("req") or "")
         pending = provider.store.peek_pending(request_id) if request_id else None
         if pending is None:
+            # A resubmitted form (double click, password-manager replay,
+            # back-button resend) arrives after the first submit consumed
+            # the pending request and already minted its code. Answer it
+            # with the same redirect rather than the expired page, which
+            # strands the user mid-connect with a live code nobody uses.
+            replay = replay_cache.lookup(request_id) if request_id else None
+            if replay is not None:
+                _log.info("observer-oauth: duplicate login submit replayed redirect")
+                return RedirectResponse(replay, status_code=303,
+                                        headers={"Cache-Control": "no-store"})
             return HTMLResponse(_expired_page_html(), status_code=400,
                                 headers={"Cache-Control": "no-store"})
 
@@ -718,10 +786,20 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
         # Consume the pending record only now that it is actually being
         # spent, so a mistyped password does not burn the connect attempt.
         consumed = provider.store.take_pending(request_id)
-        if consumed is None:  # pragma: no cover -- lost a race with expiry
+        if consumed is None:
+            # Lost a race with a concurrent duplicate submit (or expiry).
+            # If the winner already stored its redirect, replay it.
+            replay = replay_cache.lookup(request_id)
+            if replay is not None:
+                _log.info("observer-oauth: duplicate login submit replayed redirect")
+                return RedirectResponse(replay, status_code=303,
+                                        headers={"Cache-Control": "no-store"})
             return HTMLResponse(_expired_page_html(), status_code=400,
                                 headers={"Cache-Control": "no-store"})
         redirect_to = provider.complete_authorization(consumed, subject=user.username)
+        # Remember BEFORE returning, synchronously, so a duplicate submit
+        # can never observe the consumed-pending/no-replay gap.
+        replay_cache.remember(request_id, redirect_to)
         _log.info("observer-oauth: login succeeded username=%s client=%s app=%s",
                   user.username, client_key, consumed.client_id)
         return RedirectResponse(redirect_to, status_code=303,
