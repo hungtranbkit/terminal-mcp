@@ -26,8 +26,8 @@ direction, amount, offset, allow_mutations)`
 | `snapshot` | agent_id, tab_id, [offset] | accessibility text with refs (`e12`), scrubbed, ≤ `max_snapshot_chars` |
 | `click` | agent_id, tab_id, ref or selector, **allow_mutations** | |
 | `type` | agent_id, tab_id, ref or selector, text, [submit], **allow_mutations** | text is not echoed back |
-| `scroll` | agent_id, tab_id, [direction, amount] | read-only; constant `window.scrollBy` template (not the upstream wheel), returns `scrolled`, `position`, or `reason: at_edge_or_not_scrollable` |
-| `screenshot` | agent_id, tab_id | needs `TERMINAL_MCP_CAMOFOX_SCREENSHOTS_ENABLED=1`; returns a local 0600 PNG path; 12 s fast-fail with a `fallback_call` to `browser_screenshot` |
+| `scroll` | agent_id, tab_id, [direction, amount] | read-only; constant `window.scrollBy({left, top, behavior: 'instant'})` template (not the upstream wheel), document only (inner scroll containers are not scrolled), returns `scrolled`, `position`, or `reason: at_edge_or_not_scrollable` |
+| `screenshot` | agent_id, tab_id | needs `TERMINAL_MCP_CAMOFOX_SCREENSHOTS_ENABLED=1`; returns a local 0600 PNG path; single attempt (never retried, whatever the retries setting), 12 s fast-fail with a `fallback_call` to `browser_screenshot` |
 | `list_tabs` | agent_id | only that agent's tabs |
 | `close_tab` | agent_id, tab_id | |
 | `close_all` | agent_id | drops the agent's whole browser context |
@@ -36,10 +36,11 @@ Every result carries `status` (`OK`/`ERROR`), `engine: camofox`, `action` and
 `duration_ms`. Errors carry a stable `error` code and
 `fallback: "browser_verify/browser_screenshot remain available"`.
 
-After a scroll or screenshot times out, upstream keeps that tab locked for about
-30 s. The provider then answers calls on that tab with `CAMOFOX_TAB_BUSY` and
-`retry_after_seconds` (32) at once instead of queueing behind the lock. A failed
-screenshot also carries
+After a scroll or screenshot times out (client timeout or upstream 504),
+upstream keeps that tab locked for about 30 s. The provider then answers calls
+on that tab with `CAMOFOX_TAB_BUSY` and `retry_after_seconds` (32) at once
+instead of queueing behind the lock; a non-timeout upstream error (e.g. 500)
+does not mark the tab busy. A timed-out screenshot also carries
 `fallback_call: {"tool": "browser_screenshot", "url": <last allowed tab URL>}`.
 
 Error codes: `CAMOFOX_DISABLED`, `CAMOFOX_TAB_BUSY`, `CAMOFOX_UNAVAILABLE`, `CAMOFOX_TIMEOUT`,
@@ -144,13 +145,20 @@ registration block in `mcp_app.py`).
   under contention.
 - Upstream v1.18.1 `/scroll` (mouse wheel) hangs for its 30 s handler timeout on
   about 1 in 4 calls (scrollable or not; always with a focused input), so the
-  provider does not use it. `scroll` runs a constant `window.scrollBy(dx, dy)`
-  template through the worker's evaluate route. The only inputs are two validated
-  integers, there are no input events, and it is not an agent action (agents still
-  have no evaluate). JS scrolling fires `scroll` events but not `wheel` events;
-  a page that only reacts to wheel input will not lazy-load on it.
+  provider does not use it. `scroll` runs a constant
+  `window.scrollBy({left: dx, top: dy, behavior: 'instant'})` template through
+  the worker's evaluate route (`instant` overrides CSS `scroll-behavior:
+  smooth`, which would otherwise animate and make the position read look
+  unmoved). The only inputs are two validated integers, there are no input
+  events, and it is not an agent action (agents still have no evaluate). It
+  scrolls the document only: inner scroll containers are not scrolled, so a
+  page whose content lives in one reports `at_edge_or_not_scrollable`. JS
+  scrolling fires `scroll` events but not `wheel` events; a page that only
+  reacts to wheel input will not lazy-load on it.
 - Upstream screenshots intermittently time out ("waiting for fonts to load"):
-  1 of 5 raw runs on 2026-10-19. The provider fails fast at 12 s, marks the tab busy and
-  returns a `browser_screenshot` fallback. Screenshots stay off by default.
+  1 of 5 raw runs on 2026-10-19. The provider fails fast at 12 s in a single
+  attempt (the retries setting does not apply to screenshots), marks the tab
+  busy and returns a `browser_screenshot` fallback. Screenshots stay off by
+  default.
 - Tabs idle for 3 minutes and sessions idle for 10 minutes are reaped by the worker. The
   browser process stops after 2 idle minutes and relaunches on demand (about 2 s).

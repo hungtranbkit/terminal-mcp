@@ -398,6 +398,9 @@ def test_scroll_uses_constant_scrollby_template_not_the_wheel():
     assert not any(c["url"].split("?")[0].endswith("/scroll") for c in worker.calls)
     sent = [c["body"]["expression"] for c in worker.calls if "/evaluate" in c["url"]]
     assert sent == [cp._SCROLL_SCRIPT.format(dx=0, dy=700)]
+    # 'instant' overrides CSS scroll-behavior:smooth; without it the scroll
+    # animates and the immediate position read reports a false at_edge.
+    assert "window.scrollBy({left: 0, top: 700, behavior: 'instant'})" in sent[0]
     assert "evaluate" not in cp.ACTIONS
 
 
@@ -437,9 +440,9 @@ def test_scroll_timeout_marks_tab_busy_then_fails_fast_until_cooldown():
     provider, worker = make(retries=0)
     provider.clock = lambda: now["t"]
     standard_routes(worker)
-    worker.routes[("POST", "/tabs/t1/evaluate")] = lambda p, b: (500, {"error": "Internal server error"})
+    worker.routes[("POST", "/tabs/t1/evaluate")] = lambda p, b: (504, {"error": "timed out"})
     first = provider.run("scroll", agent_id="a", tab_id="t1")
-    assert first["error"] == "CAMOFOX_UPSTREAM_ERROR" and first["retry_after_seconds"] == 32
+    assert first["error"] == "CAMOFOX_TIMEOUT" and first["retry_after_seconds"] == 32
     calls_before = len(worker.calls)
     busy = provider.run("click", agent_id="a", tab_id="t1", ref="e1", allow_mutations=True)
     assert busy["error"] == "CAMOFOX_TAB_BUSY" and busy["duration_ms"] < 1000
@@ -454,7 +457,7 @@ def test_scroll_timeout_marks_tab_busy_then_fails_fast_until_cooldown():
 def test_close_clears_busy_state():
     provider, worker = make(retries=0)
     standard_routes(worker)
-    worker.routes[("POST", "/tabs/t1/evaluate")] = lambda p, b: (500, {"error": "x"})
+    worker.routes[("POST", "/tabs/t1/evaluate")] = lambda p, b: (504, {"error": "x"})
     provider.run("scroll", agent_id="a", tab_id="t1")
     assert provider.run("close_tab", agent_id="a", tab_id="t1")["status"] == "OK"
     assert provider._busy_until == {}
@@ -463,11 +466,11 @@ def test_close_clears_busy_state():
 def test_screenshot_timeout_fails_fast_with_default_engine_fallback(tmp_path):
     provider, worker = make(retries=0, screenshots_enabled=True, artifact_dir=str(tmp_path))
     standard_routes(worker)
-    worker.routes[("GET", "/tabs/t1/screenshot")] = lambda p, b: (500, {"error": "Internal server error"})
+    worker.routes[("GET", "/tabs/t1/screenshot")] = lambda p, b: (504, {"error": "timed out"})
     created = provider.run("create_tab", agent_id="a", url="https://example.com/")
     assert created["status"] == "OK"
     shot = provider.run("screenshot", agent_id="a", tab_id="t1")
-    assert shot["error"] == "CAMOFOX_UPSTREAM_ERROR" and shot["retry_after_seconds"] == 32
+    assert shot["error"] == "CAMOFOX_TIMEOUT" and shot["retry_after_seconds"] == 32
     assert shot["fallback_call"] == {"tool": "browser_screenshot", "url": "https://example.com/"}
     assert provider.run("screenshot", agent_id="a", tab_id="t1")["error"] == "CAMOFOX_TAB_BUSY"
 
@@ -489,3 +492,37 @@ def test_screenshot_and_scroll_use_short_client_timeouts():
     provider.run("scroll", agent_id="a", tab_id="t1")
     provider.run("screenshot", agent_id="a", tab_id="t1")
     assert seen["evaluate"] <= 10 and seen["screenshot"] <= 12 and "scroll" not in seen
+
+
+def test_screenshot_not_retried_under_default_retries_on_transport_timeout(tmp_path):
+    # Default config retries=1: a retried screenshot GET would wait out the
+    # 12 s timeout twice (~24.5 s) behind the upstream-locked tab.
+    provider, worker = make(screenshots_enabled=True, artifact_dir=str(tmp_path))
+    assert provider.config.retries == 1
+    standard_routes(worker)
+    assert provider.run("create_tab", agent_id="a", url="https://example.com/")["status"] == "OK"
+    worker.fail = [socket.timeout("timed out"), socket.timeout("timed out")]
+    shot = provider.run("screenshot", agent_id="a", tab_id="t1")
+    assert shot["error"] == "CAMOFOX_TIMEOUT" and shot["retry_after_seconds"] == 32
+    assert shot["fallback_call"] == {"tool": "browser_screenshot", "url": "https://example.com/"}
+    shots = [c for c in worker.calls if "/screenshot" in c["url"]]
+    assert len(shots) == 1  # single attempt despite default retries
+    assert provider.run("screenshot", agent_id="a", tab_id="t1")["error"] == "CAMOFOX_TAB_BUSY"
+    assert len([c for c in worker.calls if "/screenshot" in c["url"]]) == 1
+
+
+def test_upstream_500_does_not_mark_tab_busy(tmp_path):
+    # Only a timeout/504 leaves the tab locked upstream; a plain 500 must
+    # not bench a healthy tab for 32 s (scroll or screenshot).
+    provider, worker = make(retries=0, screenshots_enabled=True, artifact_dir=str(tmp_path))
+    standard_routes(worker)
+    assert provider.run("create_tab", agent_id="a", url="https://example.com/")["status"] == "OK"
+    worker.routes[("POST", "/tabs/t1/evaluate")] = lambda p, b: (500, {"error": "boom"})
+    scrolled = provider.run("scroll", agent_id="a", tab_id="t1")
+    assert scrolled["error"] == "CAMOFOX_UPSTREAM_ERROR" and "retry_after_seconds" not in scrolled
+    worker.routes[("GET", "/tabs/t1/screenshot")] = lambda p, b: (500, {"error": "boom"})
+    shot = provider.run("screenshot", agent_id="a", tab_id="t1")
+    assert shot["error"] == "CAMOFOX_UPSTREAM_ERROR"
+    assert "retry_after_seconds" not in shot and "fallback_call" not in shot
+    assert provider._busy_until == {}
+    assert provider.run("snapshot", agent_id="a", tab_id="t1")["status"] == "OK"

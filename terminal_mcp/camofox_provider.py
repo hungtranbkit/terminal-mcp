@@ -81,10 +81,14 @@ _SCREENSHOT_TIMEOUT = 12.0
 #: when a text field had focus. Scrolling therefore uses a constant script
 #: template whose only inputs are two validated integers. It is not an
 #: action -- agents still have no evaluate -- and it reads/scrolls the
-#: document only: no input events, so a focused field is never typed into.
+#: document only (inner scroll containers are not scrolled): no input
+#: events, so a focused field is never typed into. behavior:'instant'
+#: overrides CSS scroll-behavior:smooth, which would animate the scroll
+#: and make the immediate position read look unmoved (a false at_edge).
 _SCROLL_SCRIPT = (
     "(() => {{ const e = document.scrollingElement || document.documentElement;"
-    " const bx = e.scrollLeft, by = e.scrollTop; window.scrollBy({dx}, {dy});"
+    " const bx = e.scrollLeft, by = e.scrollTop;"
+    " window.scrollBy({{left: {dx}, top: {dy}, behavior: 'instant'}});"
     " return {{ bx: bx, by: by, x: e.scrollLeft, y: e.scrollTop,"
     " maxX: e.scrollWidth - e.clientWidth, maxY: e.scrollHeight - e.clientHeight }}; }})()"
 )
@@ -245,7 +249,8 @@ class CamofoxClient:
 
     def request(self, method: str, path: str, *, body: dict | None = None,
                 query: dict[str, Any] | None = None, auth: bool = True,
-                raw: bool = False, timeout: float | None = None) -> Any:
+                raw: bool = False, timeout: float | None = None,
+                retries: int | None = None) -> Any:
         url = self.config.base_url.rstrip("/") + path
         if query:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
@@ -259,7 +264,8 @@ class CamofoxClient:
             key = self._key_loader(self.config.access_key_file)
             headers["Authorization"] = "Bearer " + key
         idempotent = method in ("GET", "DELETE")
-        attempts = 1 + (self.config.retries if idempotent else 0)
+        allowed = self.config.retries if retries is None else retries
+        attempts = 1 + (max(0, allowed) if idempotent else 0)
         deadline = timeout or self.config.request_timeout_seconds
         last: CamofoxError | None = None
         for attempt in range(attempts):
@@ -511,7 +517,9 @@ class CamofoxBrowser:
                 body={"userId": user, "expression": _SCROLL_SCRIPT.format(dx=int(dx), dy=int(dy))},
                 timeout=min(_SCROLL_TIMEOUT, self.config.request_timeout_seconds))
         except CamofoxError as exc:
-            if exc.code in ("CAMOFOX_TIMEOUT", "CAMOFOX_UPSTREAM_ERROR"):
+            # Only a timeout (incl. upstream 504) leaves the tab locked;
+            # other upstream errors (e.g. 500) must not bench a healthy tab.
+            if exc.code == "CAMOFOX_TIMEOUT":
                 self._mark_busy(user, tab)
             raise
         geo = data.get("result") if isinstance(data, dict) else None
@@ -538,11 +546,14 @@ class CamofoxBrowser:
         try:
             # Healthy captures take ~0.1 s; upstream sometimes waits 30 s on
             # fonts. Fail fast and point at the default engine instead.
+            # retries=0: the default retries=1 would retry this GET and
+            # double the 12 s fast-fail to ~24.5 s behind the locked tab.
             payload, _ctype = self.client.request(
                 "GET", f"/tabs/{tab}/screenshot", query={"userId": user}, raw=True,
-                timeout=min(_SCREENSHOT_TIMEOUT, self.config.request_timeout_seconds))
+                timeout=min(_SCREENSHOT_TIMEOUT, self.config.request_timeout_seconds),
+                retries=0)
         except CamofoxError as exc:
-            if exc.code in ("CAMOFOX_TIMEOUT", "CAMOFOX_UPSTREAM_ERROR"):
+            if exc.code == "CAMOFOX_TIMEOUT":
                 self._mark_busy(user, tab)
                 last = self._tab_urls.get((user, tab))
                 if last:
@@ -622,12 +633,10 @@ class CamofoxBrowser:
             result = {"status": "ERROR", "error": exc.code, "detail": scrub(exc.detail, 300)}
             if exc.status is not None:
                 result["http_status"] = exc.status
-            if action in ("scroll", "screenshot") and exc.code in ("CAMOFOX_UPSTREAM_ERROR",
-                                                                  "CAMOFOX_TIMEOUT"):
+            if action in ("scroll", "screenshot") and exc.code == "CAMOFOX_TIMEOUT":
                 result["hint"] = "upstream action timed out; tab locked upstream for ~30 s"
-            if exc.code in ("CAMOFOX_TAB_BUSY",) or (
-                    exc.code in ("CAMOFOX_UPSTREAM_ERROR", "CAMOFOX_TIMEOUT")
-                    and action in ("scroll", "screenshot")):
+                result["retry_after_seconds"] = int(TAB_BUSY_SECONDS)
+            elif exc.code == "CAMOFOX_TAB_BUSY":
                 result["retry_after_seconds"] = int(TAB_BUSY_SECONDS)
             if exc.fallback_url:
                 result["fallback_call"] = {"tool": "browser_screenshot",
