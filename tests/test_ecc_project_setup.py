@@ -1,4 +1,7 @@
+import os
 from pathlib import Path
+
+import pytest
 
 from terminal_mcp.ecc_setup import plan_install, run_install
 
@@ -83,3 +86,83 @@ def test_destination_parent_symlink_cannot_escape_project(tmp_path):
     plan = plan_install(source, project, target="codex", skills=("tdd-workflow",))
     assert not plan.ready
     assert "escapes project root" in plan.errors[0]
+
+
+def test_project_root_equal_to_home_is_rejected_as_global_install(tmp_path, monkeypatch):
+    source = _source(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    plan = plan_install(source, home, target="both", skills=("tdd-workflow",))
+    assert not plan.ready
+    assert any("global" in error for error in plan.errors)
+    result = run_install(plan, apply=True)
+    assert result["status"] == "BLOCKED"
+    assert not (home / ".claude").exists()
+    assert not (home / ".agents").exists()
+
+
+def test_destination_under_home_claude_config_is_rejected(tmp_path, monkeypatch):
+    source = _source(tmp_path)
+    home = tmp_path / "home"
+    project = home / ".claude" / "project"
+    project.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    plan = plan_install(source, project, target="claude", skills=("tdd-workflow",))
+    assert not plan.ready
+    assert any("global config root" in error for error in plan.errors)
+    assert run_install(plan, apply=True)["status"] == "BLOCKED"
+    assert not (project / ".claude").exists()
+
+
+@pytest.mark.parametrize("env_name", ["CLAUDE_CONFIG_DIR", "CODEX_HOME"])
+def test_destination_under_global_config_env_root_is_rejected(tmp_path, monkeypatch, env_name):
+    source = _source(tmp_path)
+    global_root = tmp_path / "global-config"
+    project = global_root / "project"
+    project.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv(env_name, str(global_root))
+    plan = plan_install(source, project, target="both", skills=("tdd-workflow",))
+    assert not plan.ready
+    assert any("global config root" in error for error in plan.errors)
+    assert run_install(plan, apply=True)["status"] == "BLOCKED"
+    assert not (project / ".claude").exists()
+    assert not (project / ".agents").exists()
+
+
+def test_symlinked_source_skills_root_is_rejected(tmp_path):
+    outside_skills = tmp_path / "outside-skills"
+    skill = outside_skills / "tdd-workflow"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("outside", encoding="utf-8")
+    source = tmp_path / "ecc"
+    source.mkdir()
+    (source / "skills").symlink_to(outside_skills, target_is_directory=True)
+    project = tmp_path / "project"
+    project.mkdir()
+    plan = plan_install(source, project, target="claude", skills=("tdd-workflow",))
+    assert not plan.ready
+    assert any("skills root is a symlink" in error for error in plan.errors)
+    assert run_install(plan, apply=True)["status"] == "BLOCKED"
+    assert not (project / ".claude").exists()
+
+
+def test_non_regular_file_in_skill_is_rejected(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo unavailable")
+    source = _source(tmp_path)
+    os.mkfifo(source / "skills" / "tdd-workflow" / "pipe")
+    project = tmp_path / "project"
+    project.mkdir()
+    plan = plan_install(source, project, target="claude", skills=("tdd-workflow",))
+    assert not plan.ready
+    assert any("non-regular" in error for error in plan.errors)
+    assert run_install(plan, apply=True)["status"] == "BLOCKED"
+    assert not (project / ".claude").exists()

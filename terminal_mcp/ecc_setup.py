@@ -38,9 +38,68 @@ class InstallPlan:
         return not self.errors
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _home_dir() -> Path | None:
+    try:
+        return Path.home().expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _global_config_roots() -> tuple[Path, ...]:
+    """Config roots that must never receive a project-local install."""
+    roots: list[Path] = []
+    home = _home_dir()
+    if home is not None:
+        roots.extend((home / ".claude", home / ".codex"))
+    for env_name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        value = os.environ.get(env_name)
+        if value and value.strip():
+            try:
+                roots.append(Path(value).expanduser().resolve(strict=False))
+            except (OSError, RuntimeError):
+                continue
+    return tuple(dict.fromkeys(roots))
+
+
+def _global_destination_error(destination: Path, project_root: Path) -> str | None:
+    home = _home_dir()
+    if home is not None and project_root == home:
+        return (f"project root is the home directory; refusing global "
+                f"install: {project_root}")
+    try:
+        candidates = {destination, destination.resolve(strict=False)}
+    except (OSError, RuntimeError):
+        candidates = {destination}
+    for root in _global_config_roots():
+        if any(_is_within(candidate, root) for candidate in candidates):
+            return (f"destination is under global config root {root}; "
+                    f"refusing global install: {destination}")
+    return None
+
+
+def _source_skills_error(source_root: Path) -> str | None:
+    skills_root = source_root / "skills"
+    if skills_root.is_symlink():
+        return f"ECC skills root is a symlink; refusing unsafe copy: {skills_root}"
+    try:
+        resolved = skills_root.resolve(strict=True)
+        resolved_source = source_root.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None  # missing skills/ is reported by the caller's checks
+    if resolved == resolved_source or not _is_within(resolved, resolved_source):
+        return f"ECC skills root resolves outside ECC source root: {skills_root}"
+    return None
+
+
 def _safe_skill_dir(root: Path, name: str) -> tuple[Path | None, str | None]:
     if not name or name in {".", ".."} or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for c in name):
         return None, f"invalid skill id {name!r}"
+    if root.is_symlink():
+        return None, f"skill {name!r}: ECC skills root is a symlink; refusing unsafe copy"
     candidate = root / name
     if candidate.is_symlink():
         return None, f"skill {name!r} is a symlink; refusing unsafe copy"
@@ -56,6 +115,9 @@ def _safe_skill_dir(root: Path, name: str) -> tuple[Path | None, str | None]:
     for entry in resolved.rglob("*"):
         if entry.is_symlink():
             return None, f"skill {name!r} contains a symlink; refusing unsafe copy"
+        if not entry.is_dir() and not entry.is_file():
+            return None, (f"skill {name!r} contains a non-regular file; "
+                          f"refusing unsafe copy: {entry.name}")
     return resolved, None
 
 
@@ -76,12 +138,16 @@ def plan_install(source: str | Path, project: str | Path, *, target: str,
     if not selected:
         errors.append("select at least one skill")
     skill_sources: list[Path] = []
-    for name in selected:
-        resolved, error = _safe_skill_dir(source_root / "skills", name)
-        if error:
-            errors.append(error)
-        elif resolved:
-            skill_sources.append(resolved)
+    source_skills_error = _source_skills_error(source_root)
+    if source_skills_error:
+        errors.append(source_skills_error)
+    else:
+        for name in selected:
+            resolved, error = _safe_skill_dir(source_root / "skills", name)
+            if error:
+                errors.append(error)
+            elif resolved:
+                skill_sources.append(resolved)
     destinations: list[Path] = []
     copy_sources: list[Path] = []
     if target in _TARGET_ROOTS:
@@ -96,6 +162,9 @@ def plan_install(source: str | Path, project: str | Path, *, target: str,
                     resolved_destination = destination
                 if resolved_destination != project_root and project_root not in resolved_destination.parents:
                     errors.append(f"destination escapes project root through a symlink: {destination}")
+                global_error = _global_destination_error(destination, project_root)
+                if global_error and global_error not in errors:
+                    errors.append(global_error)
                 if name in source_by_name:
                     copy_sources.append(source_by_name[name])
                 if destination.exists() or destination.is_symlink():
@@ -114,6 +183,13 @@ def run_install(plan: InstallPlan, *, apply: bool = False) -> dict[str, object]:
     staged: list[tuple[Path, Path]] = []
     created: list[Path] = []
     try:
+        source_skills_error = _source_skills_error(plan.source)
+        if source_skills_error:
+            raise ValueError(source_skills_error)
+        for destination in plan.destinations:
+            global_error = _global_destination_error(destination, plan.project)
+            if global_error:
+                raise ValueError(global_error)
         # Stage every payload first, so source/read errors occur before writes
         # to the project. `os.rename` then refuses a destination that appeared
         # after preflight rather than replacing it.
@@ -124,6 +200,9 @@ def run_install(plan: InstallPlan, *, apply: bool = False) -> dict[str, object]:
             resolved_destination = destination.resolve(strict=False)
             if resolved_destination != plan.project and plan.project not in resolved_destination.parents:
                 raise ValueError(f"destination escaped project root after preflight: {destination}")
+            global_error = _global_destination_error(destination, plan.project)
+            if global_error:
+                raise ValueError(global_error)
             destination.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".ecc-stage-", dir=destination.parent) as temp:
                 payload = Path(temp) / "skill"
