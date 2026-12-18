@@ -420,3 +420,96 @@ def test_remote_node_client_serializes_only_fixed_ssh_operation(monkeypatch):
         assert "unsupported SSH management action" in str(exc)
     else:
         raise AssertionError("node agent client must not expose an arbitrary shell operation")
+
+
+# --- 2026-12-02 dell-linux P0: a route error recorded while Tailscale SSH owned :22 stayed
+# sticky after the route returned to OpenSSH, so the Web Terminal kept refusing with
+# "Đường kết nối đang trỏ tới dịch vụ SSH khác." until someone pressed "Kiểm tra" by hand.
+def _stale_route_profile(service, node_id="hp-linux", stored="route_collision"):
+    import json
+    key, known_hosts, profile = service._paths(node_id)
+    key.write_text("private")
+    known_hosts.write_text("10.1.2.3 ssh-ed25519 dGVzdA==\n")
+    profile.write_text(json.dumps({
+        "status": stored, "error": stored, "verified": False, "address": "10.1.2.3",
+        "username": "alice", "port": 22, "expected_hostname": "node-a",
+        "host_key_fingerprint": NodeSSHService._fingerprint("ssh-ed25519 dGVzdA== x"),
+        "verified_at": "2026-11-26T04:57:08+00:00"}))
+    return profile
+
+
+@pytest.mark.parametrize("stored", ["route_collision", "route_banner_mismatch", "route_unreachable"])
+def test_status_reverifies_strictly_once_registered_route_is_clean_again(monkeypatch, tmp_path, stored):
+    import json, re, subprocess
+    service = NodeSSHService(Controller(Client({"status": "ready", "host_public_key": "ssh-ed25519 dGVzdA== host",
+                                                "username": "alice", "port": 22})), tmp_path / "keys")
+    profile_path = _stale_route_profile(service, stored=stored)
+    seen = []
+    def run(argv, **kwargs):
+        seen.append(argv)
+        nonce = re.search(r"'([0-9a-f]{32})'", argv[-1]).group(1)
+        return subprocess.CompletedProcess(argv, 0, stdout=f"{nonce}\nalice\nnode-a\n", stderr="")
+    monkeypatch.setattr("terminal_mcp.node_ssh.subprocess.run", run)
+
+    result = service.status("hp-linux")
+
+    assert len(seen) == 1, "exactly one strict re-verification"
+    assert "StrictHostKeyChecking=yes" in seen[0] and "BatchMode=yes" in seen[0]
+    assert result["status"] == "verified" and result["verified"] is True
+    assert result["connect_available"] is True and result["error"] is None
+    stored_profile = json.loads(profile_path.read_text())
+    assert stored_profile["status"] == "verified" and stored_profile["verified_at"] != "2026-11-26T04:57:08+00:00"
+
+
+def test_stale_route_status_does_not_reverify_when_agent_host_key_differs_from_pin(monkeypatch, tmp_path):
+    service = NodeSSHService(Controller(Client({"status": "ready", "host_public_key": "ssh-ed25519 b3RoZXI= other",
+                                                "username": "alice", "port": 22})), tmp_path / "keys")
+    _stale_route_profile(service)
+    monkeypatch.setattr("terminal_mcp.node_ssh.subprocess.run",
+                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("SSH must not run")))
+
+    result = service.status("hp-linux")
+
+    assert result["status"] == "host_key_mismatch"
+    assert result["verified"] is False and result["connect_available"] is False
+
+
+def test_stale_route_reverification_failure_stays_closed(monkeypatch, tmp_path):
+    import subprocess
+    service = NodeSSHService(Controller(Client({"status": "ready", "host_public_key": "ssh-ed25519 dGVzdA== host",
+                                                "username": "alice", "port": 22})), tmp_path / "keys")
+    _stale_route_profile(service)
+    monkeypatch.setattr("terminal_mcp.node_ssh.subprocess.run", lambda argv, **_k: subprocess.CompletedProcess(
+        argv, 255, stdout="", stderr="Host key verification failed.\n"))
+
+    result = service.status("hp-linux")
+
+    assert result["status"] == "host_key_mismatch"
+    assert result["verified"] is False and result["connect_available"] is False
+
+
+def test_status_still_reports_route_collision_while_route_is_still_wrong(monkeypatch, tmp_path):
+    service = NodeSSHService(Controller(Client({"status": "ready", "host_public_key": "ssh-ed25519 dGVzdA== host",
+                                                "username": "alice", "port": 22})), tmp_path / "keys")
+    _stale_route_profile(service)
+    monkeypatch.setattr(service, "_registered_route_diagnostic", lambda *_a: {
+        "status": "route_collision", "error": "route_collision", "route_banner": "SSH-2.0-Tailscale"})
+    monkeypatch.setattr("terminal_mcp.node_ssh.subprocess.run",
+                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("SSH must not run")))
+
+    result = service.status("hp-linux")
+
+    assert result["status"] == "route_collision" and result["connect_available"] is False
+
+
+def test_status_never_reverifies_profiles_without_a_prior_route_error(monkeypatch, tmp_path):
+    import json
+    service = NodeSSHService(Controller(Client({"status": "ready", "host_public_key": "ssh-ed25519 dGVzdA== host",
+                                                "username": "alice", "port": 22})), tmp_path / "keys")
+    profile_path = _stale_route_profile(service)
+    data = json.loads(profile_path.read_text()); data.update(status="auth_failed", error="auth_failed")
+    profile_path.write_text(json.dumps(data))
+    monkeypatch.setattr("terminal_mcp.node_ssh.subprocess.run",
+                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("SSH must not run")))
+
+    assert service.status("hp-linux")["status"] == "auth_failed"

@@ -165,13 +165,13 @@ _LEGACY_TRANSLATIONS: dict[str, dict[str, Any]] = {
     "terminal_create_session": {
         "action": "create_session", "rename": {"name": "target"},
         "keep": ("agent_type", "working_directory", "initial_prompt", "grant_mode",
-                 "binding", "node"),
+                 "binding", "node", "required_tools"),
         "required": ("target",),
     },
     "terminal_delete_session": {
         "action": "delete_session", "rename": {"name": "target"}, "required": ("target",),
         # The legacy tool's own `confirm` flag; terminal_turn carries it in args.
-        "args_keys": ("confirm",),
+        "args_keys": ("confirm", "confirm_token"),
     },
     "terminal_send_text": {
         "action": "send", "rename": {"session": "target"}, "keep": ("text",),

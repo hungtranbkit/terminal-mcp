@@ -90,7 +90,7 @@ _RETIRED_PUBLIC_QUEUE_TOOLS = (
 _DIRECT_ACTION_SCHEMA_HELP = (
     "For new local headless work: headless_start (agent_type=codex|claude, text, working_directory, "
     "idempotency_key), headless_status/list/checkpoint/cancel/cleanup. "
-    "Direct Terminal MCP action. Normal public actions: start (idle local Codex, confirmed RUNNING or error), inspect, send, send_wait, wait, resume, "
+    "Direct Terminal MCP action. Normal public actions: start (durable guarded task; task_id; observed RUNNING only), inspect, send, send_wait, wait, resume, "
     "supervise (long task continued server-side until explicit DONE), supervise_status, "
     "supervise_complete, supervise_cancel, "
     "list_sessions, list_nodes, node_ssh(node_id + args.operation=status|setup|verify|connect|revoke|exec), "
@@ -104,8 +104,8 @@ _DIRECT_ACTION_SCHEMA_HELP = (
     "continuations (y, continue, approvals, follow-ups)."
 )
 _LONG_TASK_SCHEMA_HELP = (
-    "Deprecated compatibility flag. With queue disabled, send/send_wait stay guarded direct "
-    "sends; this flag creates no queue task and enables no automatic continuation. "
+    "Compatibility flag: with queue disabled, long_task=True creates no queue task; it routes "
+    "to the durable guarded supervisor and returns task_id; short sends remain direct. "
     "Only queue-enabled operators retain legacy queued send behavior."
 )
 from .queue_service import QueueService
@@ -357,21 +357,25 @@ def build_mcp(service: TerminalService | None = None,
     compact_tools.node_ssh = NodeSSHService(controller, default_connection_store_path().parent / "node-ssh", audit=terminal.audit)
     # Supervised direct tasks (direct_task.py). Every dispatch/observation
     # goes through compact_tools' own guarded, bounded send/status/tail.
-    from .direct_task import DirectTaskStore, DirectTaskSupervisor
+    from .direct_task import DirectTaskStore
+    from .direct_task_admission import make_recovery_admitter
     try:
-        direct_tasks = DirectTaskSupervisor(
-            DirectTaskStore(),
-            send=lambda target, text, key: compact_tools.send_task(target, text, idempotency_key=key),
-            status=lambda target: compact_tools._bounded_read(
-                ("direct-task-status", target),
-                lambda: compact_tools._status(target, timeout_seconds=8), 10),
-            tail=lambda target, lines: compact_tools._bounded_read(
-                ("direct-task-tail", target, lines),
-                lambda: compact_tools._tail(target, lines), 10),
-            # Stuck-composer recovery: the guarded activate-only send (empty
-            # text + Enter) submits the composer's OWN content and refuses on
-            # an empty composer -- it can never retype or duplicate a prompt.
-            activate=lambda target, key: compact_tools.send_task(target, "", idempotency_key=key),
+        from .compact_tools import make_direct_task_supervisor
+        direct_tasks = make_direct_task_supervisor(
+            compact_tools, DirectTaskStore(),
+            # Policy 1.6.0 re-admission of a FAILED never-sent task: only the
+            # controller's own guarded create-session admission, grant_mode
+            # none, identity from the controller's ownership registry, and the
+            # static input policy checked before anything is created
+            # (direct_task_admission.py).
+            admit=make_recovery_admitter(
+                controller.terminal_create_session,
+                ownership=lambda session, node_id: controller.ownership.get(session, node_id),
+                input_allowed=lambda name: terminal._input_authorized_with_grant(
+                    name, None, revalidate_identity=False)[0],
+                repo_probe=controller.node_repo_evidence),
+            # Pins the original target's repository head/branch once, read-only.
+            repo_probe=controller.node_repo_evidence,
             # In-call look for execution evidence so a fast start can say
             # RUNNING honestly; the loop carries the rest.
             accept_wait_seconds=float(os.environ.get("TERMINAL_MCP_SUPERVISE_ACCEPT_WAIT", "6")),
@@ -823,6 +827,13 @@ def build_mcp(service: TerminalService | None = None,
                           "send/supervise: stable key; a retry with the same key returns the same "
                           "task/receipt and never sends twice. supervise_status also accepts it."))] = None,
                       agent_type: str = "shell", working_directory: str | None = None,
+                      required_tools: Annotated[list[str] | None, Field(description=(
+                          "create_session only: capability names the chosen node must have VERIFIED "
+                          "(from its probed capabilities, see list_nodes `capabilities`, e.g. "
+                          "[\"docker\", \"python\"]). node=auto places only on a capable, online node with "
+                          "capacity evidence; an explicit node lacking one refuses REQUIRED_TOOL_UNAVAILABLE; "
+                          "no capable node refuses NO_ELIGIBLE_NODE. Omit for no requirement. Any other "
+                          "action refuses REQUIRED_TOOLS_NOT_APPLICABLE."))] = None,
                       initial_prompt: str | None = None, grant_mode: str = "none",
                       binding: str | None = None, node: str = "auto",
                       title: str | None = None, priority: int = 0,
@@ -833,7 +844,13 @@ def build_mcp(service: TerminalService | None = None,
                       url: str | None = None, args: dict | None = None,
                       path: str | None = None, content_b64: str | None = None,
                       overwrite: bool = False, mode: str | None = None,
-                      confirm: StrictBool | None = None, node_id: str | None = None,
+                      confirm: Annotated[StrictBool | None, Field(description=(
+                          "delete_session step 2: true together with confirm_token. Alone it only "
+                          "requests a confirmation; never overrides active work."))] = None,
+                      confirm_token: Annotated[str | None, Field(description=(
+                          "delete_session step 2: the one-time token step 1 returned in "
+                          "result.confirmation (bound to node, session, tmux instance, 300s)."))] = None,
+                      node_id: str | None = None,
                       steps: list[dict[str, Any]] | None = None,
                       viewport: dict[str, Any] | None = None,
                       screenshot: str | None = None,
@@ -863,12 +880,12 @@ INTERACTIVE FLOW (existing tmux sessions / remote nodes):
    session/worktree/branch.
 
 The durable task queue is RETIRED and disabled by default. With queue disabled,
-legacy `start` (including `run`/`dispatch`/`start_task`) is a guarded `send` to
-an existing target; it never creates a session. `long_task=true` on send or
-send_wait is accepted for compatibility and does not enable queueing or automatic
-continuation. These calls return direct delivery evidence, not a queued task_id;
-request_key is used as idempotency_key when no explicit idempotency_key is given.
-Idle Codex start additionally requires fresh RUNNING evidence. For tracked work, prefer create_session then supervise in new clients.
+`start` (including `run`/`dispatch`/`start_task`) and `long_task=true` on
+send/send_wait use the existing durable DirectTaskSupervisor, guarded idle
+send and stable task_id; no new session or queue row. Replays never resend.
+SUBMIT_CONFIRMED is not observed execution. Without the supervisor, fail
+closed before input. request_key is the fallback for idempotency_key.
+Use task_status with task_id when checking; plain short sends remain direct.
 Queue-producing actions (`enqueue_task`, `route_start`, `agent_start`,
 `project_start`) and queue dispatch return `QUEUE_DISABLED_USE_DIRECT_SESSION`.
 Read-only task/task-batch/history/metrics and cleanup/cancel operations remain
@@ -898,7 +915,9 @@ Direct actions:
                 takes idempotency_key or target)
   list_sessions/list, list_nodes/nodes
   node_ssh (node_id + args.operation): status/setup/verify/connect/revoke; exec accepts structured argv and timeout<=30s
-  create_session/create, delete_session/delete (confirm=true, or args={"confirm": true})
+  create_session/create, delete_session/delete: call once with target only -> CONFIRMATION_REQUIRED
+                + result.confirmation.confirm_token (one instance, 300s); then the owner repeats
+                with confirm=true and confirm_token=<token>. Active work is never overridden.
   session_lifecycle (read-only classification), session_reconcile (dry run by default)
   task_status/task, task_batch_status/tasks (read-only historical task state)
   browser_verify/browser_screenshot/browser_status/browser_stop
@@ -930,11 +949,12 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
             compact=compact, idempotency_key=idempotency_key,
             path=path, content_b64=content_b64, overwrite=overwrite, mode=mode,
             confirm=confirm, agent_type=agent_type, working_directory=working_directory,
+            required_tools=required_tools,
             initial_prompt=initial_prompt, grant_mode=grant_mode, binding=binding,
             node=node, title=title, priority=priority, metadata=metadata,
             request_key=request_key, task_id=task_id, task_ids=task_ids,
             long_task=long_task,
-            url=url, args=args, node_id=node_id,
+            url=url, args=args, node_id=node_id, confirm_token=confirm_token,
         )
 
     @server.tool()
@@ -1236,7 +1256,8 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     def terminal_create_session(name: str, agent_type: str = "shell", working_directory: str | None = None,
                                 initial_prompt: str | None = None, grant_mode: str = "none",
                                 binding: str | None = None, node: str = "auto",
-                                show_on_desktop: bool = False) -> dict:
+                                show_on_desktop: bool = False,
+                                required_tools: tuple[str, ...] = ()) -> dict:
         """Create a new, detached tmux session -- agent_type is "shell"
         (plain default shell), "claude", or "codex" (launched via a fixed,
         server-side-only command from config, never anything this caller
@@ -1288,6 +1309,7 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         result = controller.terminal_create_session(
             name, agent_type, working_directory, node=node, initial_prompt=initial_prompt,
             grant_mode=grant_mode, binding=binding, requested_by="mcp", show_on_desktop=show_on_desktop,
+            required_tools=required_tools,
         )
         if isinstance(result, dict) and "error" not in result:
             # A fresh session's label: its initial_prompt, else none (this
@@ -1334,27 +1356,57 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
                                             requested_by="mcp")
 
     @server.tool()
-    def terminal_delete_session(name: str, confirm: bool = False) -> dict:
+    def terminal_delete_session(name: str, confirm: bool = False,
+                                confirm_token: str | None = None) -> dict:
         """Terminate and remove exactly one tmux session (never affects
-        any other session, never uses tmux kill-server). The configured
-        `confirm` must be true; omission is refused server-side. The
-        protected session(s) -- always including "terminal-mcp" itself --
-        can never be deleted this way. Idempotent: a session already gone
-        returns a success-shaped result, not an error. Cleans up any
-        binding/grant that pointed at this session. Attached, leased,
-        recovering, queued/running-task, and active-journal targets are
-        refused. A still-enabled
-        supervisor watch on it is disabled (its history is kept, not
-        deleted) rather than left pointing at a session that no longer
-        exists."""
+        any other session, never uses tmux kill-server). Two calls:
+        without confirm_token the owning node runs every safety check and,
+        if the session is deletable, answers CONFIRMATION_REQUIRED with a
+        one-time `confirmation.confirm_token` bound to that node, session,
+        tmux instance (session_id@created_epoch) and caller, valid 300s.
+        Repeat with confirm=true and that confirm_token to delete. confirm=
+        true without a token only requests a confirmation. The protected
+        session(s) -- always including "terminal-mcp" itself -- can never be
+        deleted this way. Attached, leased, recovering, RUNNING, active-child
+        (tool command / background job), queued/running-task, active-journal
+        and recreated (new generation) targets are refused. Cleans up any
+        binding/grant that pointed at this session; a still-enabled
+        supervisor watch on it is disabled (history kept)."""
         _refresh_local_heartbeat()
         preflight = deletion_preflight(name, queue=queue, run_journal=run_journal, supervisor=supervisor,
                                        direct_tasks=direct_tasks)
         if "error" in preflight:
             terminal.audit.record(action="delete_session", session=name, result="BLOCKED",
                                   reason=preflight["error"], actor="mcp")
-            return preflight
-        result = controller.terminal_delete_session(name, confirm=confirm, requested_by="mcp")
+            return {**preflight, "deleted": False}
+        if confirm_token is not None and confirm is not True:
+            return {"error": "CONFIRMATION_REQUIRED", "session": name, "deleted": False,
+                    "detail": "confirm_token is redeemed only together with confirm=true"}
+        # MCP never forwards an unscoped confirm=true: without a token this
+        # is the request step, whatever `confirm` says.
+        result = controller.terminal_delete_session(
+            name, confirm=False, requested_by="mcp",
+            confirm_token=confirm_token if confirm is True else None)
+        if result.get("error") == "CONFIRMATION_REQUIRED" and confirm_token is None:
+            challenge = result.get("confirmation")
+            if isinstance(challenge, dict) and challenge.get("confirm_token"):
+                # The owning node names its bare session; echo the node-
+                # qualified target so the confirm call routes to that node.
+                qualified = f"{result.get('node_id') or challenge.get('node_id')}/{challenge.get('session')}"
+                result["next_action"] = (
+                    "the owner confirms THIS instance within %ss: terminal_turn(action='delete_session', "
+                    "target='%s', confirm=true, confirm_token='%s')" % (
+                        challenge.get("ttl_seconds"), qualified, challenge["confirm_token"]))
+            if confirm is True:
+                result["detail"] = ("confirm=true alone is not a confirmation on MCP: repeat with "
+                                    "confirm=true and the confirm_token below")
+            if "confirmation" not in result:
+                # The owning node agent predates scoped confirmation. It
+                # cannot bind a token to an instance, so MCP will not delete
+                # there; nothing was killed.
+                result["scoped_confirmation"] = "UNSUPPORTED_BY_NODE_AGENT"
+                result["next_action"] = ("upgrade this node's agent, or the owner deletes it from the "
+                                         "dashboard Sessions page")
         if "error" not in result:
             result.setdefault("references", {}).update(preflight["references"])
         if "error" not in result:
