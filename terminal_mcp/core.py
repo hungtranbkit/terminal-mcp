@@ -1439,6 +1439,12 @@ class TerminalService:
                 "name": item.name, "allowed": read_allowed, "attached": item.attached,
                 "windows": item.windows, "created": iso_timestamp(item.created_epoch),
                 "activity": iso_timestamp(item.activity_epoch),
+                # Project grouping for duplicate-create advisories. A working
+                # path is disclosed only to callers who can already read that
+                # session (the same effective-read gate terminal_status's own
+                # cwd sits behind); unreadable sessions report None and so
+                # never contribute a name/path to an advisory.
+                "cwd": (item.pane_current_path or None) if read_allowed else None,
                 "read_allowed": read_allowed, "read_granted": read_granted,
                 "input_allowed": input_allowed, "input_granted": input_granted,
                 "effective_read": read_allowed, "effective_input": input_allowed,

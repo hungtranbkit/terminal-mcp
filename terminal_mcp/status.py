@@ -22,6 +22,16 @@ WAIT_PATTERNS = tuple(
         r"\[Y/n\]",
         r"continue\?\s*$",
         r"waiting for input",
+        # Authentication and quota dialogs, matched only as recent UI text
+        # (detect_waiting_input scans the last four non-empty lines). Each
+        # pattern requires the dialog's own actionable wording -- a sign-in
+        # instruction or a reset/retry horizon -- so a transcript merely
+        # mentioning login or a usage limit does not read as WAITING_INPUT.
+        r"enter the code from your browser",
+        r"press enter to open the browser",
+        r"authentication required.*(?:sign in|log in)",
+        r"weekly usage limit.*(?:resets|try again)",
+        r"usage limit reached.*(?:resets|try again)",
         # Claude Code's own multi-choice selection widget (numbered options,
         # arrow-key/Tab navigation, Enter to accept the highlighted choice).
         # These three are the widget's UI-chrome strings, live-verified
@@ -69,7 +79,8 @@ DIALOG_CHROME = re.compile(
     r"|hooks need review",
     re.IGNORECASE)
 
-ACTIVE_COMMANDS = {"claude", "codex", "python", "python3", "pytest", "node", "npm", "bash", "zsh"}
+ACTIVE_COMMANDS = {"claude", "codex", "python", "python3", "pytest", "node", "npm", "bash", "zsh",
+                   "powershell", "pwsh", "cmd"}
 
 
 # The shell counterpart of detect_agent_ui_state() below: same principle --
@@ -89,9 +100,13 @@ ACTIVE_COMMANDS = {"claude", "codex", "python", "python3", "pytest", "node", "np
 # waiting for input, not idle. An unrecognised prompt does not match and falls
 # back to the old timer -- degrading to today's behaviour, never a wrong answer.
 _SHELL_PROMPT_READY = re.compile(
-    r"^(?:\S+@\S+:\S*[$#]|PS [A-Za-z]:\\\S*>|[$#])\s*$"
+    # Windows prompts may contain spaces in the path ("PS C:\Users\John
+    # Doe>"), hence [^<>|]* up to the closing ">" instead of \S*. Windows
+    # paths cannot contain <, > or |, so excluding them also refuses a
+    # prompt line with a typed command/redirection after it ("PS C:\\> dir >").
+    r"^(?:\S+@\S+:\S*[$#]|PS [A-Za-z]:\\[^<>|]*>|[A-Za-z]:\\[^<>|]*>|[$#])\s*$"
 )
-_SHELLS = {"bash", "zsh", "sh", "fish", "dash"}
+_SHELLS = {"bash", "zsh", "sh", "fish", "dash", "powershell", "pwsh", "cmd"}
 
 
 def shell_prompt_is_back(output: str) -> bool:
@@ -212,8 +227,14 @@ def detect_agent_ui_state(
     return None, "no high-confidence agent CLI state marker near the pane bottom"
 
 
-def detect_waiting_input(output: str) -> tuple[bool, str]:
+def detect_waiting_input(output: str, *, command: str | None = None) -> tuple[bool, str]:
     lines = [line.strip() for line in output.splitlines() if line.strip()]
+    # PowerShell's continuation prompt: an unterminated string/block is
+    # waiting for more input, not idle and not running. Scoped to the
+    # PowerShell commands so a ">>" line in any other pane (a quoted
+    # prompt, a diff, agent prose) cannot manufacture a waiting state.
+    if normalize_command(command or "") in {"powershell", "pwsh"} and lines and lines[-1] == ">>":
+        return True, "PowerShell continuation prompt is waiting for a closing token or more input"
     if adapters.tool_permission_prompt(lines):
         return True, "tool approval requires an explicit owner decision; no automatic permission grant"
     if adapters.codex_folder_trust_prompt(lines):
@@ -335,7 +356,7 @@ def classify_status(session: SessionInfo, output: str, now: int | None = None) -
     if session.pane_dead:
         return "UNKNOWN", False, "tmux reports the active pane is dead; task outcome is unknown"
     codex_advisory = command == "codex" and codex_rate_limit_model_switch_menu(output)
-    waiting, reason = detect_waiting_input(output)
+    waiting, reason = detect_waiting_input(output, command=command)
     if waiting:
         if codex_advisory:
             ui_state, ui_reason = detect_agent_ui_state(output, command=command)

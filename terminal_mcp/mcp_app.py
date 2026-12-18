@@ -1272,6 +1272,16 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         names fail explicitly (SESSION_ALREADY_EXISTS) -- this never
         attaches to or overwrites an existing session.
 
+        When working_directory is given, a bounded live-session check may
+        attach duplicate-create `advisories` to the successful receipt: a
+        live session in the same directory already carrying this
+        initial_prompt's task label (SAME_TASK_SESSION_EXISTS), three or
+        more sessions already in that directory (PROJECT_SESSION_SPRAWL),
+        or an incomplete inventory (SESSION_AUDIT_PARTIAL /
+        SESSION_AUDIT_UNAVAILABLE). Advisories are advice only -- creation
+        always proceeds, nothing is attached to or deleted, and there is
+        no confirmation step.
+
         node ("auto" default): on a single-node deployment (the default
         today) this has no effect -- there is only ever one place to put
         it. On a multi-node deployment, "auto" asks the scheduler to pick
@@ -1306,21 +1316,27 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         failing the create outright. Always False (no-op) on Linux/tmux
         nodes, which have no such concept."""
         _refresh_local_heartbeat()
-        result = controller.terminal_create_session(
-            name, agent_type, working_directory, node=node, initial_prompt=initial_prompt,
-            grant_mode=grant_mode, binding=binding, requested_by="mcp", show_on_desktop=show_on_desktop,
-            required_tools=required_tools,
-        )
-        if isinstance(result, dict) and "error" not in result:
+        from .session_advisory import create_session_with_advisories
+
+        def _label_created(created: dict) -> None:
             # A fresh session's label: its initial_prompt, else none (this
             # also clears a label left by an earlier session of this name).
-            label = task_labels.on_create(node_id=result.get("node_id"),
-                                          session=result.get("session") or name,
+            # Runs inside the advisory create lock so a concurrent same-task
+            # create observes the committed label and gets the advisory.
+            label = task_labels.on_create(node_id=created.get("node_id"),
+                                          session=created.get("session") or name,
                                           initial_prompt=initial_prompt)
             if label is not None:
-                result["current_task"] = {key: label.get(key) for key in
-                                          ("summary", "source", "updated_at", "task_id")}
-        return result
+                created["current_task"] = {key: label.get(key) for key in
+                                           ("summary", "source", "updated_at", "task_id")}
+
+        return create_session_with_advisories(
+            controller, name=name, agent_type=agent_type, cwd=working_directory,
+            initial_prompt=initial_prompt,
+            label_index=task_labels.store.task_label_index,
+            on_created=_label_created,
+            node=node, grant_mode=grant_mode, binding=binding, requested_by="mcp",
+            show_on_desktop=show_on_desktop, required_tools=required_tools)
 
     @server.tool()
     def terminal_detach_session(name: str) -> dict:

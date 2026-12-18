@@ -878,6 +878,70 @@ def test_powershell_prompt_counts_as_ready():
     assert shell_prompt_is_back(pane) is True
 
 
+def test_windows_powershell_and_pwsh_prompt_classify_idle():
+    pane = "command output\nPS C:\\Users\\tranv\\workspace>"
+    for command in ("powershell.exe", "pwsh.exe"):
+        state, waiting, reason = classify_status(_shell(10, cmd=command), pane, now=1_000_000)
+        assert state == "IDLE", (command, state, reason)
+        assert waiting is False
+
+
+def test_windows_prompt_with_spaces_in_path_classify_idle():
+    pane = "command output\nPS C:\\Users\\John Doe\\workspace>"
+    state, waiting, _reason = classify_status(
+        _shell(10, cmd="pwsh.exe"), pane, now=1_000_000)
+    assert (state, waiting) == ("IDLE", False)
+
+
+def test_windows_prompt_with_typed_command_is_not_idle():
+    pane = "PS C:\\Users\\tranv> Get-ChildItem"
+    state, _waiting, _reason = classify_status(
+        _shell(10, cmd="powershell.exe"), pane, now=1_000_000)
+    assert state != "IDLE"
+    # A typed redirection ending in ">" is an unfinished command, not a
+    # bare prompt, even though the line ends with the prompt character.
+    pane = "PS C:\\Users\\tranv> Get-ChildItem >"
+    assert shell_prompt_is_back(pane) is False
+
+
+def test_powershell_continuation_prompt_is_waiting_not_running_or_idle():
+    pane = "PS C:\\Users\\tranv> $config = @'\n>>"
+    state, waiting, reason = classify_status(_shell(10, cmd="pwsh.exe"), pane, now=1_000_000)
+    assert state == "WAITING_INPUT"
+    assert waiting is True
+    assert "continuation" in reason.lower()
+
+
+def test_continuation_marker_outside_powershell_is_not_waiting():
+    # A bare ">>" is only PowerShell's continuation prompt; in a bash or
+    # agent pane it is ordinary output and must not manufacture waiting.
+    for command in ("bash", "claude", "codex"):
+        waiting, _reason = detect_waiting_input("output\n>>", command=command)
+        assert waiting is False, command
+
+
+def test_cmd_prompt_is_idle_and_continuation_is_not_idle():
+    prompt = "command output\nC:\\Users\\tranv>"
+    assert classify_status(_shell(10, cmd="cmd.exe"), prompt, now=1_000_000)[0] == "IDLE"
+    continuation = "C:\\Users\\tranv> echo ^\nMore?"
+    assert classify_status(_shell(10, cmd="cmd.exe"), continuation, now=1_000_000)[0] != "IDLE"
+
+
+def test_auth_and_quota_dialogs_are_waiting_input_but_transcript_mentions_are_not():
+    auth = "Open https://example.test\nEnter the code from your browser to sign in"
+    quota = "Usage limit reached; try again when your weekly usage resets"
+    for pane in (auth, quota):
+        state, required, _reason = classify_status(info("codex", 0), pane, now=1_000_000)
+        assert state == "WAITING_INPUT"
+        assert required is True
+    prose = "The README explains that the account login may hit a weekly usage limit.\n\u276f"
+    assert classify_status(info("codex", 0), prose, now=1_000_000)[0] != "WAITING_INPUT"
+    # The same dialog text buried above the recent-lines window is history,
+    # not a current prompt.
+    buried = auth + "\n" + "\n".join(f"later output {i}" for i in range(6))
+    assert detect_waiting_input(buried)[0] is False
+
+
 def test_an_agent_pane_is_never_short_circuited_by_a_prompt_line():
     # claude/codex are not shells: a prompt-looking line in their output must
     # not make a thinking agent look finished.
