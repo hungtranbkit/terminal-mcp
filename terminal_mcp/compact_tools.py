@@ -745,6 +745,71 @@ class CompactTerminalTools:
             result = self.controller.terminal_status(value)
         return {"target": target, "target_type": kind, **result}
 
+    def _first_dispatch_disk_reason(self, target: str, observed: dict) -> str | None:
+        """Disk admission for the FIRST dispatch into an existing session.
+
+        Early controller admission using the observed target's registry row
+        (status is derived from heartbeat age at registry read time, so an
+        "online" row is a fresh sample). Not a substitute for the fresh
+        path-specific target-side admission #136 added to session creation.
+        Fail closed: unknown node, missing/offline registry row, unknown or
+        invalid counters, or any probe error blocks new agent work.
+
+        Recovery-shell exemption, consistent with #136
+        (``agent_disk_block_reason`` / lifecycle: shell is never disk-gated,
+        so cleanup on a full disk stays possible): only a STRUCTURED shell
+        identity exempts. A textual status reason is not evidence of a
+        recovery shell -- ``agent_of`` also classifies arbitrary foreground
+        commands as shell -- and any structured codex/claude identity wins
+        over a shell claim.
+        """
+        from .direct_task import agent_of
+        from .scheduler import agent_disk_block_reason
+        try:
+            if not isinstance(observed, dict):
+                return "target node capacity unknown"
+            resource = observed.get("resource")
+            identities = [observed.get("agent"), observed.get("agent_type")]
+            if isinstance(resource, dict):
+                identities.append(resource.get("agent"))
+            commands = [observed.get("pane_current_command"),
+                        observed.get("current_command")]
+            identities = {str(value or "").strip().lower() for value in identities}
+            commands = {str(value or "").strip().lower().replace("\\", "/")
+                        .rsplit("/", 1)[-1] for value in commands}
+            explicit_shell = "shell" in identities or bool(commands & {
+                "bash", "sh", "dash", "zsh", "fish", "ksh",
+                "pwsh", "powershell", "cmd", "cmd.exe"})
+            if (explicit_shell and not ((identities | commands) & {"codex", "claude"})
+                    and agent_of(observed) not in {"codex", "claude"}):
+                return None
+            node_id = observed.get("node_id")
+            if not node_id and (
+                    str(target or "").strip().startswith("binding:")
+                    or observed.get("target_type") == "binding"):
+                # Bindings are local-node-scoped and their status payload
+                # carries no node_id; the local registry row is the
+                # authoritative capacity evidence for that target. A bare
+                # binding name resolves to target_type="binding" in
+                # _status, so it must get the same local fallback as the
+                # literal binding: spelling -- otherwise it is permanently
+                # disk-blocked despite a healthy local node.
+                node_id = getattr(self.controller, "local_node_id", None)
+            registry = getattr(self.controller, "registry", None)
+            if not isinstance(node_id, str) or not node_id or registry is None:
+                return "target node capacity unknown"
+            # A qualified target names its node: capacity evidence for a
+            # different node never admits work on this one.
+            qualified = str(target or "").strip().removeprefix("session:")
+            if "/" in qualified and qualified.partition("/")[0] != node_id:
+                return "target node capacity unknown"
+            node = registry.get(node_id)
+            if node is None or getattr(node, "status", None) != "online":
+                return "target node capacity unavailable or stale"
+            return agent_disk_block_reason(node, required_agent_type="agent")
+        except Exception:  # noqa: BLE001 -- unknown capacity never admits
+            return "target node capacity unknown"
+
     def _tail(self, target: str, lines: int) -> dict[str, Any]:
         kind, value = self._resolve(target)
         if kind is None:
@@ -2210,6 +2275,22 @@ class CompactTerminalTools:
                                "retryable": True, "phase": "PREFLIGHT",
                                "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
                                "next_action": "Nothing was sent. Retry with the same idempotency key."})
+            disk_reason = self._first_dispatch_disk_reason(status_target, before)
+            if disk_reason is not None:
+                # Nothing was sent: same truthful, reclaimable PREFLIGHT
+                # receipt as OWNER_HINT_STALE above, so freeing disk and
+                # retrying with the same key re-runs instead of replaying
+                # a stale block forever.
+                return finish({**base, "status": "FAILED",
+                               "error": "DISK_CAPACITY_BLOCKED",
+                               "reason": disk_reason,
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED",
+                               "task_state": "NOT_STARTED",
+                               "next_action": ("Free disk space on the target node "
+                                               "(or wait for capacity), then retry "
+                                               "with the same idempotency key.")})
             remaining = deadline - self.monotonic()
             if remaining <= 0:
                 # Nothing was attempted, so this receipt must be reclaimable
@@ -2841,6 +2922,10 @@ def make_direct_task_supervisor(tools: "CompactTerminalTools", store: Any, *,
     return DirectTaskSupervisor(
         store,
         send=lambda target, text, key: tools.send_task(target, text, idempotency_key=key),
+        # First supervised dispatch into an existing idle session is
+        # disk-gated here, in the single production wiring, so no caller
+        # constructing the supervisor this way can bypass it.
+        admit_first_dispatch=tools._first_dispatch_disk_reason,
         send_guarded=lambda target, text, key: tools.send_task(
             target, text, idempotency_key=key, require_idle=True),
         status=lambda target: tools._bounded_read(

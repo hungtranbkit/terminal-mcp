@@ -1059,3 +1059,94 @@ def test_live_agent_under_a_non_shell_process_name_is_not_blocked(tmp_path, comm
 def test_pane_is_plain_shell_needs_positive_shell_evidence(observed, expected):
     from terminal_mcp.direct_task import pane_is_plain_shell
     assert pane_is_plain_shell(observed) is expected
+
+
+def test_first_dispatch_capacity_gate_blocks_before_send_and_allows_recovery_shell(tmp_path):
+    from types import SimpleNamespace
+    counters = {
+        "hp": (225449357312, 11579457536),
+        "m910": (108951822336, 8984743936),
+        "nec": (44769669120, 13671538688),
+        "mac": (82522497024, 382668259328),
+    }
+    nodes = {k: SimpleNamespace(status="online", disk_used_bytes=u, disk_free_bytes=f)
+             for k, (u, f) in counters.items()}
+    tools = SimpleNamespace(controller=SimpleNamespace(registry=nodes))
+    admit = lambda target, observed: CompactTerminalTools._first_dispatch_disk_reason(tools, target, observed)
+    for i, (node, agent, allowed) in enumerate([
+        ("hp", "codex", False), ("m910", "codex", False),
+        ("nec", "codex", False), ("unknown", "codex", False),
+        ("mac", "codex", True), ("hp", "shell", True),
+    ]):
+        pane = FakePane(agent=agent)
+        original = pane.status
+        pane.status = lambda target, _o=original, _n=node, _a=agent: {
+            **_o(target), "node_id": _n, "agent_type": _a}
+        d = tmp_path / str(i)
+        d.mkdir()
+        sup = _supervisor(d, pane, Clock(), admit_first_dispatch=admit)
+        result = sup.start(node, text="bounded fixture only")
+        task = result["task"]
+        assert pane.send_attempts == int(allowed)
+        assert (task["state"] == "BLOCKED") is (not allowed)
+        if not allowed:
+            assert task["dispatches"] == 0
+            assert task["wait_reason"] == "DISK_CAPACITY_BLOCKED"
+
+
+def test_first_dispatch_capacity_gate_preserves_continuations(tmp_path):
+    clock = Clock()
+    pane = FakePane()
+    calls = []
+    def admit(target, observed):
+        calls.append(target)
+        return None if len(calls) == 1 else "disk full"
+    sup = _supervisor(tmp_path, pane, clock, admit_first_dispatch=admit)
+    sup.start("mac", text="bounded fixture only")
+    _run(sup, clock, 8)
+    # Accepted work and continuations never re-enter the first-dispatch gate.
+    assert len(calls) == 1
+    assert len(pane.sent) >= 2
+
+
+def test_disk_recovery_shell_requires_structured_identity():
+    from types import SimpleNamespace
+    tools = SimpleNamespace(controller=SimpleNamespace(registry=None))
+    admit = lambda status: CompactTerminalTools._first_dispatch_disk_reason(tools, "fixture", status)
+    # Textual reasons alone never exempt; a structured agent identity wins
+    # over a shell claim; only structured shell identity is exempt (#136).
+    assert admit({"reason": "shell prompt is back at the bottom of the pane"}) is not None
+    assert admit({"reason": "current command is 'python'"}) is not None
+    assert admit({"agent_type": "shell", "resource": {"agent": "codex"}}) is not None
+    assert admit({"agent_type": "shell", "current_command": "codex"}) is not None
+    assert admit({"agent_type": "shell", "reason": "shell prompt is back"}) is None
+    assert admit({"current_command": "bash", "reason": "shell prompt is back"}) is None
+    assert admit({"current_command": "/bin/zsh"}) is None
+    # Capacity evidence for a different node never admits a qualified target.
+    from types import SimpleNamespace as _NS
+    healthy = _NS(controller=_NS(registry={"macbook": _NS(
+        status="online", disk_used_bytes=82_662_125_568,
+        disk_free_bytes=382_528_630_784)}))
+    reason = CompactTerminalTools._first_dispatch_disk_reason(
+        healthy, "hp-linux/codex",
+        {"agent_type": "codex", "node_id": "macbook"})
+    assert reason is not None
+    # Binding targets are local-node-scoped: local row admits/blocks them.
+    healthy.controller.local_node_id = "macbook"
+    assert CompactTerminalTools._first_dispatch_disk_reason(
+        healthy, "binding:fixture", {"agent_type": "codex"}) is None
+    # Production shape for a BARE binding name: _status resolves it to
+    # target_type="binding" and terminal_status_bound carries no node_id.
+    # It must get the same local fallback, not a permanent disk block.
+    bare = {"target": "fixture", "target_type": "binding",
+            "agent_type": "codex", "state": "IDLE"}
+    assert "node_id" not in bare
+    assert CompactTerminalTools._first_dispatch_disk_reason(
+        healthy, "fixture", bare) is None
+    full = _NS(controller=_NS(
+        local_node_id="macbook",
+        registry={"macbook": _NS(
+            status="online", disk_used_bytes=225_449_357_312,
+            disk_free_bytes=11_579_457_536)}))
+    assert CompactTerminalTools._first_dispatch_disk_reason(
+        full, "fixture", bare) is not None
