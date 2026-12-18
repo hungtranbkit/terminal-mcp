@@ -1703,9 +1703,20 @@ class CompactTerminalTools:
         send_attempted = {"value": False}
 
         def finish(result: dict[str, Any]) -> dict[str, Any]:
-            if not persist_preflight:  # keyless start: the key is unique to this call
-                audit.store_idempotent_result(cache_key, record(result))
-                return result
+            if not persist_preflight and held["record"] is None:
+                # Keyless start: the key is unique to this call. First
+                # write settles the owned bare claim (owner-checked, P1
+                # #6); later writes CAS from that record like the keyed
+                # path, so this call can still replace its own pending
+                # receipt but never a newer owner's.
+                if audit.store_idempotent_result(cache_key, record(result),
+                                                 owner_id=generation):
+                    held["record"] = record(result)
+                    return result
+                # Ownership lost before anything was stored: fall through
+                # to the same lost-ownership answers as the keyed path.
+            # Keyless with a held record (and every keyed call) CASes
+            # from that record in owned_write below.
             if owned_write(result):
                 return result
             if send_attempted["value"]:
@@ -1831,7 +1842,7 @@ class CompactTerminalTools:
             # reclaimed as stale in the meantime, exactly one may go on to send.
             if not owned_write(pending):
                 return current_receipt()
-        elif not audit.claim_idempotency_key(cache_key):
+        elif not audit.claim_idempotency_key(cache_key, owner_id=generation):
             saved = audit.get_idempotent_result(cache_key)
             if saved is not None and saved.get("request_digest") != digest:
                 return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}

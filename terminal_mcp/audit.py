@@ -99,6 +99,16 @@ AUDIT_MIGRATIONS: list[Migration] = [
     # now, set by titled sends / task starts / create_session initial_prompt.
     Migration(5, "add session_task_labels for the per-session current task label",
               _add_session_task_labels),
+    # P1 #6: owner token for a bare (result_json IS NULL) idempotency
+    # claim, so the claimant can heartbeat-renew it while a slow send is
+    # in progress and settle it compare-and-swap style -- a claimant that
+    # was reclaimed as stale can neither renew nor overwrite the new
+    # owner's receipt. NULL for every pre-existing row and for result
+    # rows written through claim_idempotent_record/reclaim (those fence
+    # on the stored record itself, #187).
+    Migration(6, "add idempotent_sends.claim_owner for owner-checked claim renewal/settle",
+              lambda connection: connection.execute(
+                  "ALTER TABLE idempotent_sends ADD COLUMN claim_owner TEXT")),
 ]
 
 
@@ -346,7 +356,8 @@ class AuditStore:
             )
         return cursor.rowcount
 
-    def claim_idempotency_key(self, key: str, *, stale_after_seconds: float = 30.0) -> bool:
+    def claim_idempotency_key(self, key: str, *, stale_after_seconds: float = 30.0,
+                              owner_id: str | None = None) -> bool:
         """Returns True if this call is the one that gets to actually
         perform the action (first claim of this key, ever -- durable
         across process restart since it's on disk); False if another
@@ -364,22 +375,57 @@ class AuditStore:
         in-flight concurrent claim (any age under the threshold) is never
         disturbed -- this only ever fires for an abandoned claim, and the
         reclaiming caller becomes the new sole owner exactly as if it had
-        won the original INSERT OR IGNORE race."""
+        won the original INSERT OR IGNORE race.
+
+        P1 #6: `owner_id` (a fresh per-attempt token, e.g. core.py's
+        correlation_id) is recorded on the claim so that owner -- and
+        only that owner -- can renew it (`renew_idempotency_claim`) while
+        its send is still in progress and settle it
+        (`store_idempotent_result(..., owner_id=...)`). Without renewal a
+        send slower than `stale_after_seconds` (a 30s composer grace is
+        config-legal, on top of settle/recovery/tmux stalls) looked
+        exactly like a crashed claimant: a same-key retry reclaimed the
+        key and dispatched a SECOND time, and the slow first caller's
+        unconditional store then overwrote the second caller's receipt.
+        A claim taken without an owner_id keeps the legacy NULL owner:
+        it cannot be renewed, and only the legacy unconditional store
+        settles it."""
         now = datetime.now(timezone.utc).isoformat()
         with self._connection() as connection:
             cursor = connection.execute(
-                "INSERT OR IGNORE INTO idempotent_sends (idempotency_key, result_json, created_at) VALUES (?, NULL, ?)",
-                (key, now),
+                "INSERT OR IGNORE INTO idempotent_sends "
+                "(idempotency_key, result_json, created_at, claim_owner) VALUES (?, NULL, ?, ?)",
+                (key, now, owner_id),
             )
             if cursor.rowcount == 1:
                 return True
             cutoff = (datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)).isoformat()
             reclaim = connection.execute(
-                "UPDATE idempotent_sends SET created_at = ? "
+                "UPDATE idempotent_sends SET created_at = ?, claim_owner = ? "
                 "WHERE idempotency_key = ? AND result_json IS NULL AND created_at < ?",
-                (now, key, cutoff),
+                (now, owner_id, key, cutoff),
             )
         return reclaim.rowcount == 1
+
+    def renew_idempotency_claim(self, key: str, owner_id: str) -> bool:
+        """Heartbeat for an in-progress claim: push its staleness clock
+        (`created_at`) to now, but ONLY for the recorded owner of a
+        still-unsettled claim. False means ownership is gone -- the
+        claim was reclaimed as stale by a newer caller, already settled,
+        or never this owner's -- and the caller must not treat the key
+        as still exclusively theirs. Renewing someone else's claim is
+        impossible by construction (owner_id is in the WHERE clause),
+        so a stalled-then-resumed ex-owner cannot keep a newer owner's
+        claim artificially fresh either."""
+        if not owner_id:
+            return False
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE idempotent_sends SET created_at = ? "
+                "WHERE idempotency_key = ? AND result_json IS NULL AND claim_owner = ?",
+                (datetime.now(timezone.utc).isoformat(), key, owner_id),
+            )
+        return cursor.rowcount == 1
 
     @staticmethod
     def _commit_claim(connection: sqlite3.Connection) -> None:
@@ -436,11 +482,13 @@ class AuditStore:
                     created = datetime.fromtimestamp(now, timezone.utc).isoformat()
                     if state == "ABSENT":
                         cursor = connection.execute(
-                            "INSERT INTO idempotent_sends (idempotency_key, result_json, created_at) "
-                            "VALUES (?, ?, ?)", (key, text, created))
+                            "INSERT INTO idempotent_sends "
+                            "(idempotency_key, result_json, created_at, claim_owner) "
+                            "VALUES (?, ?, ?, NULL)", (key, text, created))
                     else:
                         cursor = connection.execute(
-                            "UPDATE idempotent_sends SET result_json = ?, created_at = ? "
+                            "UPDATE idempotent_sends SET result_json = ?, created_at = ?, "
+                            "claim_owner = NULL "
                             "WHERE idempotency_key = ? AND result_json = ?",
                             (text, created, key, row[0]))
                     if cursor.rowcount != 1:
@@ -456,12 +504,34 @@ class AuditStore:
             connection.close()
         return {"state": state, "saved": saved, "committed": committed, "age": age}
 
-    def store_idempotent_result(self, key: str, result: dict[str, Any]) -> None:
+    def store_idempotent_result(self, key: str, result: dict[str, Any],
+                                owner_id: str | None = None) -> bool:
+        """Settle a claim with its final receipt. Returns True iff this
+        call wrote the row.
+
+        With `owner_id` this is a compare-and-swap: it writes only while
+        the row is still THIS owner's unsettled claim, so a slow caller
+        whose claim was reclaimed (or whose receipt was already stored)
+        can never clobber the newer owner's receipt -- the P1 #6
+        overwrite. False means ownership was lost; the stored row (if
+        any) is someone else's and must be left exactly as it is.
+
+        Without `owner_id` the legacy unconditional UPDATE is kept for
+        callers/tests that never took an owned claim; every production
+        send path now passes its owner token."""
         with self._connection() as connection:
-            connection.execute(
-                "UPDATE idempotent_sends SET result_json = ? WHERE idempotency_key = ?",
-                (json.dumps(result), key),
-            )
+            if owner_id is not None:
+                cursor = connection.execute(
+                    "UPDATE idempotent_sends SET result_json = ?, claim_owner = NULL "
+                    "WHERE idempotency_key = ? AND result_json IS NULL AND claim_owner = ?",
+                    (json.dumps(result), key, owner_id),
+                )
+            else:
+                cursor = connection.execute(
+                    "UPDATE idempotent_sends SET result_json = ? WHERE idempotency_key = ?",
+                    (json.dumps(result), key),
+                )
+        return cursor.rowcount == 1
 
     def reclaim_idempotent_result(self, key: str, expected: dict[str, Any],
                                   replacement: dict[str, Any]) -> bool:
@@ -477,7 +547,7 @@ class AuditStore:
             if row is None or row[0] is None or json.loads(row[0]) != expected:
                 return False
             cursor = connection.execute(
-                "UPDATE idempotent_sends SET result_json = ?, created_at = ? "
+                "UPDATE idempotent_sends SET result_json = ?, created_at = ?, claim_owner = NULL "
                 "WHERE idempotency_key = ? AND result_json = ?",
                 (json.dumps(replacement), datetime.now(timezone.utc).isoformat(), key, row[0]))
         return cursor.rowcount == 1

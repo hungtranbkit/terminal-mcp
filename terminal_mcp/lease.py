@@ -20,13 +20,13 @@ Design:
     (whether from the same process's two threads or two entirely
     different processes) never collide on ownership, and a crashed
     attempt's lease expires and is reclaimed exactly like any other.
-  - expires_at is a fixed TTL from acquire time (no background renewal
-    thread): a real send+verify(+bounded recovery) attempt is itself
-    bounded in wall-clock time (see core.py's own verification timeouts),
-    so a lease sized comfortably above that worst case naturally covers
-    one real attempt without needing renewal machinery, while still
-    recovering promptly (this module's LEASE crash-recovery contract)
-    if the holding process is killed mid-send.
+  - expires_at is a TTL from acquire time. P1 #6: that assumption --
+    a send+verify attempt always fits inside it -- was wrong (composer
+    grace alone is config-legal at 30s against a 20s TTL), so core.py
+    now heartbeat-renews the lease (owner-checked renew() below) while
+    a send is in progress, bounded so a wedged holder still expires
+    and is reclaimed promptly (this module's LEASE crash-recovery
+    contract) if the holding process is killed mid-send.
 
 P0.6 GENERALISATION -- ResourceLockStore
 ----------------------------------------
@@ -300,12 +300,11 @@ class PaneLeaseStore(_LeaseTable):
 
     def renew(self, pane_key: str, owner_id: str, *, ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS) -> bool:
         """Extend an already-held lease -- only succeeds if `owner_id` is
-        still the current, unexpired holder. Not used by the base
-        send+verify path today (its bounded worst-case duration fits
-        inside DEFAULT_LEASE_TTL_SECONDS with headroom -- see the module
-        docstring), available for a future caller with a longer-running
-        hold (e.g. a multi-step interactive recovery) to extend rather
-        than risk expiry mid-operation."""
+        still the current, unexpired holder. P1 #6: core.py's send
+        heartbeat calls this while a send+verify is in progress (its
+        worst case does NOT fit inside DEFAULT_LEASE_TTL_SECONDS --
+        see the module docstring), bounded so expiry still recovers a
+        crashed/wedged holder."""
         with self._connection() as connection:
             return self._renew_locked(connection, pane_key, owner_id, ttl_seconds=ttl_seconds)
 
