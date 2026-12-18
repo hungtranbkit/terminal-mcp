@@ -46,6 +46,12 @@ DIRECT_START_DELEGATED = "DELEGATED_TO_LEGACY"
 # versions for this key namespace) younger than this is an in-flight writer.
 # Older ones are HELD: no per-record evidence says whether it sent anything.
 DIRECT_START_LEGACY_NULL_FRESH_SECONDS = 30.0
+# An ACTIVE ownership row is a routing hint only while freshly confirmed.
+# ACTIVE otherwise never expires (only a complete listing from the owner
+# marks MISSING; an offline owner never reconciles), so a stale row must
+# fall back to bare-name resolution with its AMBIGUOUS_SESSION check.
+OWNER_HINT_FRESH_SECONDS = 120.0
+OWNER_HINT_CLOCK_SKEW_SECONDS = 60.0
 SYNC_WAIT_BUDGET_SECONDS = min(15, max(1, int(os.environ.get("MCP_LONG_CALL_MAX_SEC", "10"))))
 DEFAULT_WAIT_SECONDS = 20
 MAX_SEND_WAIT_SECONDS = 20
@@ -496,7 +502,8 @@ class CompactTerminalTools:
                  run_journal: Any = None,
                  handlers: dict[str, Callable[..., Any]] | None = None,
                  monotonic: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 wall_clock: Callable[[], float] = time.time) -> None:
         self.terminal = terminal
         self.controller = controller
         self.run_journal = run_journal
@@ -521,10 +528,12 @@ class CompactTerminalTools:
         self._repo_context_cache = RepoContextCache()
         self.monotonic = monotonic
         self.sleep = sleep
+        self.wall_clock = wall_clock
         self._read_lock = threading.Lock()
         self._reads: dict[tuple, Future] = {}
         self._dispatch_lock = threading.Lock()
         self._dispatches: dict[str, Future] = {}
+        self._dispatch_targets: dict[str, Future] = {}
 
     def _bounded_read(self, key: tuple, read: Callable, seconds: float, *,
                       owner: object = None) -> dict[str, Any]:
@@ -567,36 +576,139 @@ class CompactTerminalTools:
         except FutureTimeout:
             return {"error": "STATUS_PROBE_TIMEOUT"}
 
+    def _fence_key(self, target: str) -> str | None:
+        """Canonical per-pane fence key for any target spelling.
+
+        Resolves through `_resolve` so `binding:alias` and a bare binding
+        name map to the binding's session, `session:name` maps to `name`,
+        and whitespace/prefix variants collapse. Falls back to lexical
+        normalization if resolution itself fails -- over-fencing is safe,
+        under-fencing is the bug."""
+        if not isinstance(target, str) or not target.strip():
+            return None
+        name = target.strip()
+        try:
+            kind, value = self._resolve(name)
+        except Exception:  # noqa: BLE001 -- fence must never break dispatch
+            kind, value = None, name
+        if kind is not None:
+            name = str(value).strip()
+            if kind == "binding":
+                try:
+                    bound = self.terminal.terminal_get_binding(name)
+                except Exception:  # noqa: BLE001
+                    bound = None
+                if isinstance(bound, dict) and isinstance(bound.get("session"), str) \
+                        and bound["session"].strip():
+                    name = bound["session"].strip()
+        # Lexical cleanup for spellings _resolve leaves nested/unstripped
+        # (e.g. "binding: codex", "session: node/codex").
+        changed = True
+        while changed:
+            changed = False
+            name = name.strip()
+            for prefix in ("binding:", "session:"):
+                if name.startswith(prefix):
+                    name = name.removeprefix(prefix).strip()
+                    changed = True
+        name = name.rsplit("/", 1)[-1].strip()
+        return name or None
+
     def _bounded_dispatch(self, key: str, dispatch: Callable[[], dict[str, Any]],
-                          seconds: float) -> dict[str, Any]:
+                          seconds: float, *, target: str | None = None,
+                          deadline: float | None = None,
+                          on_late_result: Callable[[dict[str, Any]], None] | None = None,
+                          ) -> dict[str, Any]:
         """Bound the caller wait for a mutation without ever replaying it.
 
         Rescoped from #139. A timeout or an exception from the dispatch
         itself is AMBIGUOUS: the input may or may not have reached the
         pane, so the caller must not assert dispatched or not, and must
         never auto-replay. NOT_STARTED means nothing was attempted.
+
+        Per-target fence + deadline gate (P1): the fence is keyed by the
+        bare session name, not only the idempotency key, and is held by
+        the dispatch thread until it actually finishes -- a caller timeout
+        does NOT release it. A second dispatch to the same target (any
+        key) while one is in flight is TARGET_FENCED (nothing attempted
+        by that caller), never a concurrent/late interleave. The thread
+        re-checks `deadline` immediately before invoking the mutation:
+        if the deadline already passed, it must not type at all. Once the
+        mutation has been entered before the deadline it cannot be
+        recalled, so a result that lands after the caller timed out is
+        handed to `on_late_result` to truthfully update the stored
+        receipt instead of leaving TASK_SUBMIT_UNCERTAIN forever.
         """
         if seconds <= 0:
             return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_START_DEADLINE_EXCEEDED"}
+        # Canonical fence key: every spelling of the same pane must fence
+        # together -- bare `name`, `node/name`, `session:name`,
+        # `binding:alias` (and a bare binding name), with stray
+        # whitespace. Keying on the raw spelling let `binding:alias`
+        # type concurrently with `name` into the same pane. Same bare
+        # name on two nodes over-fences while a dispatch is in flight;
+        # that fails closed (retryable) rather than typing into the wrong
+        # session, which is the safe direction for a name collision.
+        fence = self._fence_key(target) if target else None
         with self._dispatch_lock:
             self._dispatches = {k: f for k, f in self._dispatches.items() if not f.done()}
+            self._dispatch_targets = {k: f for k, f in self._dispatch_targets.items()
+                                      if not f.done()}
             if key in self._dispatches:
                 return {"_dispatch_state": "IN_PROGRESS", "error": "DIRECT_SUBMIT_IN_PROGRESS"}
+            if fence is not None and fence in self._dispatch_targets:
+                return {"_dispatch_state": "TARGET_FENCED",
+                        "error": "DIRECT_TARGET_DISPATCH_IN_PROGRESS"}
             if len(self._dispatches) >= 32:
                 return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_SUBMIT_CAPACITY"}
             future: Future = Future()
             self._dispatches[key] = future
+            if fence is not None:
+                self._dispatch_targets[fence] = future
+
+        timed_out = threading.Event()
+        late_lock = threading.Lock()
+        late_fired = {"value": False}
+
+        def fire_late(result: dict[str, Any]) -> None:
+            if on_late_result is None:
+                return
+            with late_lock:
+                if late_fired["value"]:
+                    return
+                late_fired["value"] = True
+            try:
+                on_late_result(result)
+            except Exception:  # noqa: BLE001 -- receipt update must not kill the thread
+                pass
 
         def run() -> None:
             try:
-                future.set_result(dispatch())
+                if deadline is not None and self.monotonic() >= deadline:
+                    # Deadline gate: the caller is about to (or already
+                    # did) answer TASK_SUBMIT_UNCERTAIN. Typing now would
+                    # land after that receipt with no truthful update
+                    # path for the caller, so do not type at all.
+                    result = {"_dispatch_state": "NOT_STARTED",
+                              "error": "DIRECT_START_DEADLINE_EXCEEDED"}
+                else:
+                    result = dispatch()
             except BaseException as exc:  # noqa: BLE001 -- re-raised to the caller below
                 future.set_exception(exc)
+                return
+            future.set_result(result)
+            if timed_out.is_set():
+                fire_late(result)
 
         threading.Thread(target=run, daemon=True, name="terminal-bounded-dispatch").start()
         try:
             return future.result(timeout=seconds)
         except FutureTimeout:
+            timed_out.set()
+            # Completed between the timeout and the flag: the thread may
+            # have missed the late path, so fire it here (exactly once).
+            if future.done() and not future.cancelled() and future.exception() is None:
+                fire_late(future.result())
             return {"_dispatch_state": "AMBIGUOUS", "error": "DIRECT_SUBMIT_TIMEOUT"}
         except Exception:  # noqa: BLE001 -- send may have happened; never claim it did not
             return {"_dispatch_state": "AMBIGUOUS", "error": "DIRECT_SUBMIT_UNCERTAIN"}
@@ -1637,42 +1749,118 @@ class CompactTerminalTools:
                 "next_action": task.get("next_action") or "supervise_status(task_id) when asked",
                 "task": task}
 
-    def _direct_owner_hint(self, target: str) -> str:
-        """Use one ACTIVE owner as a hint; live status and the guarded send still decide.
+    def _direct_owner_hint(self, target: str) -> tuple[str, Any | None]:
+        """Use one fresh, identity-bearing ACTIVE owner as a hint.
 
-        Rescoped from #139/#105. A bare-name status read can trigger a slow
-        fleet scan; a unique durable ACTIVE owner lets the probe go straight
-        to the qualified target. The hint is never authority: fresh status
-        and the idle-guarded send must both succeed on that same qualified
-        target. Explicit qualified targets and bindings are exact, and
-        ambiguous/stale/missing/error ownership never guesses -- the bare
-        target falls back to normal resolution.
+        Rescoped from #139/#105, fenced by the P1 owner-hint fix. A
+        bare-name status read can trigger a slow fleet scan; a unique
+        durable ACTIVE owner lets the probe go straight to the qualified
+        target. The hint is never authority and must not override
+        AMBIGUOUS_SESSION on stale evidence:
+
+        * exactly one ACTIVE owner (two or more never guesses);
+        * freshly confirmed -- ACTIVE rows never expire on their own
+          (only a complete listing from the owner marks MISSING), so
+          `last_confirmed_at` must be within OWNER_HINT_FRESH_SECONDS;
+        * identity-bearing -- the row must name the instance
+          (`instance_id` and/or `created_epoch`) so the live status can
+          be verified against it before anything is typed (see
+          `_owner_identity_matches`); a row without identity, a stale
+          row, or a live status that does not match falls back to
+          bare-name resolution, ambiguity check included.
+
+        Explicit qualified targets and bindings are exact and never
+        hinted. Returns (probe_target, owner_row_or_None).
         """
         if "/" in target or target.startswith(("binding:", "session:")):
-            return target
+            return target, None
         # A bare name that matches a binding is a pinned binding instance
         # (see _resolve), not a session name: hinting it to node/target
         # would bypass the pin and could send to a different machine.
         try:
             kind, _ = self._resolve(target)
         except Exception:  # noqa: BLE001 -- a hint must never break dispatch
-            return target
+            return target, None
         if kind == "binding":
-            return target
+            return target, None
         ownership = getattr(self.controller, "ownership", None)
         if ownership is None or not hasattr(ownership, "owners"):
-            return target
+            return target, None
         try:
             active = [row for row in ownership.owners(target)
                       if getattr(row, "state", None) == "ACTIVE"]
         except Exception:  # noqa: BLE001 -- a hint must never break dispatch
-            return target
+            return target, None
         if len(active) != 1:
-            return target
-        node_id = getattr(active[0], "node_id", None)
+            return target, None
+        row = active[0]
+        node_id = getattr(row, "node_id", None)
         if not isinstance(node_id, str) or not node_id or "/" in node_id:
-            return target
-        return f"{node_id}/{target}"
+            return target, None
+        confirmed = getattr(row, "last_confirmed_at", None)
+        if (isinstance(confirmed, bool) or not isinstance(confirmed, (int, float))
+                or not math.isfinite(confirmed)):
+            return target, None
+        age = self.wall_clock() - float(confirmed)
+        if age > OWNER_HINT_FRESH_SECONDS or age < -OWNER_HINT_CLOCK_SKEW_SECONDS:
+            return target, None
+        instance_id = getattr(row, "instance_id", None)
+        created_epoch = getattr(row, "created_epoch", None)
+        has_instance = isinstance(instance_id, str) and bool(instance_id)
+        has_created = (isinstance(created_epoch, (int, float))
+                       and not isinstance(created_epoch, bool) and created_epoch > 0)
+        if not (has_instance or has_created):
+            return target, None
+        return f"{node_id}/{target}", row
+
+    @staticmethod
+    def _owner_identity_matches(owner: Any, status: dict[str, Any]) -> bool:
+        """Live status must be the very instance the owner row names.
+
+        At least one identity pair must be comparable and every
+        comparable pair must agree; unverifiable is a mismatch
+        (fail closed to bare-name resolution). `instance_id` is
+        `session_id@created_epoch`; status may carry it directly or as
+        `session_id` + `created_epoch` (core._status_payload).
+        """
+        node_id = status.get("node_id")
+        if node_id is not None and node_id != getattr(owner, "node_id", None):
+            return False
+        owner_instance = getattr(owner, "instance_id", None)
+        status_instance = status.get("instance_id")
+        if not (isinstance(status_instance, str) and status_instance):
+            session_id, created = status.get("session_id"), status.get("created_epoch")
+            status_instance = (f"{session_id}@{int(created)}"
+                               if session_id and isinstance(created, (int, float))
+                               and not isinstance(created, bool) else None)
+        owner_created = getattr(owner, "created_epoch", None)
+        if not (isinstance(owner_created, (int, float))
+                and not isinstance(owner_created, bool) and owner_created > 0):
+            owner_created = None
+            if isinstance(owner_instance, str) and "@" in owner_instance:
+                tail = owner_instance.rsplit("@", 1)[1]
+                owner_created = int(tail) if tail.isdigit() else None
+        status_created = status.get("created_epoch")
+        if not (isinstance(status_created, (int, float))
+                and not isinstance(status_created, bool) and status_created > 0):
+            status_created = None
+        checks: list[bool] = []
+        if isinstance(owner_instance, str) and owner_instance and status_instance:
+            checks.append(owner_instance == status_instance)
+        if owner_created is not None and status_created is not None:
+            checks.append(int(owner_created) == int(status_created))
+        return bool(checks) and all(checks)
+
+    def _owner_hint_still_valid(self, target: str, owner: Any) -> bool:
+        """Re-check the hint immediately before typing: still the unique,
+        fresh ACTIVE owner, same instance/generation as probed."""
+        probe_target, current = self._direct_owner_hint(target)
+        if current is None or probe_target != f"{getattr(owner, 'node_id', None)}/{target}":
+            return False
+        for field in ("node_id", "instance_id", "created_epoch", "generation"):
+            if getattr(current, field, None) != getattr(owner, field, None):
+                return False
+        return True
 
     def _codex_direct_start(self, target: str, text: str, *, timeout: float,
                             request_key: str | None) -> dict[str, Any] | None:
@@ -1782,13 +1970,81 @@ class CompactTerminalTools:
         # target, and SEND is never reclaimed by another call.
         send_attempted = {"value": False}
 
+        def truthful_prior(prior: dict[str, Any]) -> bool:
+            """A stored receipt that proves what happened; a racing
+            UNCERTAIN/pending write must never clobber it."""
+            return (prior.get("status") in ("TASK_DISPATCHED", "TASK_STARTED")
+                    or (prior.get("status") == "FAILED"
+                        and prior.get("retryable") is True
+                        and prior.get("input_sent") is False))
+
         def finish(result: dict[str, Any]) -> dict[str, Any]:
             if not persist_preflight:  # keyless start: the key is unique to this call
-                audit.store_idempotent_result(cache_key, record(result))
-                return result
+                if audit is None:
+                    return result
+                if held["record"] is None:
+                    # First write settles the owned bare claim
+                    # (owner-checked, P1 #6): a blind store here could
+                    # clobber a newer owner's record if this call lost
+                    # the claim while stalled. On failure fall through
+                    # to the lost-ownership answers below, which return
+                    # a truthful prior instead of overwriting it.
+                    if audit.store_idempotent_result(cache_key, record(result),
+                                                     owner_id=generation):
+                        held["record"] = record(result)
+                        return result
+                else:
+                    # CAS, never unconditional store: at the deadline the
+                    # late-dispatch updater races this write, and a blind
+                    # store clobbered its truthful receipt with UNCERTAIN
+                    # (check-then-store was still a race). Every write
+                    # swaps from the record this call holds, and a lost
+                    # swap re-reads: a truthful prior wins, an eligible
+                    # prior is retried from (bounded).
+                    for _attempt in range(8):
+                        try:
+                            swapped = audit.reclaim_idempotent_result(
+                                cache_key, held["record"], record(result))
+                        except Exception:  # noqa: BLE001
+                            swapped = False
+                        if swapped:
+                            held["record"] = record(result)
+                            return result
+                        try:
+                            saved = audit.get_idempotent_result(cache_key)
+                        except Exception:  # noqa: BLE001
+                            return result
+                        if not saved or saved.get("request_digest") != digest:
+                            return result
+                        prior = saved.get("result") or {}
+                        stronger = (result.get("status") == "TASK_STARTED"
+                                    and prior.get("status") == "TASK_DISPATCHED")
+                        if truthful_prior(prior) and not stronger:
+                            held["record"] = saved
+                            return prior
+                        if (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
+                                or prior.get("phase") == "SEND" or stronger):
+                            held["record"] = saved
+                            continue
+                        return prior or result
+                    return result
             if owned_write(result):
                 return result
             if send_attempted["value"]:
+                # The late-dispatch updater may have won the CAS and stored
+                # the truthful outcome (confirmed, or gate-prevented
+                # NOT_STARTED) before this UNCERTAIN write: return it.
+                try:
+                    saved = audit.get_idempotent_result(cache_key)
+                except Exception:  # noqa: BLE001
+                    saved = None
+                prior = (saved or {}).get("result") or {}
+                if ((saved or {}).get("request_digest") == digest
+                        and (prior.get("status") in ("TASK_DISPATCHED", "TASK_STARTED")
+                             or (prior.get("status") == "FAILED"
+                                 and prior.get("retryable") is True
+                                 and prior.get("input_sent") is False))):
+                    return prior
                 # The receipt could not be stored after the send. The stored
                 # record is still the SEND pending one (dispatched=False), so
                 # echoing it would wrongly say nothing was sent.
@@ -1860,7 +2116,7 @@ class CompactTerminalTools:
                     return None  # first call decided: not Codex, legacy path owns it
                 return prior
 
-        status_target = self._direct_owner_hint(target)
+        status_target, hint_owner = self._direct_owner_hint(target)
         deadline = self.monotonic() + float(timeout)
         # The pre-send probe may retry inside the request, but leaves a reserve
         # for the post-send RUNNING confirmation.
@@ -1868,13 +2124,15 @@ class CompactTerminalTools:
         owner = object()
         probe = {"attempts": 0, "started": self.monotonic()}
 
-        def observe(until: float, *, retry: bool = False) -> dict[str, Any]:
+        def observe(until: float, *, retry: bool = False,
+                    probe_target: str | None = None) -> dict[str, Any]:
+            probe_target = probe_target or status_target
             while True:
                 budget = min(max(0.0, until - self.monotonic()), DIRECT_START_PREFLIGHT_SECONDS)
                 probe["attempts"] += 1
                 result = self._bounded_read(
-                    ("direct-start", status_target),
-                    lambda budget=budget: self._status(status_target, timeout_seconds=budget),
+                    ("direct-start", probe_target),
+                    lambda budget=budget: self._status(probe_target, timeout_seconds=budget),
                     budget, owner=owner)
                 if (not retry or result.get("error") not in DIRECT_START_TRANSIENT_ERRORS
                         or until - self.monotonic() <= 0.05):
@@ -1889,6 +2147,20 @@ class CompactTerminalTools:
             before = observe(max(preflight_deadline, self.monotonic() + 0.001), retry=True)
         except Exception:
             before = {"error": "DIRECT_STATUS_UNAVAILABLE"}
+        if hint_owner is not None and (before.get("error")
+                                       or not self._owner_identity_matches(hint_owner, before)):
+            # The hint is never authority: a hinted probe that errors or
+            # whose live instance is not the recorded instance must not
+            # decide routing (that is how a stale ACTIVE row sent input
+            # to the wrong session, bypassing AMBIGUOUS_SESSION). Fall
+            # back to bare-name resolution, ambiguity check included,
+            # inside the same preflight budget.
+            status_target, hint_owner = target, None
+            try:
+                before = observe(max(preflight_deadline, self.monotonic() + 0.001),
+                                 retry=True, probe_target=target)
+            except Exception:
+                before = {"error": "DIRECT_STATUS_UNAVAILABLE"}
         if before.get("error"):
             failed = {**base, "status": "FAILED", "error": before["error"], "dispatched": False,
                       "input_sent": False, "retryable": True, "phase": "PREFLIGHT",
@@ -1911,7 +2183,7 @@ class CompactTerminalTools:
             # reclaimed as stale in the meantime, exactly one may go on to send.
             if not owned_write(pending):
                 return current_receipt()
-        elif not audit.claim_idempotency_key(cache_key):
+        elif not audit.claim_idempotency_key(cache_key, owner_id=generation):
             saved = audit.get_idempotent_result(cache_key)
             if saved is not None and saved.get("request_digest") != digest:
                 return {**base, "status": "FAILED", "error": "IDEMPOTENCY_CONFLICT"}
@@ -1929,6 +2201,15 @@ class CompactTerminalTools:
                     or before.get("exists") is False or before.get("allowed") is False):
                 return finish({**base, "status": "FAILED", "error": "DIRECT_TARGET_NOT_IDLE",
                                "task_state": before.get("state", "UNKNOWN")})
+            if hint_owner is not None and not self._owner_hint_still_valid(target, hint_owner):
+                # Ownership changed between probe and typing (new instance,
+                # second ACTIVE owner, freshness expired): nothing was
+                # sent, so a same-key retry re-resolves from scratch.
+                return finish({**base, "status": "FAILED", "error": "OWNER_HINT_STALE",
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
+                               "next_action": "Nothing was sent. Retry with the same idempotency key."})
             remaining = deadline - self.monotonic()
             if remaining <= 0:
                 # Nothing was attempted, so this receipt must be reclaimable
@@ -1943,12 +2224,85 @@ class CompactTerminalTools:
                                "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
                                "next_action": "Nothing was sent. Retry with the same idempotency key."})
             send_attempted["value"] = True
+            dispatch_base = dict(base)
+
+            def late_update(sent_late: dict[str, Any]) -> None:
+                """Truthfully replace the UNCERTAIN receipt when the bounded
+                dispatch lands after the caller deadline. CAS from the exact
+                stored record, only over this request's SEND-pending or
+                TASK_SUBMIT_UNCERTAIN receipt; anything else is left alone.
+                Only outcomes that prove what happened update the receipt:
+                SUBMIT_CONFIRMED, the deadline gate's NOT_STARTED (nothing
+                typed), and IDLE_GUARD_UNSUPPORTED (nothing reached the
+                pane). Every other late result keeps UNCERTAIN."""
+                if sent_late.get("_dispatch_state") == "NOT_STARTED":
+                    updated = {**dispatch_base, "status": "FAILED",
+                               "error": sent_late.get("error"),
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED",
+                               "task_state": "NOT_STARTED",
+                               "late_dispatch_gate": True,
+                               "next_action": "Nothing was sent. Retry with the same idempotency key."}
+                elif sent_late.get("status") == "SUBMIT_CONFIRMED":
+                    updated = {**dispatch_base, "status": "TASK_DISPATCHED",
+                               "error": "EXECUTION_UNVERIFIED",
+                               "task_state": "START_UNVERIFIED",
+                               "execution_state": "UNVERIFIED",
+                               "dispatched": True, "input_sent": True,
+                               "delivery_state": "SUBMIT_CONFIRMED",
+                               "dispatch_state": "CONFIRMED",
+                               "send": sent_late,
+                               "submission_id": sent_late.get("submission_id"),
+                               "late_dispatch_confirmed": True,
+                               "next_action": ("Inspect the confirmed submission; execution is "
+                                               "unverified. Do not resend.")}
+                elif sent_late.get("reason") == "IDLE_GUARD_UNSUPPORTED":
+                    updated = {**dispatch_base, "status": "FAILED",
+                               "error": "IDLE_GUARD_UNSUPPORTED",
+                               "dispatched": False, "input_sent": False,
+                               "send": sent_late,
+                               "submission_id": sent_late.get("submission_id"),
+                               "next_action": ("Do not retry start on this node: the node agent "
+                                               "lacks the idle-guarded route. Upgrade the node agent, "
+                                               "or use action=supervise for a durable task_id.")}
+                else:
+                    return
+                # Bounded CAS retry: at the deadline the caller's own
+                # UNCERTAIN write races this update -- a one-shot swap
+                # from the SEND-pending record lost that race and left
+                # TASK_SUBMIT_UNCERTAIN standing forever even though the
+                # outcome was proven. Re-read and swap again from the
+                # fresh record while it is still this request's SEND /
+                # UNCERTAIN receipt; a truthful receipt already stored
+                # (by either writer) ends the loop.
+                for _attempt in range(8):
+                    try:
+                        saved = audit.get_idempotent_result(cache_key)
+                    except Exception:  # noqa: BLE001 -- leave UNCERTAIN standing
+                        return
+                    if not saved or saved.get("request_digest") != digest:
+                        return
+                    prior = saved.get("result") or {}
+                    if truthful_prior(prior):
+                        return
+                    if not (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
+                            or prior.get("phase") == "SEND"):
+                        return
+                    try:
+                        if audit.reclaim_idempotent_result(
+                                cache_key, saved, record(updated)):
+                            return
+                    except Exception:  # noqa: BLE001 -- retry bounded, then leave UNCERTAIN
+                        continue
+
             sent = self._bounded_dispatch(
                 cache_key,
                 lambda: self.send_task(status_target, text, timeout=remaining,
                                        idempotency_key=cache_key + ":send",
                                        require_idle=True),
-                remaining)
+                remaining, target=status_target, deadline=deadline,
+                on_late_result=late_update)
             dispatch_state = sent.get("_dispatch_state")
             if dispatch_state in ("AMBIGUOUS", "IN_PROGRESS"):
                 # The guarded send may or may not have reached the pane.
@@ -1960,6 +2314,18 @@ class CompactTerminalTools:
                                "delivery_state": "SUBMIT_UNKNOWN",
                                "task_state": "SUBMIT_UNVERIFIED",
                                "next_action": "Inspect the durable guarded-send receipt; do not retry or retype."})
+            if dispatch_state == "TARGET_FENCED":
+                # Another dispatch to this target is still in flight (its
+                # caller may already hold TASK_SUBMIT_UNCERTAIN). This call
+                # attempted nothing: truthful, reclaimable, never typed
+                # concurrently with or after the fenced dispatch.
+                return finish({**base, "status": "FAILED", "error": sent.get("error"),
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
+                               "next_action": ("A dispatch to this target is still in flight. "
+                                               "Inspect the target, then retry with the same "
+                                               "idempotency key.")})
             if dispatch_state == "NOT_STARTED":
                 # Same reclaimable-receipt contract as the deadline branch
                 # above: the dispatch never started, so a same-key retry
