@@ -73,8 +73,8 @@ class FakeTerminal:
             return {"error": "BINDING_NOT_FOUND", "binding": binding}
         return {"binding": binding, **self.controller.terminal_tail(self.bindings[binding], lines)}
 
-    def terminal_send_bound(self, binding, text, press_enter, dry_run, idempotency_key):
-        self.send_calls.append((binding, text, press_enter, dry_run, idempotency_key))
+    def terminal_send_bound(self, binding, text, press_enter, dry_run, idempotency_key, **kwargs):
+        self.send_calls.append((binding, text, press_enter, dry_run, idempotency_key, kwargs))
         return {"binding": binding, "session": self.bindings.get(binding), **self.send_result}
 
 
@@ -400,7 +400,11 @@ def test_turn_send_wait_sends_once_then_creates_one_durable_wait():
         "agent_type": "codex", "enter_sent": True, "enter_count": 1,
         "attempts": 1, "correlation_id": "corr-turn",
     }
-    controller.statuses["worker"] = {"session": "worker", "state": "IDLE"}
+    controller.statuses["worker"] = [
+        {"session": "worker", "state": "IDLE"},  # pre-send baseline
+        {"session": "worker", "state": "RUNNING"},
+        {"session": "worker", "state": "IDLE"},
+    ]
     controller.tails["worker"] = "done"
 
     result = compact.turn(
@@ -505,13 +509,214 @@ def test_send_wait_shares_budget_with_submission_and_resume_never_resends():
         clock.sleep(8)
         return original(*args, **kwargs)
     controller.terminal_send_text = slow_send
-    controller.statuses['worker'] = {'state': 'RUNNING'}
+    # Baseline IDLE, then RUNNING for the rest of the slice.
+    controller.statuses['worker'] = [{'state': 'IDLE'}, {'state': 'RUNNING'}]
     result = compact.turn(action='send_wait', target='worker', text='sleep 60', timeout=10)
     assert result['status'] == 'PENDING'
+    assert result['wait']['execution_required'] is True
+    assert result['wait']['execution_observed'] is True
     assert clock.now <= 10
     controller.statuses['worker'] = {'state': 'IDLE'}
     resumed = compact.resume_wait(result['wait']['resume_token'], timeout=1)
     assert resumed['status'] == 'MATCHED'
+    assert resumed['execution_observed'] is True
+    assert len(controller.send_calls) == 1
+
+
+def test_send_wait_does_not_match_preexisting_idle_without_execution_evidence():
+    """SUBMIT_CONFIRMED alone is not proof the agent executed the task (#75 part B)."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {
+        "delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True,
+        "agent_type": "codex", "enter_count": 1,
+    }
+    # The target stays in its original idle/composer state after the send.
+    controller.statuses["codex"] = {"state": "IDLE", "exists": True,
+                                     "agent_type": "codex"}
+
+    result = compact.turn(action="send_wait", target="codex", text="run the task",
+                          timeout=2, poll_interval=1)
+
+    assert result["send"]["status"] == "SUBMIT_CONFIRMED"
+    assert result["status"] == "PENDING"
+    assert result["wait"]["status"] == "PENDING"
+    assert result["wait"]["execution_required"] is True
+    assert result["wait"]["execution_observed"] is False
+    assert result["wait"]["last_observed_state"] == "IDLE"
+    assert result["wait"]["resume_token"]
+    assert len(controller.send_calls) == 1
+    # Resume keeps the (absent) evidence: still no false completion, no resend.
+    resumed = compact.resume_wait(result["wait"]["resume_token"], timeout=1)
+    assert resumed["status"] == "PENDING"
+    assert resumed["execution_observed"] is False
+    assert len(controller.send_calls) == 1
+    # Once execution is actually observed, a later IDLE matches on resume.
+    controller.statuses["codex"] = [
+        {"state": "RUNNING", "exists": True, "agent_type": "codex"},
+        {"state": "IDLE", "exists": True, "agent_type": "codex"},
+    ]
+    resumed = compact.resume_wait(result["wait"]["resume_token"], timeout=5)
+    assert resumed["status"] == "MATCHED"
+    assert resumed["execution_observed"] is True
+    assert len(controller.send_calls) == 1
+
+
+def test_send_wait_waiting_input_counts_as_execution_evidence():
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"session": "worker", "state": "IDLE"},  # pre-send baseline
+        {"session": "worker", "state": "WAITING_INPUT", "input_required": True},
+        {"session": "worker", "state": "IDLE"},
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="do work",
+                          desired_states=["IDLE"], timeout=5, poll_interval=1)
+    assert result["status"] == "MATCHED"
+    assert result["wait"]["execution_observed"] is True
+    assert len(controller.send_calls) == 1
+
+
+def test_plain_wait_still_matches_idle_without_execution_evidence():
+    # Only send_wait requires execution evidence; a plain wait observes state.
+    compact, _, controller = service()
+    controller.statuses["worker"] = {"session": "worker", "state": "IDLE"}
+    result = compact.turn(action="wait", target="worker",
+                          desired_states=["IDLE"], timeout=5)
+    assert result["status"] == "MATCHED"
+    assert result["result"]["execution_required"] is False
+    assert result["result"]["baseline_state"] is None
+
+
+def test_send_wait_preexisting_running_is_not_execution_evidence():
+    """Busy from earlier work: RUNNING -> IDLE must not match the new send.
+
+    The IDLE only proves the earlier turn ended (and arms evidence); the
+    queued new prompt still has to be observed running before a later IDLE
+    can match. Baseline + armed flag persist across resume and reopen.
+    """
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"state": "RUNNING"},  # pre-send baseline: earlier work
+        {"state": "RUNNING"},
+        {"state": "IDLE"},     # earlier work ends; new prompt not yet seen
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="new work",
+                          timeout=3, poll_interval=1)
+    assert result["status"] == "PENDING"
+    assert result["wait"]["baseline_state"] == "RUNNING"
+    assert result["wait"]["execution_observed"] is False
+    assert result["wait"]["execution_armed"] is True
+    token = result["wait"]["resume_token"]
+    # Resume on a reopened journal: baseline/armed survive, IDLE alone
+    # still does not match, and nothing is resent.
+    reopened = CompactTerminalTools(
+        FakeTerminal(controller), controller,
+        run_journal=RunJournalStore(compact.run_journal.path))
+    reopened.monotonic, reopened.sleep = clock.monotonic, clock.sleep
+    resumed = reopened.resume_wait(token, timeout=1)
+    assert resumed["status"] == "PENDING"
+    assert resumed["baseline_state"] == "RUNNING"
+    assert resumed["execution_observed"] is False
+    # The new prompt is finally observed running, then idle: now it matches.
+    controller.statuses["worker"] = [{"state": "RUNNING"}, {"state": "IDLE"}]
+    resumed = reopened.resume_wait(token, timeout=5)
+    assert resumed["status"] == "MATCHED"
+    assert resumed["execution_observed"] is True
+    assert len(controller.send_calls) == 1
+
+
+def test_send_wait_preexisting_waiting_input_is_not_execution_evidence():
+    """WAITING_INPUT already up before the send must not match immediately,
+    even though it is in the default desired states."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = {"state": "WAITING_INPUT", "input_required": True}
+    result = compact.turn(action="send_wait", target="worker", text="new work",
+                          timeout=2, poll_interval=1)
+    assert result["status"] == "PENDING"
+    assert result["wait"]["baseline_state"] == "WAITING_INPUT"
+    assert result["wait"]["execution_observed"] is False
+    assert result["wait"]["last_observed_state"] == "WAITING_INPUT"
+    resumed = compact.resume_wait(result["wait"]["resume_token"], timeout=1)
+    assert resumed["status"] == "PENDING"
+    assert resumed["execution_observed"] is False
+    assert len(controller.send_calls) == 1
+
+
+def test_send_wait_waiting_baseline_then_running_is_evidence():
+    """Blocked on input before the send, running after it: the confirmed
+    submit is what the target was waiting for, so RUNNING is evidence."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"state": "WAITING_INPUT", "input_required": True},  # baseline
+        {"state": "RUNNING"},
+        {"state": "IDLE"},
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="the answer",
+                          desired_states=["IDLE"], timeout=5, poll_interval=1)
+    assert result["status"] == "MATCHED"
+    assert result["wait"]["baseline_state"] == "WAITING_INPUT"
+    assert result["wait"]["execution_observed"] is True
+
+
+def test_send_wait_running_baseline_then_waiting_is_not_evidence():
+    """Earlier work hitting a prompt (RUNNING -> WAITING_INPUT) must not
+    match; only after an IDLE ends that turn does a WAITING_INPUT count."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"state": "RUNNING"},  # baseline
+        {"state": "WAITING_INPUT", "input_required": True},
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="new work",
+                          timeout=3, poll_interval=1)
+    assert result["status"] == "PENDING"
+    assert result["wait"]["execution_observed"] is False
+    controller.statuses["worker"] = [
+        {"state": "IDLE"},
+        {"state": "WAITING_INPUT", "input_required": True},
+    ]
+    resumed = compact.resume_wait(result["wait"]["resume_token"], timeout=5)
+    assert resumed["status"] == "MATCHED"
+    assert resumed["execution_observed"] is True
+    assert len(controller.send_calls) == 1
+
+
+def test_send_wait_unknown_baseline_requires_idle_cycle():
+    """A failed baseline probe is conservative, not fatal: the send still
+    happens, RUNNING alone is not evidence, IDLE -> RUNNING is."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"error": "SESSION_NOT_FOUND", "session": "worker"},  # baseline probe
+        {"state": "RUNNING"},
+        {"state": "IDLE"},
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="new work",
+                          timeout=3, poll_interval=1)
+    assert result["send"]["status"] == "SUBMIT_CONFIRMED"
+    assert result["status"] == "PENDING"
+    assert result["wait"]["baseline_state"] == "UNKNOWN"
+    assert result["wait"]["execution_observed"] is False
+    controller.statuses["worker"] = [{"state": "RUNNING"}, {"state": "IDLE"}]
+    resumed = compact.resume_wait(result["wait"]["resume_token"], timeout=5)
+    assert resumed["status"] == "MATCHED"
     assert len(controller.send_calls) == 1
 
 
@@ -567,7 +772,10 @@ def test_slow_submission_exhausts_wait_budget_without_extra_probe():
     result = compact.turn(action='send_wait', target='worker', text='sleep 60', timeout=10)
     assert result['status'] == 'PENDING'
     assert result['wait']['resume_token']
-    assert controller.status_calls == 0
+    # Exactly one probe: the pre-send baseline. Once the submission exhausts
+    # the sync budget, the wait slice itself must not probe again.
+    assert controller.status_calls == 1
+    assert result['wait']['baseline_state'] == 'UNKNOWN'
     assert clock.now == 12
 
 
@@ -592,19 +800,35 @@ def test_stalled_reads_are_single_flight_and_capacity_bounded():
         release.set()
 
 
+def _wire_durable_compat(compact, tmp_path):
+    from terminal_mcp.compact_tools import make_direct_task_supervisor
+    from terminal_mcp.direct_task import DirectTaskStore
+    clock = FakeClock()
+    clock.now = 1000.0
+    compact.direct_tasks = make_direct_task_supervisor(
+        compact, DirectTaskStore(tmp_path / "direct.db"), accept_wait_seconds=0,
+        clock=clock.monotonic, sleep=clock.sleep)
+    return clock
+
+
+def _compat_idle(session):
+    return {"session": session, "state": "IDLE", "agent_type": "shell",
+            "exists": True, "reason": "shell prompt is back at the bottom of the pane"}
+
+
 @pytest.mark.parametrize("queue_flag", [None, "0"])
 @pytest.mark.parametrize("action,long_task", [
     ("start", False), ("run", False), ("dispatch", False),
     ("start_task", False), ("send", True), ("send_wait", True),
 ])
-def test_direct_compatibility_uses_guarded_send_without_queue(monkeypatch, queue_flag, action, long_task):
+def test_direct_compatibility_uses_guarded_send_without_queue(monkeypatch, tmp_path, queue_flag, action, long_task):
     if queue_flag is None:
         monkeypatch.delenv("TERMINAL_MCP_ENABLE_QUEUE", raising=False)
     else:
         monkeypatch.setenv("TERMINAL_MCP_ENABLE_QUEUE", queue_flag)
     compact, _terminal, controller = service()
     controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
-    controller.statuses["node/worker"] = {"state": "IDLE"}
+    controller.statuses["node/worker"] = _compat_idle("node/worker")
     controller.tails["node/worker"] = "done"
 
     def forbidden(*args, **kwargs):
@@ -614,26 +838,47 @@ def test_direct_compatibility_uses_guarded_send_without_queue(monkeypatch, queue
         ("enqueue_task", "dispatch_tick", "follow_task", "create_session", "task_status"), forbidden)
     result = compact.turn(action=action, target="node/worker", text="do work",
                           long_task=long_task, request_key="retry-1")
-    assert result["status"] in {"SUBMIT_CONFIRMED", "MATCHED"}
-    assert result["action"] == ("send_wait" if action == "send_wait" else "send")
-    assert controller.send_calls == [
-        ("node/worker", "do work", True, False, {"idempotency_key": "retry-1"})]
-    assert "task_id" not in result and "receipt" not in result
+    assert result["error"] == "DURABLE_SUPERVISOR_UNAVAILABLE"
+    assert result["dispatched"] is False and controller.send_calls == []
+
+    _wire_durable_compat(compact, tmp_path)
+    result = compact.turn(action=action, target="node/worker", text="do work",
+                          long_task=long_task, request_key="retry-1")
+    assert result["status"] == "TASK_ACCEPTED"
+    assert result["task_id"].startswith("dt_")
+    assert result["receipt"] == "SUBMIT_CONFIRMED"
+    assert result["running_confirmed"] is False
+    assert len(controller.send_calls) == 1
+    assert controller.send_calls[0][:4] == ("node/worker", "do work", True, False)
+    assert controller.send_calls[0][4]["require_idle"] is True
+    replay = compact.turn(action="start", target="node/worker", text="do work", request_key="retry-1")
+    assert replay["task_id"] == result["task_id"] and replay["deduplicated"] is True
+    assert len(controller.send_calls) == 1
 
 
-@pytest.mark.parametrize("action,long_task", [("start", False), ("send", True), ("send_wait", True)])
+@pytest.mark.parametrize("action,long_task", [("start", False), ("send", True), ("send_wait", True),
+                                             ("send", False), ("send_wait", False)])
 @pytest.mark.parametrize("error", ["TARGET_AWAITING_APPROVAL", "INPUT_RESTRICTED", "PROTECTED_SESSION", "IDENTITY_MISMATCH"])
-def test_direct_compatibility_preserves_guard_refusals(monkeypatch, action, long_task, error):
+def test_direct_compatibility_preserves_guard_refusals(monkeypatch, tmp_path, action, long_task, error):
     monkeypatch.setenv("TERMINAL_MCP_ENABLE_QUEUE", "0")
     compact, _terminal, controller = service()
-    controller.statuses["worker"] = {"state": "IDLE", "agent_type": "shell"}
+    clock = _wire_durable_compat(compact, tmp_path)
+    controller.statuses["worker"] = _compat_idle("worker")
     controller.send_result = {"delivery_state": "BLOCKED", "error": error, "enter_sent": False}
     result = compact.turn(action=action, target="worker", text="do work", long_task=long_task)
     assert result["status"] == "BLOCKED"
-    assert (result.get("result") or result.get("send"))["reason"] == error
     assert len(controller.send_calls) == 1
-    assert controller.status_calls == (1 if action == "start" else 0)
     assert result.get("wait") is None
+    if action == "start" or long_task:
+        assert result["receipt"] == "NOT_SENT"
+        assert result["dispatched"] is False
+        assert error in result["reason"]
+        assert controller.send_calls[0][4]["require_idle"] is True
+        clock.now += 1000
+        compact.direct_tasks.tick()
+        assert len(controller.send_calls) == 1
+    else:
+        assert (result.get("result") or result.get("send"))["reason"] == error
 
 
 @pytest.mark.parametrize("target,text,error", [(None, "work", "TARGET_REQUIRED"), ("worker", None, "TEXT_REQUIRED")])
@@ -646,47 +891,72 @@ def test_direct_start_requires_existing_target_and_text(monkeypatch, target, tex
     assert controller.send_calls == []
 
 
-def test_direct_start_keeps_explicit_idempotency_key(monkeypatch):
+def test_direct_send_keeps_explicit_idempotency_key(monkeypatch):
     monkeypatch.setenv("TERMINAL_MCP_ENABLE_QUEUE", "0")
     compact, _terminal, controller = service()
     controller.statuses["worker"] = {"state": "IDLE", "agent_type": "shell"}
-    compact.turn(action="start", target="worker", text="work",
+    compact.turn(action="send", target="worker", text="work",
                  request_key="legacy", idempotency_key="explicit")
     assert controller.send_calls[0][-1] == {"idempotency_key": "explicit"}
 
 
-@pytest.mark.parametrize("action,long_task", [("start", False), ("send", True)])
-def test_direct_compatibility_keeps_binding_guard_and_task_label(monkeypatch, action, long_task):
+@pytest.mark.parametrize("action,long_task", [("start", False), ("send", True), ("send_wait", True),
+                                             ("send", False)])
+def test_direct_compatibility_keeps_binding_guard_and_task_label(monkeypatch, tmp_path, action, long_task):
     from unittest.mock import Mock
 
     monkeypatch.setenv("TERMINAL_MCP_ENABLE_QUEUE", "0")
     compact, terminal, controller = service()
-    controller.statuses["worker"] = {"state": "IDLE", "agent_type": "shell"}
+    _wire_durable_compat(compact, tmp_path)
+    controller.statuses["worker"] = _compat_idle("worker")
     terminal.bindings["primary"] = "worker"
     terminal.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
     compact.task_labels = Mock()
     compact.task_labels.split_target.return_value = (None, "worker")
-    compact.task_labels.on_send.return_value = {"title": "Feature"}
-    compact.turn(action=action, target="binding:primary", text="implement feature",
+    compact.task_labels.on_send.return_value = {"summary": "Feature"}
+    compact.task_labels.on_task.return_value = {"summary": "Feature", "task_id": "test-label"}
+    result = compact.turn(action=action, target="binding:primary", text="implement feature",
                  long_task=long_task, title="Feature", metadata={"task_summary": "Feature"})
     assert len(terminal.send_calls) == 1
     assert terminal.send_calls[0][:4] == ("primary", "implement feature", True, False)
     assert controller.send_calls == []
-    assert compact.task_labels.on_send.call_args.kwargs["title"] == "Feature"
-    assert compact.task_labels.on_send.call_args.kwargs["metadata"] == {"task_summary": "Feature"}
+    if action == "start" or long_task:
+        assert terminal.send_calls[0][-1] == {"require_idle": True}
+        args = compact.task_labels.on_task.call_args.kwargs
+        assert args["session"] == "worker"
+        assert args["task_id"] == result["task_id"]
+        assert args["title"] == "Feature"
+        assert args["metadata"] == {"task_summary": "Feature"}
+        compact.task_labels.on_send.assert_not_called()
+    else:
+        assert compact.task_labels.on_send.call_args.kwargs["title"] == "Feature"
+        assert compact.task_labels.on_send.call_args.kwargs["metadata"] == {"task_summary": "Feature"}
 
 
-@pytest.mark.parametrize("action,long_task", [("start", False), ("send", True), ("send_wait", True)])
-def test_direct_compatibility_does_not_confirm_or_retry_unknown_delivery(monkeypatch, action, long_task):
+@pytest.mark.parametrize("action,long_task", [("start", False), ("send", True), ("send_wait", True),
+                                             ("send", False), ("send_wait", False)])
+def test_direct_compatibility_does_not_confirm_or_retry_unknown_delivery(monkeypatch, tmp_path, action, long_task):
     from unittest.mock import Mock
 
     monkeypatch.setenv("TERMINAL_MCP_ENABLE_QUEUE", "0")
     compact, _terminal, controller = service()
-    controller.statuses["worker"] = {"state": "IDLE", "agent_type": "shell"}
+    clock = _wire_durable_compat(compact, tmp_path)
+    controller.statuses["worker"] = _compat_idle("worker")
     controller.send_result = {"delivery_state": "DELIVERY_UNKNOWN", "enter_sent": True}
     compact.task_labels = Mock()
-    result = compact.turn(action=action, target="worker", text="work", long_task=long_task)
-    assert result["status"] == "FAILED"
+    result = compact.turn(action=action, target="worker", text="work", long_task=long_task,
+                          request_key="unknown")
     assert len(controller.send_calls) == 1
-    assert controller.status_calls == (1 if action == "start" else 0)
+    if action == "start" or long_task:
+        assert result["status"] == "BLOCKED"
+        assert result["receipt"] == "DISPATCH_UNCERTAIN"
+        assert result["running_confirmed"] is False
+        replay = compact.turn(action="start", target="worker", text="work", request_key="unknown")
+        assert replay["task_id"] == result["task_id"] and replay["deduplicated"]
+        clock.now += 100
+        compact.direct_tasks.tick()
+        assert len(controller.send_calls) == 1
+    else:
+        assert result["status"] == "FAILED"
     compact.task_labels.on_send.assert_not_called()
+    compact.task_labels.on_task.assert_not_called()

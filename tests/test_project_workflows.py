@@ -77,7 +77,7 @@ class FakeAudit:
         self.claimed = set()
         self.events = []
 
-    def claim_idempotency_key(self, key, stale_after_seconds=30):
+    def claim_idempotency_key(self, key, stale_after_seconds=30, owner_id=None):
         if key in self.claimed:
             return False
         self.claimed.add(key)
@@ -86,7 +86,7 @@ class FakeAudit:
     def get_idempotent_result(self, key):
         return self.results.get(key)
 
-    def store_idempotent_result(self, key, result):
+    def store_idempotent_result(self, key, result, owner_id=None):
         self.results[key] = dict(result)
 
     def record(self, **kwargs):

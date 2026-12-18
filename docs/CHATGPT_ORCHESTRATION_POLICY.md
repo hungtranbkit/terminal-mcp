@@ -1,10 +1,10 @@
-<!-- ORCHESTRATION_POLICY_VERSION: 1.5.1 -->
+<!-- ORCHESTRATION_POLICY_VERSION: 1.6.0 -->
 <!-- GENERATED from terminal_mcp/orchestration_policy.py -- do not edit by hand. -->
 <!-- Regenerate: python -m terminal_mcp.orchestration_policy > docs/CHATGPT_ORCHESTRATION_POLICY.md -->
 
 # ChatGPT Orchestration Policy
 
-**Version 1.5.1.** This is the workflow a ChatGPT
+**Version 1.6.0.** This is the workflow a ChatGPT
 client follows when it drives coding work through Terminal MCP. It is not
 documentation *about* a policy that lives somewhere else: the text in §2
 below is byte-for-byte the string this server puts in the MCP `instructions`
@@ -45,11 +45,11 @@ client receives it.
 >
 > PARALLELISM. Default to one primary Claude executor. Allow limited parallel work only for tasks that are demonstrably independent and low-coupling. Do not spawn many workers for speed alone: this operator's stated priority is ease of management and recovery over maximum throughput. A background Codex review does not count as a second implementation dispatcher.
 >
-> FAILURE RECOVERY. Do not leave queued, idle or stale work behind. If a direct send fails, inspect the same session only when useful, repair the routine blocker, and retry the direct send without spawning duplicate sessions. If a session is irrecoverably stale, preserve any unmerged work, close it and create one clean replacement session. If Terminal MCP itself restarts, recover from Git/worktree state and live session state; do not create durable queue work as a fallback. Surface BLOCKED/NEEDS_HUMAN only for genuine credentials, authorization, destructive-action approval, or ambiguous unsafe states.
+> FAILURE RECOVERY. Do not leave queued, idle or stale work behind. If a direct send fails, inspect the same session only when useful, repair the routine blocker, and retry the direct send without spawning duplicate sessions. If a session is irrecoverably stale, preserve any unmerged work, close it and create one clean replacement session. If Terminal MCP itself restarts, recover from Git/worktree state and live session state; do not create durable queue work as a fallback. Surface BLOCKED/NEEDS_HUMAN only for genuine credentials, authorization, destructive-action approval, or ambiguous unsafe states. Every supervised failure carries one recovery class (supervise_status `recovery`). AI_RESOLVABLE: the server recovers it itself (observe backoff, Enter-only composer recovery) or, when NOTHING was sent, re-admits it once as a deduped successor task through the same admission gates; a PENDING re-admission records its reason and is not success. UNCERTAIN_EFFECT: input may have reached the agent, so read back and reconcile first and never replay or add a second writer. ADMIN_BLOCKED is only a demonstrated human decision outside agent authority and always states what, where and how; a timeout, disk pressure, a stale registry, context limits or a missing session are never ADMIN_BLOCKED by themselves.
 >
 > EFFICIENCY. Prefer compact/batch inspection when inspection is actually needed, and avoid repeated status/tail polling. A normal coding dispatch is create_session once, then one supervise (or direct send/send_wait) to that session. Do not call start/enqueue/route_start as a shortcut. Do not keep completed sessions, worktrees or obsolete branches around. Reuse a still-valid active session for the same task; create a new one for a new task when resources allow. Terminal MCP stays the single control plane; auxiliary coding/review tools do not become a second dispatcher. TASK LABEL: when assigning or changing a session's task, pass BOTH title="<short summary>" and metadata.task_summary="<same summary>" on send/send_wait/supervise/create_session; this duplicate is intentional cached-client compatibility. Omit both for continuations (y, continue, approvals, small follow-ups).
 >
-> The expanded form of this policy, with rationale, is docs/CHATGPT_ORCHESTRATION_POLICY.md in the terminal-mcp repository (orchestration policy v1.5.1); this text and that document are generated from one source and cannot disagree.
+> The expanded form of this policy, with rationale, is docs/CHATGPT_ORCHESTRATION_POLICY.md in the terminal-mcp repository (orchestration policy v1.6.0); this text and that document are generated from one source and cannot disagree.
 
 ## 3. What this policy does NOT do
 

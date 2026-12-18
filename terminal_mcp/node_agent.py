@@ -69,6 +69,7 @@ from .node_models import PLATFORM_LINUX, canonical_platform
 from .webterm import WebTerminalProcess, pump_websocket
 
 _log = logging.getLogger(__name__)
+_CONTROLLER_USER_AGENT = "TerminalMCP-node-agent/0.14"
 
 
 def detect_platform() -> str:
@@ -226,13 +227,17 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
                      workspace_root: str = "/",
                      fleet: "FleetService | None" = None,
                      throttle: "AuthThrottle | None" = None,
-                     trust_forwarded_for: bool = False, memory=None) -> Starlette:
+                     trust_forwarded_for: bool = False, memory=None, ai_usage_service=None) -> Starlette:
     # A plain string still works (every existing caller and test passes
     # one); it is wrapped so that THIS process has exactly one credential
     # object, and a rotation adopted by the heartbeat loop is immediately
     # true for every route below.
     credential = AgentCredential.of(token)
     client = LocalNodeClient(terminal)
+    # Only a cached, locally sourced public-safe projection. Never reads or
+    # returns provider OAuth tokens, account identifiers or raw usage data.
+    from .ai_usage_public import PublicUsageService
+    usage_reader = ai_usage_service if ai_usage_service is not None else PublicUsageService()
     # Brute-force protection for the shared bearer secret. Default-on: an
     # opt-in guard protects only the deployments that already thought about
     # it, which are not the ones that need it.
@@ -297,6 +302,18 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         return JSONResponse({"status": "ok", "node_id": node_id, "version": __version__,
                              "agent_generation": AGENT_GENERATION, **contract_describe()})
 
+    async def public_ai_usage(request: Request) -> JSONResponse:
+        """Authenticated GET-only Dell usage summary, never the raw monitor."""
+        if (blocked := require_auth(request)) is not None:
+            return blocked
+        try:
+            data = await anyio.to_thread.run_sync(usage_reader.get)
+        except Exception:
+            # Fail closed if an injected or future adapter raises. No exception
+            # or account detail is returned over the node REST API.
+            return JSONResponse({"error": "USAGE_UNAVAILABLE"}, status_code=503)
+        return JSONResponse(data)
+
     async def execution_health(request: Request) -> JSONResponse:
         """Cheap authenticated proof that the execution backend answers.
 
@@ -359,11 +376,44 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         return JSONResponse({"shutdown_requested": True, "node_id": node_id,
                              "agent_generation": AGENT_GENERATION, **contract_describe()})
 
+    async def ssh_manage(request: Request) -> JSONResponse:
+        """Fixed node-scoped SSH setup operation; never a shell endpoint."""
+        if (blocked := require_auth(request)) is not None:
+            return blocked
+        try:
+            if int(request.headers.get("content-length", "0")) > 20000:
+                return JSONResponse({"error": "invalid_request", "node_id": node_id})
+        except ValueError:
+            return JSONResponse({"error": "invalid_request", "node_id": node_id})
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 -- malformed body is an app-level refusal
+            body = None
+        if (not isinstance(body, dict) or set(body) - {"action", "public_key"}
+                or body.get("action") not in {"status", "setup", "revoke"}
+                or (body.get("public_key") is not None and not isinstance(body.get("public_key"), str))):
+            return JSONResponse({"error": "invalid_request", "node_id": node_id})
+        from . import node_ssh_agent
+        result = await anyio.to_thread.run_sync(
+            lambda: node_ssh_agent.manage_ssh(body["action"], body.get("public_key")))
+        # The client receives only its own node's result. No caller-supplied
+        # host, username, path, command, or service name is accepted.
+        return JSONResponse({**result, "node_id": node_id})
+
     async def metrics(request: Request) -> JSONResponse:
         if (blocked := require_auth(request)) is not None:
             return blocked
         result = await anyio.to_thread.run_sync(lambda: client.metrics())
         return JSONResponse(result)
+
+    async def resolve_cwd_endpoint(request: Request) -> JSONResponse:
+        if (blocked := require_auth(request)) is not None:
+            return blocked
+        requested = (request.query_params.get("cwd") or "").strip() or None
+        resolved, error = resolve_cwd(requested, terminal.config)
+        if error is not None:
+            return JSONResponse(error)
+        return JSONResponse({"cwd": str(resolved), "resolved": True})
 
     async def repo_evidence(request: Request) -> JSONResponse:
         """Git branch/HEAD/dirty state for a path ON THIS NODE.
@@ -427,6 +477,11 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
                 "detail": (f"{resolved} exists but this agent cannot read it"
                            if exists else f"{resolved} does not exist on this node"),
             }, status_code=200)
+        stat = path.stat()
+        statvfs = os.statvfs(str(path))
+        base.update({"device": stat.st_dev,
+                     "statvfs_free_bytes": statvfs.f_bavail * statvfs.f_frsize,
+                     "statvfs_free_inodes": statvfs.f_favail})
         try:
             evidence = git_repo_evidence(str(resolved))
         except RepoEvidenceError as exc:
@@ -670,6 +725,55 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         result = await anyio.to_thread.run_sync(client.list_sessions)
         return JSONResponse(result)
 
+    async def session_lifecycle(request: Request) -> JSONResponse:
+        """Node-local lifecycle evidence and guarded cleanup for the controller.
+
+        Active references are supplied by the controller's durable task and
+        watch stores; local leases and delete guards are rechecked here.
+        """
+        if (blocked := require_auth(request)) is not None:
+            return blocked
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "INVALID_REQUEST"}, status_code=400)
+        action = request.path_params["action"]
+        if action not in {"inspect", "reconcile"}:
+            return JSONResponse({"error": "INVALID_ACTION"}, status_code=400)
+        active_refs = body.get("active_refs", {})
+        if (not isinstance(active_refs, dict) or len(active_refs) > 2000
+                or any(not isinstance(name, str) or not isinstance(refs, list)
+                       or len(refs) > 50 or any(not isinstance(ref, str) for ref in refs)
+                       for name, refs in active_refs.items())):
+            return JSONResponse({"error": "INVALID_ACTIVE_REFERENCES"}, status_code=400)
+        session = body.get("session")
+        if session is not None and not isinstance(session, str):
+            return JSONResponse({"error": "INVALID_SESSION"}, status_code=400)
+        dry_run = body.get("dry_run", True)
+        confirm = body.get("confirm", False)
+        if not isinstance(dry_run, bool) or not isinstance(confirm, bool):
+            return JSONResponse({"error": "INVALID_REQUEST"}, status_code=400)
+        if action == "reconcile" and not dry_run and not confirm:
+            return JSONResponse({"error": "CONFIRMATION_REQUIRED"}, status_code=400)
+        def run_lifecycle():
+            from .session_reconciler import SessionReconciler
+
+            def runtime_preflight(name):
+                info = terminal.tmux.get_session(name)
+                blocker = terminal._session_delete_runtime_blocker(name, info)
+                return {"error": blocker} if blocker else {}
+
+            reconciler = SessionReconciler(terminal,
+                active_refs=lambda name: list(active_refs.get(name, [])), preflight=runtime_preflight)
+            if action == "inspect":
+                return reconciler.inspect(session)
+            return reconciler.run(dry_run=dry_run)
+
+        result = await anyio.to_thread.run_sync(run_lifecycle)
+        return JSONResponse(result)
+
     async def session_status(request: Request) -> JSONResponse:
         if (blocked := require_auth(request)) is not None:
             return blocked
@@ -707,6 +811,29 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         result = await anyio.to_thread.run_sync(lambda: client.send_text(
             name, body.get("text", ""), bool(body.get("press_enter", False)), bool(body.get("dry_run", False)),
             idempotency_key=body.get("idempotency_key"),
+            prompt_response=bool(body.get("prompt_response", False)), origin=body.get("origin"),
+            trace_id=body.get("trace_id"), parent_turn_id=body.get("parent_turn_id"),
+            depth=int(body.get("depth") or 0),
+        ))
+        return JSONResponse(result)
+
+    async def session_send_guarded(request: Request) -> JSONResponse:
+        """Direct-start endpoint for controllers that require an idle pane.
+
+        Kept separate from the legacy send route so an older worker returns
+        404 instead of silently discarding the safety guard. The core holds
+        the pane lease while it checks IDLE and persists the idempotent receipt.
+        """
+        if (blocked := require_auth(request)) is not None:
+            return blocked
+        name = request.path_params["name"]
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        result = await anyio.to_thread.run_sync(lambda: client.send_text(
+            name, body.get("text", ""), bool(body.get("press_enter", False)), bool(body.get("dry_run", False)),
+            idempotency_key=body.get("idempotency_key"), require_idle=True,
             prompt_response=bool(body.get("prompt_response", False)), origin=body.get("origin"),
             trace_id=body.get("trace_id"), parent_turn_id=body.get("parent_turn_id"),
             depth=int(body.get("depth") or 0),
@@ -788,7 +915,13 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         if (blocked := require_auth(request)) is not None:
             return blocked
         name = request.path_params["name"]
-        if request.method == "DELETE":
+        if request.method == "GET":
+            # Authenticated, read-only node-local label. Unlike POST/DELETE,
+            # it neither changes audit state nor exposes prompt-derived labels.
+            # LocalNodeClient additionally verifies the current session still
+            # exists, is readable and is not a newer session of the same name.
+            result = await anyio.to_thread.run_sync(lambda: client.get_task_label(name))
+        elif request.method == "DELETE":
             result = await anyio.to_thread.run_sync(lambda: client.clear_task_label(name))
         else:
             try:
@@ -812,9 +945,11 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         except ValueError:
             body = {}
         name = request.path_params["name"]
+        token = body.get("confirm_token") if isinstance(body, dict) else None
         result = await anyio.to_thread.run_sync(lambda: client.delete_session(
             name, confirm=body.get("confirm") is True,
-            requested_by=body.get("requested_by")))
+            requested_by=body.get("requested_by"),
+            confirm_token=token if isinstance(token, str) else None))
         await anyio.to_thread.run_sync(lambda: _forget_task_label(name, result))
         return JSONResponse(result)
 
@@ -1107,7 +1242,8 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
                 lambda: WindowsTerminalViewer(terminal.tmux, session, readonly=readonly)
             )
         try:
-            await websocket.send_json({"type": "ready", "session": session, "readonly": readonly})
+            await websocket.send_json({"type": "ready", "session": session, "readonly": readonly,
+                                       "input_ack": tmux_binary is not None})
             await pump_websocket(websocket, proc)
         finally:
             await anyio.to_thread.run_sync(proc.close)
@@ -1116,22 +1252,27 @@ def build_node_agent(*, node_id: str, terminal: TerminalService, token: "str | A
         Route("/v1/health", health, methods=["GET"]),
         Route("/v1/execution-health", execution_health, methods=["GET"]),
         Route("/v1/metrics", metrics, methods=["GET"]),
+        Route("/v1/ai-usage/summary", public_ai_usage, methods=["GET"]),
+        Route("/v1/ssh/manage", ssh_manage, methods=["POST"]),
         Route("/v1/environment", environment, methods=["GET"]),
         Route("/v1/repo-evidence", repo_evidence, methods=["GET"]),
+        Route("/v1/resolve-cwd", resolve_cwd_endpoint, methods=["GET"]),
         Route("/v1/repo/{op}", repo_op, methods=["GET"]),
         Route("/v1/worktree/candidates", worktree_candidates, methods=["GET"]),
         Route("/v1/worktree/cleanup", worktree_cleanup, methods=["POST"]),
         Route("/v1/capabilities/refresh", refresh_capabilities, methods=["POST"]),
         Route("/v1/sessions", list_sessions, methods=["GET"]),
+        Route("/v1/session-lifecycle/{action}", session_lifecycle, methods=["POST"]),
         Route("/v1/sessions", create_session, methods=["POST"]),
         Route("/v1/sessions/{name}/status", session_status, methods=["GET"]),
         Route("/v1/sessions/{name}/tail", session_tail, methods=["GET"]),
         Route("/v1/sessions/{name}/capture", session_capture, methods=["GET"]),
         Route("/v1/sessions/{name}/send", session_send, methods=["POST"]),
+        Route("/v1/sessions/{name}/send-guarded", session_send_guarded, methods=["POST"]),
         Route("/v1/sessions/{name}/send-keys", session_send_keys, methods=["POST"]),
         Route("/v1/input-context", input_context, methods=["GET"]),
         Route("/v1/sessions/{name}/detach", detach_session, methods=["POST"]),
-        Route("/v1/sessions/{name}/task-label", session_task_label, methods=["POST", "DELETE"]),
+        Route("/v1/sessions/{name}/task-label", session_task_label, methods=["GET", "POST", "DELETE"]),
         Route("/v1/sessions/{name}", delete_session, methods=["DELETE"]),
         Route("/v1/files", put_file, methods=["POST"]),
         Route("/v1/sessions/{name}/kill", kill_session, methods=["POST"]),
@@ -1196,6 +1337,19 @@ async def watch_for_shutdown(app: Starlette, server: "uvicorn.Server", *,
     server.should_exit = True
 
 
+def _controller_post_request(url: str, body: bytes) -> urllib.request.Request:
+    """Build controller POSTs with the explicit Terminal MCP client identity.
+
+    Cloudflare rejects urllib's default Python User-Agent on the public
+    controller origin. Heartbeat and token-refresh requests share this
+    helper; callers attach credentials without exposing them in logs.
+    """
+    request = urllib.request.Request(url, data=body, method="POST")
+    request.add_header("User-Agent", _CONTROLLER_USER_AGENT)
+    request.add_header("Content-Type", "application/json")
+    return request
+
+
 def _collect_rotated_token(*, controller_url: str, node_id: str, credential: AgentCredential,
                            hint: dict, timeout: float = 10.0) -> bool:
     """Fetch the replacement token the controller says is waiting.
@@ -1212,9 +1366,8 @@ def _collect_rotated_token(*, controller_url: str, node_id: str, credential: Age
     """
     path = str(hint.get("collect_path") or f"/dashboard/api/nodes/{node_id}/token/refresh")
     url = f"{controller_url.rstrip('/')}{path}"
-    request = urllib.request.Request(url, data=b"{}", method="POST")
+    request = _controller_post_request(url, b"{}")
     request.add_header("Authorization", f"Bearer {credential.current}")
-    request.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode() or "{}")
     fresh = str(payload.get("token") or "")
@@ -1282,9 +1435,8 @@ async def _heartbeat_loop(*, node_id: str, terminal: TerminalService, controller
                 "platform": platform, "session_backend": session_backend,
                 "shell_capabilities": list(shell_capabilities), "wsl_available": wsl_available,
             }).encode()
-            request = urllib.request.Request(url, data=body, method="POST")
+            request = _controller_post_request(url, body)
             request.add_header("Authorization", f"Bearer {credential.current}")
-            request.add_header("Content-Type", "application/json")
             # A captured authenticated heartbeat must not be reusable to keep a
             # dead node falsely online.  The controller persists consumed nonces.
             request.add_header(HEADER_TIMESTAMP, str(time.time()))

@@ -1,12 +1,13 @@
+import pytest
+
 from terminal_mcp.models import SessionInfo
 from terminal_mcp.status import (
     classify_status,
     classify_supervisor_state,
     detect_agent_ui_state,
-
-    shell_prompt_is_back,
     detect_waiting_input,
     parse_completion_marker,
+    shell_prompt_is_back,
     verify_completion_marker,
 )
 
@@ -21,9 +22,145 @@ def test_waiting_prompt_near_bottom():
     assert "matched" in reason
 
 
+@pytest.mark.parametrize("historical_output", [
+    "Do you want to continue? [y/N]",
+    "⏵⏵ esc to interrupt · working",
+])
+def test_dead_pane_status_ignores_historical_prompt_and_busy_footer(historical_output):
+    state, input_required, reason = classify_status(
+        info("codex", activity=0, dead=True), historical_output, now=10_000)
+
+    assert state == "UNKNOWN"
+    assert input_required is False
+    assert "pane is dead" in reason
+    assert "outcome is unknown" in reason
+
+
+def test_live_pane_permission_prompt_still_requires_owner_input():
+    state, input_required, _reason = classify_status(
+        info("codex", activity=0, dead=False),
+        "Do you want to continue? [y/N]", now=10_000)
+
+    assert (state, input_required) == ("WAITING_INPUT", True)
+
+
+def test_missing_pane_output_does_not_infer_dead_or_completion():
+    state, input_required, _reason = classify_status(
+        info("codex", activity=0, dead=False), "", now=10_000)
+
+    assert state == "UNKNOWN"
+    assert input_required is False
+
+
+CODEX_RATE_LIMIT_MENU = "\n".join((
+    "Approaching rate limits",
+    "Switch to gpt-6-luna for lower credit usage?",
+    "› 1. Switch to gpt-6-luna                   Fast and affordable model for easier",
+    "   tasks.",
+    "2. Keep current model",
+    "3. Keep current model (never show again)  Hide future rate limit reminders",
+    "   about switching models",
+    "enter select · esc back",
+))
+
+
+def test_codex_actual_rate_limit_model_switch_remains_owner_attention():
+    output = CODEX_RATE_LIMIT_MENU
+    state, required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "WAITING_INPUT"
+    assert required is True
+    assert "owner selection required" in reason
+
+
+def test_codex_rate_limit_advisory_does_not_mask_permission_prompt():
+    output = (CODEX_RATE_LIMIT_MENU + "\n"
+              "› 1. Allow once\n2. Always allow\n3. Cancel\nEsc to cancel")
+    state, required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "WAITING_INPUT"
+    assert required is True
+    assert "owner selection required" not in reason
+
+
+def test_codex_rate_limit_menu_outside_current_viewport_is_not_an_advisory():
+    output = CODEX_RATE_LIMIT_MENU + "\n" + "\n".join(f"output {i}" for i in range(14))
+    state, _required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "UNKNOWN"
+    assert "owner selection required" not in reason
+
+
+def test_active_codex_footer_wins_over_rate_limit_menu():
+    output = (CODEX_RATE_LIMIT_MENU + "\n"
+              "⏵⏵ esc to interrupt · running request")
+    state, required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state == "RUNNING"
+    assert required is False
+    assert "busy footer" in reason
+
+
+def test_codex_login_prompt_does_not_match_rate_limit_advisory():
+    output = CODEX_RATE_LIMIT_MENU + "\nNot logged in · Run /login"
+    state, _required, reason = classify_status(info("codex", activity=0), output, now=10_000)
+    assert state != "WAITING_INPUT" or "owner selection required" not in reason
+
+
 def test_old_prompt_not_false_positive():
     output = "Do you want to continue? [y/N]\n" + "\n".join(f"line {i}" for i in range(20))
     assert not detect_waiting_input(output)[0]
+
+
+def test_git_credential_prompt_at_pane_bottom_is_waiting_input():
+    for prompt in (
+        "Username for 'https://github.com': ",
+        "Password for 'https://github.com': ",
+    ):
+        state, required, reason = classify_status(
+            info("git", activity=0), "git clone started\n" + prompt, now=10_000)
+        assert state == "WAITING_INPUT"
+        assert required is True
+        assert "credential prompt" in reason
+
+
+def test_grdctl_credential_prompt_at_pane_bottom_is_waiting_input():
+    state, required, _ = classify_status(
+        info("grdctl", activity=0), "Configuring remote access\nUsername: ", now=10_000)
+    assert state == "WAITING_INPUT"
+    assert required is True
+
+
+def test_credential_mention_in_old_output_or_unrelated_command_not_waiting():
+    historical = "Username for 'https://github.com': \nstep 2: response emitted\n"
+    for command in ("git", "grdctl", "bash", "claude"):
+        state, required, _ = classify_status(
+            info(command, activity=0), historical, now=10_000)
+        assert state != "WAITING_INPUT"
+        assert required is False
+    state, required, _ = classify_status(
+        info("bash", activity=0), "Username: ", now=10_000)
+    assert state != "WAITING_INPUT"
+    assert required is False
+
+
+def test_claude_expired_login_banner_requires_input():
+    output = (
+        "✻ Cogitated for 0s · done 10:32 AM\n"
+        "Not logged in · Run /login\n"
+        "────────────────────────────────────\n"
+        "❯\n"
+        "⏵⏵ auto mode on (shift+tab to cycle)"
+    )
+    state, required, reason = classify_status(
+        info("claude", activity=0), output, now=10_000)
+    assert (state, required) == ("WAITING_INPUT", True)
+    assert "login required" in reason
+
+
+def test_claude_login_text_is_not_recognized_in_old_logs_or_shell():
+    prior = "Not logged in · Run /login\n" + "\n".join(f"line {i}" for i in range(12))
+    for command in ("claude", "bash", "git"):
+        state, required, _ = classify_status(
+            info(command, activity=0), prior, now=10_000)
+        assert state != "WAITING_INPUT"
+        assert not required
 
 
 def test_running_and_idle_classification():
@@ -204,6 +341,36 @@ def test_claude_permission_menu_is_waiting_input():
     assert input_required is True
 
 
+def test_permission_request_scopes_read_retries_to_allowed_roots(tmp_path):
+    from terminal_mcp.status import classify_permission_request
+
+    workspace = tmp_path / "workspace"
+    sibling = tmp_path / "shared"
+    workspace.mkdir()
+    sibling.mkdir()
+    prompt = (f"Read {sibling / 'notes.txt'}?\n❯ 1. Allow once\n2. Always allow\n"
+              "3. Cancel\nEsc to cancel")
+    scoped = classify_permission_request(prompt, cwd=str(workspace), allowed_roots=(str(tmp_path),))
+    assert scoped["classification"] == "SAFE_SCOPED_READ"
+    assert scoped["retry_allowed"] is True
+
+    outside = classify_permission_request(prompt, cwd=str(workspace), allowed_roots=(str(workspace),))
+    assert outside["classification"] == "OUTSIDE_ALLOWED_ROOT"
+    assert outside["retry_allowed"] is False
+
+
+def test_permission_request_never_marks_secret_paths_safe(tmp_path):
+    from terminal_mcp.status import classify_permission_request
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    prompt = (f"Read {root / '.env'}?\n❯ 1. Allow once\n2. Always allow\n"
+              "3. Cancel\nEsc to cancel")
+    result = classify_permission_request(prompt, cwd=str(root), allowed_roots=(str(root),))
+    assert result["classification"] == "RISKY_PERMISSION"
+    assert result["retry_allowed"] is False
+
+
 # Two more LIVE captures, 2026-09-19, both sessions genuinely stuck on a real
 # approval dialog that classify_status reported as UNKNOWN before this change
 # -- the worst possible answer for this state, since nothing tells an operator
@@ -282,6 +449,151 @@ def test_codex_idle_composer_is_idle_even_when_process_is_recent():
     assert state == "IDLE"
     assert input_required is False
     assert "composer" in reason.casefold()
+
+
+def test_codex_newer_ready_composer_supersedes_stale_busy_footer():
+    # Require actual completion chrome, not just the ready-looking composer.
+    pane = "\n".join((
+        "  • Working (15m 10s • esc to interrupt)",
+        "  ─ Worked for 2m 33s ─────────────────────────",
+        "  Tip: Press ^t to open the full transcript.",
+        "› Ask Codex to do anything",
+        "  GPT-6-Luna medium · ~/workspace · Main [default]",
+        "  ← for agents · ? for shortcuts",
+    ))
+    state, input_required, reason = classify_status(
+        info("codex", activity=1), pane, now=191758
+    )
+    assert state == "IDLE"
+    assert input_required is False
+    assert "composer" in reason.casefold()
+
+
+def test_codex_composer_with_ambiguous_interrupt_hint_is_unknown():
+    pane = "\n".join((
+        "  Working (esc to interrupt)",
+        "  Tip: Press ^t to open the full transcript.",
+        "› Ask Codex to do anything",
+        "  GPT-6-Luna medium · ~/workspace · Main [default]",
+    ))
+    state, input_required, reason = classify_status(
+        info("codex", activity=1), pane, now=191758
+    )
+    assert state == "UNKNOWN"
+    assert input_required is False
+    assert "ambiguous" in reason
+
+
+def test_codex_timed_busy_with_visible_composer_is_still_running():
+    pane = "\n".join((
+        "• Working (2m 36s • esc to interrupt)",
+        "› Ask Codex to do anything",
+        "  GPT-6-Luna medium · ~/workspace · Main [default]",
+    ))
+    assert classify_status(info("codex", activity=1), pane, now=191758)[:2] == (
+        "RUNNING", False
+    )
+
+
+def test_codex_busy_with_background_terminal_and_composer_is_not_idle():
+    pane = "\n".join((
+        "• Working (15m 10s • esc to interrupt) · 1 background terminal running · /ps to view",
+        "  Tip: Use /fork to branch",
+        "› Ask Codex to do anything",
+        "  GPT-6-Luna medium · ~/workspace · Main [default]",
+    ))
+    assert classify_status(info("codex", activity=1), pane, now=191758)[:2] == (
+        "RUNNING", False
+    )
+
+
+def test_codex_queued_followup_with_pending_question_requires_input():
+    pane = "\n".join((
+        "• Working (2m 36s • esc to interrupt)",
+        "• Queued follow-up inputs",
+        "  ? 1 question",
+        "    shift + ← to answer",
+        "› Ask Codex to do anything",
+        "  GPT-6-Luna medium · ~/workspace · Main [default]",
+    ))
+    assert classify_status(info("codex", activity=1), pane, now=191758)[:2] == (
+        "WAITING_INPUT", True
+    )
+
+
+def test_codex_question_chip_supersedes_stale_busy_and_blocks_dispatch():
+    from terminal_mcp.adapters import select_adapter, TARGET_WAITING
+    for question in ("? 1 question", "? 2 questions"):
+        pane = "\n".join((
+            "  Working (esc to interrupt)",
+            "  " + question,
+            "    shift + ← to answer",
+            "",
+            "› Ask Codex to do anything",
+            "  gpt-6-astra high · ~/workspace · Main [default]",
+        ))
+        state, required, reason = classify_status(info("codex", activity=1), pane, now=191758)
+        assert (state, required) == ("WAITING_INPUT", True)
+        assert "pending question" in reason
+        adapter = select_adapter("codex")
+        assert adapter.identify_target_state(pane.splitlines()) == TARGET_WAITING
+        assert not adapter.can_submit_now(pane.splitlines())
+        assert not adapter.safe_recovery_allowed(pane.splitlines())
+
+
+def test_codex_question_chip_without_busy_is_not_idle():
+    pane = "? 1 question\nshift + ← to answer\n› Ask Codex to do anything\nMain [default]"
+    assert classify_status(info("codex", activity=1), pane, now=191758)[:2] == (
+        "WAITING_INPUT", True
+    )
+
+
+def test_codex_question_chrome_requires_current_pair_and_composer():
+    from terminal_mcp.adapters import codex_pending_question
+    incomplete = [
+        "? 1 question\n› Ask Codex to do anything",
+        "shift + ← to answer\n› Ask Codex to do anything",
+        "? 1 question\nshift + ← to answer\nno composer",
+        "? 1 question\nshift + ← to answer\n" + "\n".join("old output" for _ in range(10))
+        + "\n› Ask Codex to do anything",
+        "? 1 question\nshift + ← to answer\n› Ask Codex to do anything\nWorking (esc to interrupt)",
+        "? for shortcuts\n› Ask Codex to do anything",
+    ]
+    for pane in incomplete:
+        assert not codex_pending_question(pane.splitlines())
+    pane = "? 1 question\nshift + ← to answer\n› Ask Codex to do anything"
+    assert classify_status(info("bash", activity=1), pane, now=191758)[0] != "WAITING_INPUT"
+
+
+def test_codex_newer_busy_footer_still_wins_over_older_composer():
+    pane = "\n".join((
+        "› Ask Codex to do anything",
+        "  reading files",
+        "  Working (esc to interrupt)",
+    ))
+    state, input_required, reason = classify_status(
+        info("codex", activity=1), pane, now=191758
+    )
+    assert state == "RUNNING"
+    assert input_required is False
+    assert "esc to interrupt" in reason
+
+
+def test_codex_ready_composer_never_overrides_live_permission_dialog():
+    pane = "\n".join((
+        "  Working (esc to interrupt)",
+        "› Ask Codex to do anything",
+        "  Allow terminal.start_process?",
+        "› 1. Allow once",
+        "  2. Always allow",
+        "  3. Cancel",
+        "  Enter to select · Esc to cancel",
+    ))
+    state, input_required, _ = classify_status(
+        info("codex", activity=1), pane, now=191758
+    )
+    assert state == "WAITING_INPUT"
+    assert input_required is True
 
 
 def test_codex_process_and_recent_activity_alone_are_not_running_evidence():
@@ -641,3 +953,54 @@ def test_a_permission_prompt_still_wins_over_the_composer_check():
     state, waiting, _why = classify_status(info("claude", 100), pane, now=100)
     assert state == "WAITING_INPUT"
     assert waiting is True
+
+
+def test_codex_rate_limit_model_selection_menu_waits_and_blocks_dispatch():
+    from terminal_mcp.adapters import CodexAdapter, TARGET_WAITING
+    pane = (
+        "› 1. Switch to gpt-6-luna                   Fast and affordable model for easier\n"
+        "                                            tasks.\n"
+        "  2. Keep current model\n"
+        "  3. Keep current model (never show again)  Hide future rate limit reminders\n"
+        "                                            about switching models\n"
+        "  enter select · esc back\n"
+    )
+    for command in ("codex", "node"):
+        state, needed, reason = classify_status(info(command, activity=1), pane, now=200000)
+        assert (state, needed) == ("WAITING_INPUT", True)
+        assert "model selection" in reason
+    adapter = CodexAdapter()
+    assert adapter.identify_target_state(pane.splitlines()) == TARGET_WAITING
+    assert not adapter.can_submit_now(pane.splitlines())
+    assert not adapter.safe_recovery_allowed(pane.splitlines())
+
+
+def test_codex_rate_limit_menu_other_footer_and_selection():
+    pane = (
+        "  1. Switch to gpt-5.6-luna                 Legacy fast model for simpler\n"
+        "                                            tasks.\n"
+        "› 2. Keep current model\n"
+        "  3. Keep current model (never show again)  Hide future rate limit reminders\n"
+        "                                            about switching models.\n"
+        "  Press enter to confirm or esc to go back"
+    )
+    assert classify_status(info("codex"), pane, now=200000)[:2] == ("WAITING_INPUT", True)
+
+
+def test_codex_model_selection_rejects_historical_or_incomplete_chrome():
+    from terminal_mcp.adapters import codex_model_choice_prompt
+    menu = (
+        "› 1. Switch to gpt-6-luna\n"
+        "  2. Keep current model\n"
+        "  3. Keep current model (never show again)\n"
+        "enter select · esc back"
+    )
+    assert codex_model_choice_prompt(menu.splitlines())
+    for pane in (
+        "enter select · esc back",
+        menu.replace("2. Keep current model\n", ""),
+        menu.replace("› ", ""),
+        menu + "\n› Ask Codex to do anything\nGPT-6-Luna default · workspace",
+        menu + "\n" + "\n".join("new output" for _ in range(14)),
+    ):
+        assert not codex_model_choice_prompt(pane.splitlines())
