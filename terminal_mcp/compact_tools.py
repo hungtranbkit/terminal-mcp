@@ -515,6 +515,8 @@ class CompactTerminalTools:
         self.sleep = sleep
         self._read_lock = threading.Lock()
         self._reads: dict[tuple, Future] = {}
+        self._dispatch_lock = threading.Lock()
+        self._dispatches: dict[str, Future] = {}
 
     def _bounded_read(self, key: tuple, read: Callable, seconds: float, *,
                       owner: object = None) -> dict[str, Any]:
@@ -556,6 +558,40 @@ class CompactTerminalTools:
             return future.result(timeout=seconds)
         except FutureTimeout:
             return {"error": "STATUS_PROBE_TIMEOUT"}
+
+    def _bounded_dispatch(self, key: str, dispatch: Callable[[], dict[str, Any]],
+                          seconds: float) -> dict[str, Any]:
+        """Bound the caller wait for a mutation without ever replaying it.
+
+        Rescoped from #139. A timeout or an exception from the dispatch
+        itself is AMBIGUOUS: the input may or may not have reached the
+        pane, so the caller must not assert dispatched or not, and must
+        never auto-replay. NOT_STARTED means nothing was attempted.
+        """
+        if seconds <= 0:
+            return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_START_DEADLINE_EXCEEDED"}
+        with self._dispatch_lock:
+            self._dispatches = {k: f for k, f in self._dispatches.items() if not f.done()}
+            if key in self._dispatches:
+                return {"_dispatch_state": "IN_PROGRESS", "error": "DIRECT_SUBMIT_IN_PROGRESS"}
+            if len(self._dispatches) >= 32:
+                return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_SUBMIT_CAPACITY"}
+            future: Future = Future()
+            self._dispatches[key] = future
+
+        def run() -> None:
+            try:
+                future.set_result(dispatch())
+            except BaseException as exc:  # noqa: BLE001 -- re-raised to the caller below
+                future.set_exception(exc)
+
+        threading.Thread(target=run, daemon=True, name="terminal-bounded-dispatch").start()
+        try:
+            return future.result(timeout=seconds)
+        except FutureTimeout:
+            return {"_dispatch_state": "AMBIGUOUS", "error": "DIRECT_SUBMIT_TIMEOUT"}
+        except Exception:  # noqa: BLE001 -- send may have happened; never claim it did not
+            return {"_dispatch_state": "AMBIGUOUS", "error": "DIRECT_SUBMIT_UNCERTAIN"}
 
     def _resolve(self, target: str) -> tuple[str, str] | tuple[None, dict[str, Any]]:
         if (not isinstance(target, str) or not target.strip()
@@ -1508,6 +1544,43 @@ class CompactTerminalTools:
                 "next_action": task.get("next_action") or "supervise_status(task_id) when asked",
                 "task": task}
 
+    def _direct_owner_hint(self, target: str) -> str:
+        """Use one ACTIVE owner as a hint; live status and the guarded send still decide.
+
+        Rescoped from #139/#105. A bare-name status read can trigger a slow
+        fleet scan; a unique durable ACTIVE owner lets the probe go straight
+        to the qualified target. The hint is never authority: fresh status
+        and the idle-guarded send must both succeed on that same qualified
+        target. Explicit qualified targets and bindings are exact, and
+        ambiguous/stale/missing/error ownership never guesses -- the bare
+        target falls back to normal resolution.
+        """
+        if "/" in target or target.startswith(("binding:", "session:")):
+            return target
+        # A bare name that matches a binding is a pinned binding instance
+        # (see _resolve), not a session name: hinting it to node/target
+        # would bypass the pin and could send to a different machine.
+        try:
+            kind, _ = self._resolve(target)
+        except Exception:  # noqa: BLE001 -- a hint must never break dispatch
+            return target
+        if kind == "binding":
+            return target
+        ownership = getattr(self.controller, "ownership", None)
+        if ownership is None or not hasattr(ownership, "owners"):
+            return target
+        try:
+            active = [row for row in ownership.owners(target)
+                      if getattr(row, "state", None) == "ACTIVE"]
+        except Exception:  # noqa: BLE001 -- a hint must never break dispatch
+            return target
+        if len(active) != 1:
+            return target
+        node_id = getattr(active[0], "node_id", None)
+        if not isinstance(node_id, str) or not node_id or "/" in node_id:
+            return target
+        return f"{node_id}/{target}"
+
     def _codex_direct_start(self, target: str, text: str, *, timeout: float,
                             request_key: str | None) -> dict[str, Any] | None:
         """Immediate Codex startup; None preserves non-Codex legacy behavior.
@@ -1694,6 +1767,7 @@ class CompactTerminalTools:
                     return None  # first call decided: not Codex, legacy path owns it
                 return prior
 
+        status_target = self._direct_owner_hint(target)
         deadline = self.monotonic() + float(timeout)
         # The pre-send probe may retry inside the request, but leaves a reserve
         # for the post-send RUNNING confirmation.
@@ -1706,8 +1780,8 @@ class CompactTerminalTools:
                 budget = min(max(0.0, until - self.monotonic()), DIRECT_START_PREFLIGHT_SECONDS)
                 probe["attempts"] += 1
                 result = self._bounded_read(
-                    ("direct-start", target),
-                    lambda budget=budget: self._status(target, timeout_seconds=budget),
+                    ("direct-start", status_target),
+                    lambda budget=budget: self._status(status_target, timeout_seconds=budget),
                     budget, owner=owner)
                 if (not retry or result.get("error") not in DIRECT_START_TRANSIENT_ERRORS
                         or until - self.monotonic() <= 0.05):
@@ -1762,9 +1836,46 @@ class CompactTerminalTools:
                     or before.get("exists") is False or before.get("allowed") is False):
                 return finish({**base, "status": "FAILED", "error": "DIRECT_TARGET_NOT_IDLE",
                                "task_state": before.get("state", "UNKNOWN")})
+            remaining = deadline - self.monotonic()
+            if remaining <= 0:
+                # Nothing was attempted, so this receipt must be reclaimable
+                # by a same-key retry exactly like a preflight error:
+                # phase PREFLIGHT + retryable + input_sent False is what
+                # decide() accepts. Without it the retry the next_action
+                # promises would return this FAILED receipt forever.
+                return finish({**base, "status": "FAILED",
+                               "error": "DIRECT_START_DEADLINE_EXCEEDED",
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
+                               "next_action": "Nothing was sent. Retry with the same idempotency key."})
             send_attempted["value"] = True
-            sent = self.send_task(target, text, timeout=float(timeout), idempotency_key=cache_key + ":send",
-                                  require_idle=True)
+            sent = self._bounded_dispatch(
+                cache_key,
+                lambda: self.send_task(status_target, text, timeout=remaining,
+                                       idempotency_key=cache_key + ":send",
+                                       require_idle=True),
+                remaining)
+            dispatch_state = sent.get("_dispatch_state")
+            if dispatch_state in ("AMBIGUOUS", "IN_PROGRESS"):
+                # The guarded send may or may not have reached the pane.
+                # Never assert dispatched or not, and never auto-replay.
+                return finish({**base, "status": "TASK_SUBMIT_UNCERTAIN",
+                               "error": sent.get("error", "DIRECT_SUBMIT_UNCERTAIN"),
+                               "dispatch_state": "AMBIGUOUS", "dispatched": None,
+                               "input_sent": None,
+                               "delivery_state": "SUBMIT_UNKNOWN",
+                               "task_state": "SUBMIT_UNVERIFIED",
+                               "next_action": "Inspect the durable guarded-send receipt; do not retry or retype."})
+            if dispatch_state == "NOT_STARTED":
+                # Same reclaimable-receipt contract as the deadline branch
+                # above: the dispatch never started, so a same-key retry
+                # must be able to re-run (decide() requires these fields).
+                return finish({**base, "status": "FAILED", "error": sent.get("error"),
+                               "dispatched": False, "input_sent": False,
+                               "retryable": True, "phase": "PREFLIGHT",
+                               "dispatch_state": "NOT_STARTED", "task_state": "NOT_STARTED",
+                               "next_action": "Nothing was sent. Retry with the same idempotency key."})
             base = {**base, "send": sent, "submission_id": sent.get("submission_id")}
             if sent.get("reason") == "IDLE_GUARD_UNSUPPORTED":
                 # Nothing reached the pane. Name the capability gap and the
@@ -1776,6 +1887,12 @@ class CompactTerminalTools:
             if sent.get("status") != "SUBMIT_CONFIRMED":
                 return finish({**base, "status": "FAILED", "error": "DIRECT_SUBMIT_NOT_ACCEPTED",
                                "next_action": "Inspect submission evidence; do not retype the prompt."})
+            # Submission is confirmed from here on: dispatched is True even
+            # if RUNNING is never observed inside the deadline.
+            base = {**base, "dispatched": True, "input_sent": True,
+                    "delivery_state": "SUBMIT_CONFIRMED",
+                    "dispatch_state": "CONFIRMED", "task_state": "START_UNVERIFIED",
+                    "execution_state": "UNVERIFIED"}
             state = "UNKNOWN"
             while self.monotonic() < deadline:
                 after = observe(deadline)
@@ -1784,11 +1901,17 @@ class CompactTerminalTools:
                     break
                 if state == "RUNNING" and after.get("exists") is not False and after.get("allowed") is not False:
                     return finish({**base, "status": "TASK_STARTED", "task_state": "RUNNING",
+                                   "execution_state": "RUNNING_VERIFIED",
                                    "dispatched": True, "next_action": "none"})
                 self.sleep(min(.25, max(0.0, deadline - self.monotonic())))
-            return finish({**base, "status": "FAILED", "error": "DIRECT_START_NOT_RUNNING",
-                           "task_state": state, "next_action": "Inspect the submission; acceptance is not proof of a running task. Do not resend."})
+            return finish({**base, "status": "TASK_DISPATCHED", "error": "EXECUTION_UNVERIFIED",
+                           "task_state": "START_UNVERIFIED", "verification_state": state,
+                           "next_action": "Inspect the confirmed submission; execution is unverified. Do not resend."})
         except Exception:
+            if base.get("dispatched") is True:
+                return finish({**base, "status": "TASK_DISPATCHED", "error": "EXECUTION_UNVERIFIED",
+                               "task_state": "START_UNVERIFIED", "execution_state": "UNVERIFIED",
+                               "next_action": "Inspect the confirmed submission; execution is unverified. Do not resend."})
             return finish({**base, "status": "FAILED", "error": "DIRECT_DISPATCH_UNCERTAIN",
                            "next_action": "Inspect the durable submission; do not resend."})
 
