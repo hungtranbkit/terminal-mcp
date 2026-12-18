@@ -287,6 +287,27 @@ def test_node_unreachable_backs_off_and_does_not_fail_or_resend(tmp_path):
     assert task["last_error_hop"] is None and task["state"] == "RUNNING"
 
 
+def test_status_probe_timeout_detail_is_preserved_without_resending(tmp_path):
+    clock = Clock()
+    pane = FakePane(busy_ticks=50)
+    sup = _sup(tmp_path, pane, clock)
+    task_id = sup.start("s", text="goal")["task"]["task_id"]
+    pane.status = lambda target: {
+        "error": "STATUS_PROBE_TIMEOUT",
+        "detail": "node status exceeded remaining time budget",
+    }
+    sup._status = pane.status
+
+    _run(sup, clock, 1)
+
+    task = _task(sup, task_id)
+    assert task["last_error_hop"] == "controller->node"
+    assert "node status exceeded remaining time budget" in task["last_error"]
+    assert "node status exceeded remaining time budget" in task["reason"]
+    assert task["completed_at"] is None
+    assert len(pane.sent) == 1
+
+
 def test_missing_session_fails_fast_with_session_hop(tmp_path):
     clock = Clock()
     pane = FakePane(busy_ticks=50)

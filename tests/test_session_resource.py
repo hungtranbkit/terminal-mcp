@@ -335,7 +335,8 @@ def test_block_shape_is_stable_when_nothing_is_observable():
     assert block["context"] == {"used_tokens": None, "max_tokens": None, "percent": None,
                                 "status": "UNKNOWN", "tier": TIER_UNKNOWN}
     assert block["usage"] == {"percent": None, "reset_in_minutes": None,
-                              "reset_at": None, "status": QUOTA_UNKNOWN}
+                              "reset_at": None, "min_percent": None, "windows": {},
+                              "status": QUOTA_UNKNOWN}
     assert block["git"] == {"repo": None, "branch": None, "dirty": None}
 
 
@@ -523,6 +524,8 @@ def test_only_known_model_families_are_accepted(bracketed):
     ("GPT-5", "GPT-5"),
     ("gpt-5-codex", "gpt-5-codex"),
     ("Codex", "Codex"),
+    ("GPT-6-Luna", "GPT-6-Luna"),
+    ("gpt-5.1-codex-max", "gpt-5.1-codex-max"),
 ])
 def test_known_model_families_are_still_read(bracketed, expected):
     parsed = parse_session_resources(f"[{bracketed}] | Context 42%")
@@ -701,3 +704,96 @@ def test_controller_picks_up_session_health_from_the_local_process_config(tmp_pa
     enriched = controller._with_resource_health(
         {"session": "s", "state": "RUNNING", "last_output": _pane(REMOTE_FOOTER)})
     assert enriched["resource"]["context"]["status"] == "CRITICAL"
+
+
+# ---------------------------------------------------------------------------
+# Codex CLI: no bracketed footer, no percentages; quota only as warnings.
+# Samples observed live on Dell, 2026-12-17.
+# ---------------------------------------------------------------------------
+
+CODEX_IDLE_PANE = "\n".join([
+    "  Worked for 9m 41s • 8:28 AM",
+    "",
+    "› Ask Codex to do anything",
+    "",
+    "  GPT-6-Luna medium · ~/workspace · Verify V114 implementation readiness",
+    "  ← for agents · ? for shortcuts                      ⚠ 4 warnings · f2 to view",
+])
+
+CODEX_LOW_QUOTA_PANE = "\n".join([
+    "› Chỉ thu hồi kết quả REVIEW.md",
+    "  Worked for 9s • 10:58 PM",
+    "",
+    "⚠ Heads up, you have less than 50% of your 5h limit left. Run /status for a",
+    "  breakdown.",
+    "",
+    "⚠ Heads up, you have less than 25% of your 5h limit left. Run /status for a",
+    "  breakdown.",
+    "",
+    "⚠ Heads up, you have less than 5% of your 5h limit left. Run /status for a",
+    "  breakdown.",
+    "",
+    "⚠ Heads up, you have less than 25% of your weekly limit left. Run /status for a",
+    "  breakdown.",
+    "",
+    "› Ask Codex to do anything",
+    "",
+    "  GPT-6-Luna medium · ~/workspace/chatgpt-ai-gateway/.worktrees/g2b-google-",
+    "  release-independent-20261212 · Review independent release",
+    "  ← for agents · ? for shortcuts                      ⚠ 6 warnings · f2 to view",
+])
+
+
+def test_codex_status_line_model_is_read_without_a_percentage():
+    parsed = parse_session_resources(CODEX_IDLE_PANE)
+    assert parsed.model == "GPT-6-Luna"
+    # A model alone is not a resource observation.
+    assert parsed.observed is False
+    assert parsed.usage_percent is None
+    assert parsed.usage_min_percent is None
+
+
+def test_codex_limit_warnings_become_a_quota_floor_not_a_reading():
+    parsed = parse_session_resources(CODEX_LOW_QUOTA_PANE)
+    assert parsed.model == "GPT-6-Luna"
+    assert parsed.usage_percent is None  # never presented as an exact reading
+    assert dict(parsed.usage_windows) == {"5h": 95, "weekly": 75}
+    assert parsed.usage_min_percent == 95
+    assert parsed.observed is True
+    block = build_resource_block(agent="codex", parsed=parsed)
+    assert block["usage"]["percent"] is None
+    assert block["usage"]["min_percent"] == 95
+    assert block["usage"]["windows"] == {"5h": 95, "weekly": 75}
+    assert block["usage"]["status"] == QUOTA_CRITICAL
+    # Quota never drives the context recommendation.
+    assert block["recommended_action"] == "UNKNOWN"
+
+
+def test_codex_limit_warning_wrapped_across_rows():
+    pane = ("⚠ Heads up, you have less than 10% of your\n"
+            "  weekly limit left. Run /status for a breakdown.\n› Ask Codex to do anything")
+    parsed = parse_session_resources(pane)
+    assert dict(parsed.usage_windows) == {"weekly": 90}
+    assert build_resource_block(parsed=parsed)["usage"]["status"] == QUOTA_CRITICAL
+
+
+def test_exact_footer_usage_still_wins_over_a_warning_floor():
+    pane = ("you have less than 5% of your 5h limit left\n"
+            "[Opus 5] | Context 10% | Usage 40% (resets in 2h)")
+    block = build_resource_block(parsed=parse_session_resources(pane))
+    assert block["usage"]["percent"] == 40
+    assert block["usage"]["min_percent"] == 95
+    assert block["usage"]["status"] == QUOTA_NORMAL
+
+
+@pytest.mark.parametrize("text", [
+    "the plan is high · ~/workspace",          # not a model name
+    "We use gpt-6 medium heat · /tmp",          # effort word not followed by the separator
+    "print('gpt-5 high')",
+    "less than 5% of users have a limit",      # not a limit-left warning
+])
+def test_codex_shapes_do_not_match_ordinary_text(text):
+    parsed = parse_session_resources(text)
+    assert parsed.model is None
+    assert parsed.usage_min_percent is None
+    assert parsed.observed is False

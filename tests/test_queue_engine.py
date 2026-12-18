@@ -1259,3 +1259,83 @@ def test_recheck_uncertain_ignores_output_change_when_no_key_was_sent(store, ops
     result = engine._recheck_uncertain("lane-a", task_id)
     assert result.action == "DISPATCH_UNCERTAIN"
     assert store.get_task(task_id).status == "DISPATCH_UNCERTAIN"
+
+
+# ---- queued shell task exit status (NATIVE_SHELL_MODE_AUDIT finding 3) ----
+# The wrapped one-line dispatch is executed by a REAL bash and its real
+# stdout is what the engine observes, so the marker contract is exercised
+# end to end rather than with a hand-written marker.
+
+# Long enough for the coordinator's too-short-prompt guard (unchanged).
+MISSING_FILE_CHECK = "test -e /nonexistent/tmcp-shell-exit-canary"
+
+
+def _run_dispatched_line_in_real_bash(line):
+    import subprocess
+    return subprocess.run(["bash", "-c", line], capture_output=True, text=True, timeout=30).stdout
+
+
+def _drive_shell_task(store, ops, script, *, tamper=None):
+    task_id = store.append_tasks("lane-a", [{"prompt": script, "metadata": {"execution_mode": "shell"}}])[0]
+    ops.set_status("lane-a", {"state": "IDLE", "cwd": "/repo/a", "current_command": "bash"})
+    engine = QueueEngine(store, ops, coordinator=_always_ready_gate())
+    for _ in range(3):
+        engine.tick("lane-a")
+    assert store.get_task(task_id).status == RUNNING
+    line = ops.sent[-1]["text"]
+    output = _run_dispatched_line_in_real_bash(line)
+    if tamper is not None:
+        output = tamper(output)
+    # The pane shows the echoed command line followed by the shell's output.
+    ops.set_capture("lane-a", {"output": f"$ {line}\n{output}$ "})
+    results = [engine.tick("lane-a") for _ in range(3)]
+    return task_id, output, results
+
+
+@pytest.mark.parametrize("script, rc", [("test -e /nonexistent/tmcp-shell-exit-canary", 1), ("(exit 3)", 3), ("printf 'x\\n'\nexit_code_of_last() { return 7; }\nexit_code_of_last", 7)])
+def test_queued_shell_task_nonzero_exit_fails_with_exit_code(store, ops, script, rc):
+    from terminal_mcp.queue_store import FAILED
+    task_id, output, results = _drive_shell_task(store, ops, script)
+    assert f"rc={rc}###" in output
+    task = store.get_task(task_id)
+    assert task.status == FAILED, [r.action for r in results]
+    assert task.last_error == f"SHELL_EXIT_NONZERO: rc={rc}"
+    assert any(r.action == "FAILED" and r.detail == f"SHELL_EXIT_NONZERO: rc={rc}" for r in results)
+
+
+def test_queued_shell_task_zero_exit_still_completes(store, ops):
+    task_id, output, results = _drive_shell_task(store, ops, "printf 'ok\\n'")
+    assert "TERMINAL_MCP_SHELL_EXIT" not in output
+    assert store.get_task(task_id).status == COMPLETED, [r.action for r in results]
+
+
+def test_echoed_command_line_alone_never_reads_as_shell_exit(store, ops):
+    # Output lost (only the echoed command line is on screen): no verdict.
+    task_id, _, results = _drive_shell_task(store, ops, MISSING_FILE_CHECK, tamper=lambda out: "")
+    assert store.get_task(task_id).status == VERIFYING, [r.action for r in results]
+
+
+@pytest.mark.parametrize("field, forged", [("nonce", "nonce=forged"), ("attempt", "attempt=99")])
+def test_shell_exit_marker_for_another_nonce_or_attempt_is_ignored(store, ops, field, forged):
+    import re as _re
+    pattern = {"nonce": r"nonce=\S+", "attempt": r"attempt=\d+"}[field]
+    task_id, _, results = _drive_shell_task(
+        store, ops, MISSING_FILE_CHECK, tamper=lambda out: _re.sub(pattern, forged, out))
+    assert store.get_task(task_id).status == VERIFYING, [r.action for r in results]
+
+
+def test_agent_task_output_with_shell_exit_marker_is_not_a_shell_verdict(store, ops):
+    # Only execution_mode=shell tasks are judged by the wrapper's marker.
+    task_id = _make_task(store)
+    ops.set_status("lane-a", {"state": "IDLE", "cwd": "/repo/a", "current_command": "claude"})
+    engine = QueueEngine(store, ops, coordinator=_always_ready_gate())
+    for _ in range(3):
+        engine.tick("lane-a")
+    task = store.get_task(task_id)
+    assert task.status == RUNNING
+    ops.set_capture("lane-a", {"output": (
+        f"###TERMINAL_MCP_SHELL_EXIT task_id={task.id} attempt={task.attempt_count} "
+        f"nonce={task.verification_nonce} rc=1###\n")})
+    for _ in range(3):
+        engine.tick("lane-a")
+    assert store.get_task(task_id).status == VERIFYING

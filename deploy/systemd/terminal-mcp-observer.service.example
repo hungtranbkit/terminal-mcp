@@ -19,6 +19,28 @@ Environment=TERMINAL_MCP_OBSERVER_PUBLIC_URL=https://watch.example.net
 # avoid a collision.
 # Environment=TERMINAL_MCP_OBSERVER_PORT=8767
 
+# REQUIRED whenever terminal-mcp-http.service on this host is named (e.g.
+# its drop-in 95-node-identity.conf sets TERMINAL_MCP_LOCAL_NODE_ID). Both
+# processes share one node registry and must agree on this host's id: an
+# observer left as the default `local` beside a named server lists no
+# sessions at all and reports the host `no_client`. Put the SAME two lines
+# the server's drop-in has here, or in
+# terminal-mcp-observer.service.d/95-node-identity.conf. The observer logs
+# a warning at startup when it detects the mismatch.
+# Environment=TERMINAL_MCP_LOCAL_NODE_ID=dell-linux
+# Environment=TERMINAL_MCP_LOCAL_NODE_NAME=Dell Linux
+
+# OPTIONAL: lets the observer READ the worker nodes in config.yaml's
+# nodes.remote (dell-5530, m910, macbook ...) as well as this host. Same
+# file, same variables (each entry's token_env) as terminal-mcp-http.service.
+# Without it those nodes are listed `no_client`, as before.
+#
+# Trade-off, read before enabling: these are the nodes' FULL tokens -- the
+# node agent has no read-only token. Nothing the observer exposes can use
+# them to write (observer_nodes.ReadOnlyNodeClient has no write method and
+# sends GET only), but a compromise of THIS process would now reach every
+# listed node, not just this host.
+EnvironmentFile=-%h/.config/terminal-mcp/node-agent-tokens.env
 ExecStart=/home/dell/workspace/terminal-mcp/.venv/bin/terminal-mcp-observer
 Restart=on-failure
 RestartSec=3

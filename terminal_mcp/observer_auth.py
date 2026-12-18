@@ -30,6 +30,22 @@ Security posture, and how it differs from the dashboard's cookie session:
 * Authorization codes are single use: `exchange_authorization_code`
   deletes the row it just consumed, so a replayed code is an invalid_grant
   rather than a second token.
+* A duplicate login-form submit (browser/password-manager resubmission
+  seconds after a successful login) replays the SAME continue page for a
+  few minutes instead of landing on the expired-request page. It mints no
+  second code: the replayed page carries the original single-use
+  code, still PKCE-bound and client-authenticated at the token endpoint,
+  and the pending request id needed to trigger the replay is a random
+  token only ever shown in that browser's login URL/form.
+* A successful login answers 200 with a continue page (meta refresh plus
+  a visible link to the client's callback) rather than a bare 303.
+  Observed in the wild: some browsers/webviews simply do not follow a
+  cross-origin 303 answering a form POST -- the code was minted, the
+  user clicked again, and the token exchange never arrived. A link the
+  user can see and tap is a navigation no form-action policy can eat.
+  The code therefore sits in an HTML body instead of a Location header;
+  the page is no-store, the global Referrer-Policy is no-referrer, and
+  the URL is escaped before it is interpolated.
 * Refresh rotates. `exchange_refresh_token` revokes the presented token
   and issues a new pair, so a stolen refresh token stops working the
   moment the legitimate client next refreshes.
@@ -70,7 +86,7 @@ from mcp.server.auth.provider import (
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, RedirectResponse
+from starlette.responses import HTMLResponse
 
 from .webauth import WebAuthStore
 
@@ -91,6 +107,11 @@ ACCESS_TOKEN_TTL_SECONDS = 3600
 REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 AUTHORIZATION_CODE_TTL_SECONDS = 300
 PENDING_AUTHORIZATION_TTL_SECONDS = 600
+# How long a duplicate login submit may replay the original redirect.
+# Matches the authorization code's own lifetime: after that the code in
+# the redirect is dead anyway, so replaying it would help nobody.
+LOGIN_REPLAY_TTL_SECONDS = AUTHORIZATION_CODE_TTL_SECONDS
+_LOGIN_REPLAY_MAX_ENTRIES = 128
 
 _TOKEN_BYTES = 32
 
@@ -550,6 +571,10 @@ _PAGE_STYLE = """
   button { width:100%; margin-top:20px; padding:11px; border-radius:8px; border:none; background:var(--accent);
            color:#fff; font-size:15px; font-weight:600; cursor:pointer }
   button:hover { filter:brightness(1.08) }
+  a.continue { display:block; width:100%; margin-top:20px; padding:11px; border-radius:8px;
+               background:var(--accent); color:#fff; font-size:15px; font-weight:600;
+               text-align:center; text-decoration:none }
+  a.continue:hover { filter:brightness(1.08) }
   .error { margin-top:14px; padding:10px 12px; border-radius:8px; background:rgba(255,107,107,.12);
            border:1px solid rgba(255,107,107,.4); color:var(--err); font-size:13px }
 """
@@ -569,12 +594,11 @@ def login_page_headers(redirect_uri: str) -> dict[str, str]:
 
     The Content-Security-Policy is set here, per response, rather than
     left to SecurityHeadersMiddleware's global one, for exactly one
-    directive: `form-action`. Submitting this form ends in a 303 to the
-    OAuth client's own origin, and Chrome and Firefox both check
-    form-action against the REDIRECT target as well as the immediate
-    one -- so the middleware's `form-action 'self'` silently breaks the
-    last hop of the flow, in the browser only. A smoke test driven by
-    curl or urllib never sees it, because neither enforces CSP.
+    directive: `form-action`. Submitting this form ends on a continue
+    page whose meta refresh and link lead to the OAuth client's own
+    origin; the client's origin is allowed here so no browser policy
+    variant can strand that last hop. A smoke test driven by curl or
+    urllib never sees CSP effects, because neither enforces it.
 
     Only the client's origin is added, taken from the redirect_uri the
     SDK already validated against that client's registration -- not a
@@ -626,6 +650,36 @@ def _login_page_html(request_id: str, client_label: str, error: str = "") -> str
 </div></body></html>"""
 
 
+def _continue_page_html(redirect_to: str) -> str:
+    """The 200 page a successful login lands on.
+
+    Meta refresh takes the common case straight to the client's
+    callback; the visible link is the fallback for browsers/webviews
+    that ignore refreshes or cross-origin form-post redirects alike.
+    """
+    escaped = _escape(redirect_to)
+    return f"""<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0; url={escaped}">
+<title>Kết nối Claude</title><style>{_PAGE_STYLE}</style></head>
+<body><div class="card">
+  <h1>Terminal MCP</h1>
+  <p class="sub">Đăng nhập thành công. Đang chuyển về ứng dụng để hoàn tất kết nối chỉ đọc…</p>
+  <a class="continue" href="{escaped}">Tiếp tục kết nối</a>
+  <p class="sub" style="margin-top:14px">Nếu trang không tự chuyển, hãy bấm nút trên.</p>
+</div></body></html>"""
+
+
+def _continue_response(redirect_to: str) -> HTMLResponse:
+    # The body carries a live authorization code: login_page_headers
+    # sets Cache-Control no-store, and the global security-headers
+    # middleware sets Referrer-Policy no-referrer on every response, so
+    # the code is neither cached nor leaked as a referrer.
+    return HTMLResponse(_continue_page_html(redirect_to),
+                        headers=login_page_headers(redirect_to))
+
+
 def _expired_page_html() -> str:
     return f"""<!doctype html>
 <html lang="vi"><head><meta charset="utf-8">
@@ -637,13 +691,59 @@ def _expired_page_html() -> str:
 </div></body></html>"""
 
 
+class _LoginReplayCache:
+    """Short-lived idempotency record for successful login submits.
+
+    Keyed by the SHA-256 of the pending request id, never the id itself,
+    and held in memory only: the redirect it stores contains a live
+    authorization code, so it must not outlive the process or land in a
+    database. Bounded and pruned on every access; the observer is a
+    single process, and every operation here is synchronous, so no lock
+    is needed against the event loop interleaving two submits -- a
+    concurrent duplicate can only observe the cache before the first
+    submit stores its redirect (and then loses `take_pending` and finds
+    the replay) or after it.
+    """
+
+    def __init__(self, *, ttl_seconds: float = LOGIN_REPLAY_TTL_SECONDS,
+                 max_entries: int = _LOGIN_REPLAY_MAX_ENTRIES,
+                 clock: Any = time.monotonic) -> None:
+        self._ttl = ttl_seconds
+        self._max_entries = max_entries
+        self._clock = clock
+        self._entries: dict[str, tuple[str, float]] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [key for key, (_, expires_at) in self._entries.items()
+                   if expires_at <= now]
+        for key in expired:
+            del self._entries[key]
+        while len(self._entries) > self._max_entries:
+            # Insertion order is age order: evict oldest first.
+            self._entries.pop(next(iter(self._entries)))
+
+    def remember(self, request_id: str, redirect_to: str) -> None:
+        now = self._clock()
+        self._prune(now)
+        self._entries[_hash_token(request_id)] = (redirect_to, now + self._ttl)
+        self._prune(now)
+
+    def lookup(self, request_id: str) -> str | None:
+        self._prune(self._clock())
+        entry = self._entries.get(_hash_token(request_id))
+        return entry[0] if entry is not None else None
+
+
 def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
-                            webauth: WebAuthStore) -> None:
+                            webauth: WebAuthStore,
+                            replay_cache: _LoginReplayCache | None = None) -> None:
     """Mount GET/POST `/observer/login` -- the human half of the OAuth flow.
 
     `webauth` is the same store the dashboard authenticates against, so
     there is exactly one set of accounts and one rate limiter for this
     host."""
+    if replay_cache is None:
+        replay_cache = _LoginReplayCache()
 
     def _client_key(request: Request) -> str:
         # CF-Connecting-IP is Cloudflare's real-visitor-IP header, read
@@ -681,6 +781,15 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
         request_id = str(form.get("req") or "")
         pending = provider.store.peek_pending(request_id) if request_id else None
         if pending is None:
+            # A resubmitted form (double click, password-manager replay,
+            # back-button resend) arrives after the first submit consumed
+            # the pending request and already minted its code. Answer it
+            # with the same redirect rather than the expired page, which
+            # strands the user mid-connect with a live code nobody uses.
+            replay = replay_cache.lookup(request_id) if request_id else None
+            if replay is not None:
+                _log.info("observer-oauth: duplicate login submit replayed redirect")
+                return _continue_response(replay)
             return HTMLResponse(_expired_page_html(), status_code=400,
                                 headers={"Cache-Control": "no-store"})
 
@@ -718,11 +827,19 @@ def register_observer_login(server: Any, *, provider: ObserverOAuthProvider,
         # Consume the pending record only now that it is actually being
         # spent, so a mistyped password does not burn the connect attempt.
         consumed = provider.store.take_pending(request_id)
-        if consumed is None:  # pragma: no cover -- lost a race with expiry
+        if consumed is None:
+            # Lost a race with a concurrent duplicate submit (or expiry).
+            # If the winner already stored its redirect, replay it.
+            replay = replay_cache.lookup(request_id)
+            if replay is not None:
+                _log.info("observer-oauth: duplicate login submit replayed redirect")
+                return _continue_response(replay)
             return HTMLResponse(_expired_page_html(), status_code=400,
                                 headers={"Cache-Control": "no-store"})
         redirect_to = provider.complete_authorization(consumed, subject=user.username)
+        # Remember BEFORE returning, synchronously, so a duplicate submit
+        # can never observe the consumed-pending/no-replay gap.
+        replay_cache.remember(request_id, redirect_to)
         _log.info("observer-oauth: login succeeded username=%s client=%s app=%s",
                   user.username, client_key, consumed.client_id)
-        return RedirectResponse(redirect_to, status_code=303,
-                                headers={"Cache-Control": "no-store"})
+        return _continue_response(redirect_to)
