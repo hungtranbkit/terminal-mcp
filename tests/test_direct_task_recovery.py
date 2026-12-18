@@ -238,9 +238,10 @@ def test_r09_admin_blocked_only_for_human_decisions():
     assert classify_recovery({"state": "DONE"})["class"] is None
 
 
-# R10 policy 1.6.0 canonical source, invariants and generated doc agree.
+# R10 policy 1.7.0 (1.6.0 recovery classes + AUTONOMY_FIRST) canonical
+# source, invariants and generated doc agree.
 def test_r10_policy_version_invariants_and_doc():
-    assert policy.ORCHESTRATION_POLICY_VERSION == "1.6.0"
+    assert policy.ORCHESTRATION_POLICY_VERSION == "1.7.0"
     text = policy.server_instructions()
     for phrase in policy.CRITICAL_INVARIANTS:
         assert phrase in text

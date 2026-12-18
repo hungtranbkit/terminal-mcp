@@ -23,7 +23,7 @@ Design commitments:
   so the doc cannot disagree with what a client actually receives. The doc
   adds rationale around it; it never paraphrases it.
 * **Concise on purpose.** These instructions occupy client context on every
-  connection. The budget is roughly 500-1200 words -- enough to state the
+  connection. The budget is roughly 500-1300 words -- enough to state the
   workflow and its invariants, not enough to become a manual. The manual is
   `docs/CHATGPT_ORCHESTRATION_POLICY.md`, which the instructions point at.
 * **Tool descriptions stay short.** The policy lives at server level exactly
@@ -37,7 +37,8 @@ Design commitments:
 
 from __future__ import annotations
 
-ORCHESTRATION_POLICY_VERSION = "1.6.0"
+ORCHESTRATION_POLICY_VERSION = "1.7.0"
+AUTONOMY_FIRST_VERSION = "1"
 
 #: Where the expanded, human-readable form lives, relative to the repo root.
 POLICY_DOC_PATH = "docs/CHATGPT_ORCHESTRATION_POLICY.md"
@@ -95,6 +96,16 @@ EXECUTION_FLOW = (
     "10) A task is not complete merely because a prompt was sent: confirm actual execution and verified results. 11) PRODUCTION DEPLOYMENT AND RELEASE REMAIN A SEPARATE, EXPLICIT USER APPROVAL STEP."
 )
 
+AUTONOMY_FIRST_POLICY = (
+    "AUTONOMY_FIRST v1. Within assigned objective, current authorization, project rules and safety limits, inspect evidence, choose an approach, execute, verify and report. "
+    "Routine implementation, test, review-coordination and release-preparation decisions are executor work; try distinct authorized remedies and continue independent work. "
+    "Before retry, reconcile durable task/session receipts: reuse the stable idempotency key only for known-unaccepted sends; reconcile ambiguous/accepted submits first. "
+    "A CANCELLED task with PERSISTED receipt and zero dispatches stays terminal: never resurrect, queue/replay, or reuse deleted session names/stale grants. "
+    "Fresh attempts need current authorization, a new identity and verified target/project-cwd/toolchain/capacity/permissions; alternate executors cannot expand scope. "
+    "Escalate new credentials/login/access, explicit consent, destructive/high-risk/out-of-scope authority or unclear business decisions with one owner action and safe option. "
+    "Never fake dispatch/RUNNING/PASS/DONE or auto-approve. Preserve independent review/CI; production deployment/release requires explicit production release authority."
+)
+
 PARALLELISM = (
     "PARALLELISM. Default to one primary Claude executor. Allow limited parallel work only for "
     "tasks that are demonstrably independent and low-coupling. Do not spawn many workers for "
@@ -103,9 +114,13 @@ PARALLELISM = (
 )
 
 FAILURE_RECOVERY = (
-    "FAILURE RECOVERY. Do not leave queued, idle or stale work behind. If a direct send fails, inspect the same session only when useful, repair the routine blocker, and retry the direct send without spawning duplicate sessions. "
-    "If a session is irrecoverably stale, preserve any unmerged work, close it and create one clean replacement session. If Terminal MCP itself restarts, recover from Git/worktree state and live session state; do not create durable queue work as a fallback. "
-    "Surface BLOCKED/NEEDS_HUMAN only for genuine credentials, authorization, destructive-action approval, or ambiguous unsafe states. "
+    # Rescoped from #144 onto policy 1.6.0: the bounded recovery text from
+    # #144 replaces the pre-1.6 prose, and the 1.6.0 recovery classes below
+    # are retained verbatim so neither change weakens the other.
+    "FAILURE RECOVERY. Use existing bounded, idempotent paths. On MCP restart recover durable receipts and Git/worktree state; never queue as fallback. "
+    "Reconcile with supervise_status/task_status; inspect list_nodes before choosing an alternate; use the existing authorized session/supervise path. "
+    "For stale sessions preserve worktree before safe close; a fresh session needs current authorization and a new identity. Hold only an owner-dependent action; continue safe independent work. "
+    "Never repeat an identical failed remedy or bypass gates. "
     "Every supervised failure carries one recovery class (supervise_status `recovery`). AI_RESOLVABLE: the server recovers it itself (observe backoff, Enter-only composer recovery) or, when NOTHING was sent, re-admits it once as a deduped successor task through the same admission gates; a PENDING re-admission records its reason and is not success. "
     "UNCERTAIN_EFFECT: input may have reached the agent, so read back and reconcile first and never replay or add a second writer. "
     "ADMIN_BLOCKED is only a demonstrated human decision outside agent authority and always states what, where and how; a timeout, disk pressure, a stale registry, context limits or a missing session are never ADMIN_BLOCKED by themselves."
@@ -127,7 +142,7 @@ _REFERENCE = (
 #: The exact string handed to `MCPServer(instructions=...)`, and therefore the
 #: exact string a ChatGPT client receives in its `initialize` response.
 SERVER_INSTRUCTIONS = "\n\n".join(
-    (TOOL_EFFICIENCY, ROLES, SESSION_PRECREATE_AUDIT, EXECUTION_FLOW, PARALLELISM, FAILURE_RECOVERY, EFFICIENCY, _REFERENCE)
+    (TOOL_EFFICIENCY, ROLES, SESSION_PRECREATE_AUDIT, EXECUTION_FLOW, AUTONOMY_FIRST_POLICY, PARALLELISM, FAILURE_RECOVERY, EFFICIENCY, _REFERENCE)
 )
 
 
@@ -161,6 +176,11 @@ CRITICAL_INVARIANTS: tuple[str, ...] = (
     "delete_session with confirm=true",
     "After direct send, avoid polling unless the user asks for a check",
     "PRODUCTION DEPLOYMENT AND RELEASE REMAIN A SEPARATE, EXPLICIT USER APPROVAL STEP",
+    "AUTONOMY_FIRST v1",
+    "CANCELLED task with PERSISTED receipt and zero dispatches stays terminal",
+    "Preserve independent review/CI",
+    "production release authority",
+    "On MCP restart recover durable receipts and Git/worktree state",
     # Session task label: new chats only keep the live monitor accurate if
     # they are told to title task assignments.
     # Policy 1.6.0 recovery classes (G1 self-healing).
@@ -200,7 +220,7 @@ Two consequences worth stating plainly:
   received at connect time; it picks up a changed policy when the connector
   reconnects (or in a new chat), not the moment the server restarts.
 * **It costs client context on every connection**, which is why the text is
-  deliberately held to roughly 500-1200 words. Detail belongs in this
+  deliberately held to roughly 500-1300 words. Detail belongs in this
   document, in `docs/CHATGPT_USAGE.md` (operational how-to) and in
   `docs/ORCHESTRATION_ARCHITECTURE.md` (what the runtime itself decides).
 
