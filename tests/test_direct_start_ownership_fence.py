@@ -230,11 +230,13 @@ def test_concurrent_same_key_starts_with_stale_reclaim_send_once(rig, monkeypatc
         # Exactly one send, and the stored receipt is the SENDER's own final
         # receipt. It is usually TASK_STARTED; when another caller's probe of
         # the same pane holds the reader, the sender cannot observe RUNNING and
-        # truthfully reports DIRECT_START_NOT_RUNNING ("do not resend").
+        # truthfully reports TASK_DISPATCHED / START_UNVERIFIED ("do not resend").
         assert len(controller.send_calls) == 1, controller.send_calls
         assert final.get("submission_id") == "sub-1" and "send" in final, final
         assert (final["status"] == "TASK_STARTED"
-                or final.get("error") == "DIRECT_START_NOT_RUNNING"), final
+                or (final["status"] == "TASK_DISPATCHED"
+                    and final.get("error") == "EXECUTION_UNVERIFIED"
+                    and final.get("dispatched") is True)), final
     assert cas["lost"] >= 1, cas   # the interleaving really happened and was fenced
     assert writes == []            # every keyed write is the atomic claim or a CAS
     if controller.send_calls:

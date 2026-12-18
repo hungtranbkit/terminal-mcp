@@ -57,12 +57,16 @@ def test_nonidle_codex_fails_without_input_or_queue(rig, state):
     assert controller.send_calls == []
 
 
-def test_acceptance_without_running_fails_bounded_without_resending(rig):
+def test_acceptance_without_running_is_dispatched_unverified_without_resending(rig):
     tools, _, controller = rig
     controller.statuses['codex'] = {'state': 'IDLE', 'agent_type': 'codex'}
     result = start(tools)
-    assert result['status'] == 'FAILED'
-    assert result['error'] == 'DIRECT_START_NOT_RUNNING'
+    # Submission was confirmed, so dispatched is True even though RUNNING
+    # was never observed inside the deadline (rescoped from #139).
+    assert result['status'] == 'TASK_DISPATCHED'
+    assert result['error'] == 'EXECUTION_UNVERIFIED'
+    assert result['dispatched'] is True
+    assert result['task_state'] == 'START_UNVERIFIED'
     assert result['submission_id'] == 'sub-1'
     assert len(controller.send_calls) == 1
     assert tools.monotonic() <= 1.01
@@ -470,3 +474,218 @@ def test_keyless_non_codex_start_leaves_no_idempotency_rows(rig, monkeypatch, tm
     rows = sqlite3.connect(tmp_path / 'audit.db').execute(
         "SELECT COUNT(*) FROM idempotent_sends WHERE idempotency_key LIKE 'codex-direct-start:%'").fetchone()[0]
     assert rows == 0
+
+
+# ---------------------------------------------------------------------------
+# Rescoped from #139 (owner-hint routing + ambiguous receipt truth).
+# Everything else in #139 already landed via #158/#164/#176.
+# ---------------------------------------------------------------------------
+
+def test_direct_start_uses_durable_active_owner_hint_and_live_guard(rig):
+    """A unique ACTIVE record routes bare Codex starts to its owner, then verifies live status."""
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    controller.ownership = SimpleNamespace(owners=lambda _session: [
+        SimpleNamespace(state="ACTIVE", node_id="hp-linux")])
+    controller.statuses.pop("codex")
+    controller.statuses["hp-linux/codex"] = [
+        {"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "hp-linux"},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True, "node_id": "hp-linux"},
+    ]
+
+    result = start(tools)
+
+    assert result["status"] == "TASK_STARTED"
+    assert controller.send_calls[0][0] == "hp-linux/codex"
+    assert controller.status_calls == 2
+
+
+def test_direct_start_does_not_guess_with_ambiguous_owners(rig):
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    controller.ownership = SimpleNamespace(owners=lambda _session: [
+        SimpleNamespace(state="ACTIVE", node_id="hp-linux"),
+        SimpleNamespace(state="ACTIVE", node_id="dell-linux"),
+    ])
+    controller.statuses["codex"] = {"error": "AMBIGUOUS_SESSION"}
+
+    result = start(tools)
+
+    assert result["error"] == "AMBIGUOUS_SESSION"
+    assert controller.send_calls == []
+
+
+def test_direct_start_rejects_stale_positive_owner_without_sending(rig):
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    controller.ownership = SimpleNamespace(owners=lambda _session: [
+        SimpleNamespace(state="ACTIVE", node_id="hp-linux")])
+    controller.statuses["hp-linux/codex"] = {"error": "SESSION_NOT_FOUND"}
+
+    result = start(tools)
+
+    assert result["error"] == "SESSION_NOT_FOUND"
+    assert controller.send_calls == []
+
+
+def test_direct_start_preserves_explicit_qualified_target(rig):
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    controller.ownership = SimpleNamespace(owners=lambda _session: [
+        SimpleNamespace(state="ACTIVE", node_id="dell-linux")])
+    controller.statuses["hp-linux/codex"] = [
+        {"state": "IDLE", "agent_type": "codex", "exists": True},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True},
+    ]
+
+    result = tools.turn(action="start", target="hp-linux/codex", text="inert task",
+                        request_key="explicit-qualified", timeout=1)
+
+    assert result["status"] == "TASK_STARTED"
+    assert controller.send_calls[0][0] == "hp-linux/codex"
+
+
+def test_direct_start_owner_lookup_failure_falls_back_to_safe_resolution(rig):
+    from types import SimpleNamespace
+
+    tools, _, controller = rig
+    def fail_lookup(_session):
+        raise RuntimeError("ownership unavailable")
+    controller.ownership = SimpleNamespace(owners=fail_lookup)
+
+    result = start(tools)
+
+    assert result["status"] == "TASK_STARTED"
+    assert controller.send_calls[0][0] == "codex"
+
+
+def test_real_active_owner_avoids_slow_bare_fleet_resolution(tmp_path, rig):
+    import time
+    from terminal_mcp.session_ownership import SessionOwnershipStore
+
+    tools, _, controller = rig
+    ownership = SessionOwnershipStore(tmp_path / "ownership.db")
+    ownership.record_created("codex", "hp-linux", instance_id=None, created_epoch=None)
+    controller.ownership = ownership
+    controller.statuses.pop("codex")
+    controller.statuses["hp-linux/codex"] = [
+        {"state": "IDLE", "agent_type": "codex", "exists": True},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True},
+    ]
+    original = controller.terminal_status_bounded
+    def slow_bare_resolution(session, timeout_seconds):
+        if session == "codex":
+            time.sleep(2.1)
+            return {"error": "STATUS_PROBE_TIMEOUT"}
+        return original(session, timeout_seconds)
+    controller.terminal_status_bounded = slow_bare_resolution
+
+    started = time.monotonic()
+    result = start(tools)
+
+    assert result["status"] == "TASK_STARTED"
+    assert time.monotonic() - started < 1
+    assert controller.send_calls[0][0] == "hp-linux/codex"
+
+
+def test_slow_send_exhausts_overall_deadline_as_ambiguous_without_replay(rig, monkeypatch):
+    import threading
+
+    tools, _, controller = rig
+    controller.statuses['codex'] = {'state': 'IDLE', 'agent_type': 'codex', 'exists': True}
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    sends = []
+
+    def slow_send(_target, _text, *, timeout, idempotency_key, require_idle):
+        sends.append((timeout, idempotency_key, require_idle))
+        entered.set()
+        assert release.wait(2)
+        try:
+            return {'status': 'SUBMIT_CONFIRMED', 'submission_id': 'sub-late',
+                    'evidence': {'delivery_state': 'SUBMIT_CONFIRMED'}}
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(tools, 'send_task', slow_send)
+    first = tools.turn(action='start', target='codex', text='inert task', timeout=.05,
+                       request_key='slow-send')
+    assert entered.is_set()
+    assert first['status'] == 'TASK_SUBMIT_UNCERTAIN'
+    assert first['dispatch_state'] == 'AMBIGUOUS'
+    assert first['dispatched'] is None
+    release.set()
+    assert finished.wait(1)
+    replay = tools.turn(action='start', target='codex', text='inert task', timeout=.05,
+                        request_key='slow-send')
+    assert replay == first
+    assert len(sends) == 1
+
+
+def test_confirmed_send_timeout_is_truthfully_dispatched_and_same_key_is_not_replayed(rig, monkeypatch):
+    tools, terminal, controller = rig
+    clock = [0.0]
+    tools.monotonic = lambda: clock[0]
+    tools.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    controller.statuses['codex'] = {'state': 'IDLE', 'agent_type': 'codex', 'exists': True}
+    sends = []
+    probes = []
+
+    def bounded_read(_key, read, seconds, **_kwargs):
+        probes.append(seconds)
+        if len(probes) == 1:
+            clock[0] += 0.1
+            return read()
+        clock[0] = 2.0
+        return {'error': 'STATUS_PROBE_TIMEOUT'}
+
+    monkeypatch.setattr(tools, '_bounded_read', bounded_read)
+
+    def confirmed_send(_target, _text, *, timeout, idempotency_key, require_idle):
+        sends.append((timeout, idempotency_key, require_idle))
+        clock[0] += 0.1
+        return {'status': 'SUBMIT_CONFIRMED', 'submission_id': 'sub-confirmed',
+                'evidence': {'delivery_state': 'SUBMIT_CONFIRMED'}}
+
+    monkeypatch.setattr(tools, 'send_task', confirmed_send)
+    first = tools.turn(action='start', target='codex', text='inert task', timeout=2,
+                       request_key='post-send-timeout')
+    assert first['status'] == 'TASK_DISPATCHED'
+    assert first['error'] == 'EXECUTION_UNVERIFIED'
+    assert first['dispatched'] is True
+    assert first['task_state'] == 'START_UNVERIFIED'
+    assert first['delivery_state'] == 'SUBMIT_CONFIRMED'
+    assert first['submission_id'] == 'sub-confirmed'
+
+    replay = tools.turn(action='start', target='codex', text='inert task', timeout=2,
+                        request_key='post-send-timeout')
+    assert replay == first
+    assert len(sends) == 1
+    assert len(probes) == 2
+
+
+def test_post_submit_verification_exception_keeps_confirmed_start_unverified(rig, monkeypatch):
+    tools, _, controller = rig
+    calls = []
+
+    def read(_key, operation, _seconds, **_kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return operation()
+        raise RuntimeError("verification transport failed after confirmed send")
+
+    monkeypatch.setattr(tools, "_bounded_read", read)
+    result = start(tools)
+
+    assert result["status"] == "TASK_DISPATCHED"
+    assert result["dispatched"] is True
+    assert result["delivery_state"] == "SUBMIT_CONFIRMED"
+    assert result["task_state"] == "START_UNVERIFIED"
+    assert result["execution_state"] == "UNVERIFIED"
+    assert result["error"] == "EXECUTION_UNVERIFIED"
+    assert len(controller.send_calls) == 1
