@@ -568,6 +568,44 @@ class CompactTerminalTools:
         except FutureTimeout:
             return {"error": "STATUS_PROBE_TIMEOUT"}
 
+    def _fence_key(self, target: str) -> str | None:
+        """Canonical per-pane fence key for any target spelling.
+
+        Resolves through `_resolve` so `binding:alias` and a bare binding
+        name map to the binding's session, `session:name` maps to `name`,
+        and whitespace/prefix variants collapse. Falls back to lexical
+        normalization if resolution itself fails -- over-fencing is safe,
+        under-fencing is the bug."""
+        if not isinstance(target, str) or not target.strip():
+            return None
+        name = target.strip()
+        try:
+            kind, value = self._resolve(name)
+        except Exception:  # noqa: BLE001 -- fence must never break dispatch
+            kind, value = None, name
+        if kind is not None:
+            name = str(value).strip()
+            if kind == "binding":
+                try:
+                    bound = self.terminal.terminal_get_binding(name)
+                except Exception:  # noqa: BLE001
+                    bound = None
+                if isinstance(bound, dict) and isinstance(bound.get("session"), str) \
+                        and bound["session"].strip():
+                    name = bound["session"].strip()
+        # Lexical cleanup for spellings _resolve leaves nested/unstripped
+        # (e.g. "binding: codex", "session: node/codex").
+        changed = True
+        while changed:
+            changed = False
+            name = name.strip()
+            for prefix in ("binding:", "session:"):
+                if name.startswith(prefix):
+                    name = name.removeprefix(prefix).strip()
+                    changed = True
+        name = name.rsplit("/", 1)[-1].strip()
+        return name or None
+
     def _bounded_dispatch(self, key: str, dispatch: Callable[[], dict[str, Any]],
                           seconds: float, *, target: str | None = None,
                           deadline: float | None = None,
@@ -595,11 +633,15 @@ class CompactTerminalTools:
         """
         if seconds <= 0:
             return {"_dispatch_state": "NOT_STARTED", "error": "DIRECT_START_DEADLINE_EXCEEDED"}
-        # Bare name: `node/name` and bare `name` are the same pane risk.
-        # Same name on two nodes over-fences while a dispatch is in flight;
+        # Canonical fence key: every spelling of the same pane must fence
+        # together -- bare `name`, `node/name`, `session:name`,
+        # `binding:alias` (and a bare binding name), with stray
+        # whitespace. Keying on the raw spelling let `binding:alias`
+        # type concurrently with `name` into the same pane. Same bare
+        # name on two nodes over-fences while a dispatch is in flight;
         # that fails closed (retryable) rather than typing into the wrong
         # session, which is the safe direction for a name collision.
-        fence = target.rsplit("/", 1)[-1] if target else None
+        fence = self._fence_key(target) if target else None
         with self._dispatch_lock:
             self._dispatches = {k: f for k, f in self._dispatches.items() if not f.done()}
             self._dispatch_targets = {k: f for k, f in self._dispatch_targets.items()
@@ -1848,20 +1890,56 @@ class CompactTerminalTools:
         # target, and SEND is never reclaimed by another call.
         send_attempted = {"value": False}
 
+        def truthful_prior(prior: dict[str, Any]) -> bool:
+            """A stored receipt that proves what happened; a racing
+            UNCERTAIN/pending write must never clobber it."""
+            return (prior.get("status") in ("TASK_DISPATCHED", "TASK_STARTED")
+                    or (prior.get("status") == "FAILED"
+                        and prior.get("retryable") is True
+                        and prior.get("input_sent") is False))
+
         def finish(result: dict[str, Any]) -> dict[str, Any]:
             if not persist_preflight:  # keyless start: the key is unique to this call
-                if result.get("status") == "TASK_SUBMIT_UNCERTAIN":
-                    # A late dispatch may already have truthfully updated
-                    # the stored receipt; never overwrite it with UNCERTAIN.
+                if audit is None:
+                    return result
+                # CAS, never unconditional store: at the deadline the
+                # late-dispatch updater races this write, and a blind
+                # store clobbered its truthful receipt with UNCERTAIN
+                # (check-then-store was still a race). First write (the
+                # SEND pending record) has nothing to swap from; every
+                # later write swaps from the record this call holds, and
+                # a lost swap re-reads: a truthful prior wins, an
+                # eligible prior is retried from (bounded).
+                for _attempt in range(8):
+                    if held["record"] is None:
+                        audit.store_idempotent_result(cache_key, record(result))
+                        held["record"] = record(result)
+                        return result
+                    try:
+                        swapped = audit.reclaim_idempotent_result(
+                            cache_key, held["record"], record(result))
+                    except Exception:  # noqa: BLE001
+                        swapped = False
+                    if swapped:
+                        held["record"] = record(result)
+                        return result
                     try:
                         saved = audit.get_idempotent_result(cache_key)
                     except Exception:  # noqa: BLE001
-                        saved = None
-                    prior = (saved or {}).get("result") or {}
-                    if ((saved or {}).get("request_digest") == digest
-                            and prior.get("status") in ("TASK_DISPATCHED", "TASK_STARTED")):
+                        return result
+                    if not saved or saved.get("request_digest") != digest:
+                        return result
+                    prior = saved.get("result") or {}
+                    stronger = (result.get("status") == "TASK_STARTED"
+                                and prior.get("status") == "TASK_DISPATCHED")
+                    if truthful_prior(prior) and not stronger:
+                        held["record"] = saved
                         return prior
-                audit.store_idempotent_result(cache_key, record(result))
+                    if (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
+                            or prior.get("phase") == "SEND" or stronger):
+                        held["record"] = saved
+                        continue
+                    return prior or result
                 return result
             if owned_write(result):
                 return result
@@ -2103,20 +2181,33 @@ class CompactTerminalTools:
                                                "or use action=supervise for a durable task_id.")}
                 else:
                     return
-                try:
-                    saved = audit.get_idempotent_result(cache_key)
-                except Exception:  # noqa: BLE001 -- leave UNCERTAIN standing
-                    return
-                if not saved or saved.get("request_digest") != digest:
-                    return
-                prior = saved.get("result") or {}
-                if not (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
-                        or prior.get("phase") == "SEND"):
-                    return
-                try:
-                    audit.reclaim_idempotent_result(cache_key, saved, record(updated))
-                except Exception:  # noqa: BLE001 -- leave UNCERTAIN standing
-                    pass
+                # Bounded CAS retry: at the deadline the caller's own
+                # UNCERTAIN write races this update -- a one-shot swap
+                # from the SEND-pending record lost that race and left
+                # TASK_SUBMIT_UNCERTAIN standing forever even though the
+                # outcome was proven. Re-read and swap again from the
+                # fresh record while it is still this request's SEND /
+                # UNCERTAIN receipt; a truthful receipt already stored
+                # (by either writer) ends the loop.
+                for _attempt in range(8):
+                    try:
+                        saved = audit.get_idempotent_result(cache_key)
+                    except Exception:  # noqa: BLE001 -- leave UNCERTAIN standing
+                        return
+                    if not saved or saved.get("request_digest") != digest:
+                        return
+                    prior = saved.get("result") or {}
+                    if truthful_prior(prior):
+                        return
+                    if not (prior.get("status") == "TASK_SUBMIT_UNCERTAIN"
+                            or prior.get("phase") == "SEND"):
+                        return
+                    try:
+                        if audit.reclaim_idempotent_result(
+                                cache_key, saved, record(updated)):
+                            return
+                    except Exception:  # noqa: BLE001 -- retry bounded, then leave UNCERTAIN
+                        continue
 
             sent = self._bounded_dispatch(
                 cache_key,

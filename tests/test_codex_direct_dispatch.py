@@ -978,3 +978,146 @@ def test_per_target_fence_blocks_second_key_until_late_dispatch_lands(rig, monke
     assert retry_second['status'] == 'TASK_STARTED', retry_second
     assert retry_second['submission_id'] == 'sub-second'
     assert len(sends) == 2
+
+
+def test_fence_key_canonicalizes_target_spellings(rig):
+    """binding:/session:/bare/whitespace/node-qualified spellings of the
+    same pane share one fence key; a binding alias resolves to its
+    session, so it cannot bypass the fence under a different name."""
+    tools, terminal, _ = rig
+    terminal.bindings['alias'] = 'codex'
+    for spelling in ('codex', ' codex ', 'node/codex', 'session:codex',
+                     ' session: codex ', 'binding:alias', ' binding: alias ',
+                     'alias'):
+        assert tools._fence_key(spelling) == 'codex', spelling
+
+
+def test_fence_blocks_alias_spellings_concurrently(rig):
+    """While one dispatch is in flight, every alias spelling of the same
+    pane is TARGET_FENCED and types nothing."""
+    import threading
+
+    tools, terminal, _ = rig
+    terminal.bindings['alias'] = 'codex'
+    entered = threading.Event()
+    release = threading.Event()
+    typed = []
+
+    def slow():
+        entered.set()
+        assert release.wait(5)
+        return {'status': 'SUBMIT_CONFIRMED'}
+
+    first = tools._bounded_dispatch('alias-first', slow, 0.05,
+                                    target='binding:alias')
+    assert entered.is_set()
+    assert first['_dispatch_state'] == 'AMBIGUOUS'
+    for spelling in ('codex', ' session:codex ', 'node/codex', 'alias'):
+        blocked = tools._bounded_dispatch(
+            f'alias-{spelling}', lambda: typed.append(spelling) or {}, 0.05,
+            target=spelling)
+        assert blocked['_dispatch_state'] == 'TARGET_FENCED', spelling
+    assert typed == []
+    release.set()
+
+
+def test_late_receipt_cas_retries_when_uncertain_write_wins_race(rig, monkeypatch):
+    """Interleaving: late updater reads SEND-pending, caller's UNCERTAIN
+    write lands first, one-shot CAS fails. Bounded re-read+CAS must
+    still land the proven outcome instead of sticking UNCERTAIN."""
+    import threading
+    import time
+
+    tools, terminal, controller = rig
+    controller.statuses['codex'] = {'state': 'IDLE', 'agent_type': 'codex',
+                                    'exists': True}
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_send(_target, _text, *, timeout, idempotency_key, require_idle):
+        entered.set()
+        assert release.wait(5)
+        return {'status': 'SUBMIT_CONFIRMED', 'submission_id': 'sub-race'}
+
+    monkeypatch.setattr(tools, 'send_task', slow_send)
+    audit = terminal.audit
+    original_reclaim = audit.reclaim_idempotent_result
+    raced = {'done': False}
+
+    def racing_reclaim(key, expected, replacement):
+        result = replacement.get('result') or {}
+        if result.get('late_dispatch_confirmed') and not raced['done']:
+            raced['done'] = True
+            # Caller wins the race: UNCERTAIN lands between the late
+            # updater's read and its CAS, so this swap must fail.
+            uncertain = {'request_digest': replacement['request_digest'],
+                         'result': {**result, 'status': 'TASK_SUBMIT_UNCERTAIN',
+                                    'dispatched': None, 'input_sent': None}}
+            audit.store_idempotent_result(key, uncertain)
+            return False
+        return original_reclaim(key, expected, replacement)
+
+    monkeypatch.setattr(audit, 'reclaim_idempotent_result', racing_reclaim)
+    first = tools.turn(action='start', target='codex', text='race',
+                       timeout=.05, request_key='race-key')
+    assert entered.is_set()
+    assert first['status'] == 'TASK_SUBMIT_UNCERTAIN'
+    release.set()
+    replay = None
+    for _ in range(200):
+        replay = tools.turn(action='start', target='codex', text='race',
+                            timeout=.05, request_key='race-key')
+        if replay['status'] == 'TASK_DISPATCHED':
+            break
+        time.sleep(.01)
+    assert raced['done']
+    assert replay['status'] == 'TASK_DISPATCHED', replay
+    assert replay['submission_id'] == 'sub-race'
+
+
+def test_keyless_finish_cas_never_clobbers_late_truthful_receipt(rig, monkeypatch):
+    """Keyless interleaving: the late updater's truthful receipt lands
+    just before the caller's UNCERTAIN write. CAS (not unconditional
+    store) must lose, return the truthful prior, and leave it stored."""
+    import threading
+
+    tools, terminal, controller = rig
+    controller.statuses['codex'] = {'state': 'IDLE', 'agent_type': 'codex',
+                                    'exists': True}
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_send(_target, _text, *, timeout, idempotency_key, require_idle):
+        entered.set()
+        assert release.wait(5)
+        return {'status': 'SUBMIT_CONFIRMED', 'submission_id': 'sub-keyless'}
+
+    monkeypatch.setattr(tools, 'send_task', slow_send)
+    audit = terminal.audit
+    original_reclaim = audit.reclaim_idempotent_result
+    raced = {'done': False, 'key': None}
+
+    def racing_reclaim(key, expected, replacement):
+        result = replacement.get('result') or {}
+        if result.get('status') == 'TASK_SUBMIT_UNCERTAIN' and not raced['done']:
+            raced['done'] = True
+            raced['key'] = key
+            truthful = {'request_digest': replacement['request_digest'],
+                        'result': {**result, 'status': 'TASK_DISPATCHED',
+                                   'dispatched': True, 'input_sent': True,
+                                   'submission_id': 'sub-keyless',
+                                   'late_dispatch_confirmed': True}}
+            audit.store_idempotent_result(key, truthful)
+            return False
+        return original_reclaim(key, expected, replacement)
+
+    monkeypatch.setattr(audit, 'reclaim_idempotent_result', racing_reclaim)
+    result = tools.turn(action='start', target='codex', text='keyless race',
+                        timeout=.05)
+    assert entered.is_set()
+    assert raced['done']
+    assert result['status'] == 'TASK_DISPATCHED', result
+    assert result['submission_id'] == 'sub-keyless'
+    stored = audit.get_idempotent_result(raced['key'])
+    assert stored['result']['status'] == 'TASK_DISPATCHED'
+    release.set()
