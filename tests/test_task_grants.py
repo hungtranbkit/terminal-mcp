@@ -37,7 +37,7 @@ def repo(tmp_path):
 
 class Clock:
     def __init__(self):
-        self.now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        self.now = datetime.now(timezone.utc)  # hook store uses real clock; fixed date expires grants
 
     def __call__(self):
         return self.now
