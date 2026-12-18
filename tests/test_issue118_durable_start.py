@@ -15,14 +15,18 @@ or sending, and a node-side guard refusal is terminal -- never a later resend.
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 
 from terminal_mcp.audit import AuditStore
 from terminal_mcp.compact_tools import make_direct_task_supervisor
 from terminal_mcp.direct_task import DirectTaskStore
 from tests.test_compact_tools import service
 
-IDLE = {"state": "IDLE", "agent_type": "codex", "exists": True}
-RUNNING = {"state": "RUNNING", "agent_type": "codex", "exists": True}
+# Production status carries the routed node_id; build() supplies a registry
+# row with explicit positive capacity so these tests exercise durable-start
+# behavior beyond first-dispatch disk admission.
+IDLE = {"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "macbook"}
+RUNNING = {"state": "RUNNING", "agent_type": "codex", "exists": True, "node_id": "macbook"}
 
 
 class Clock:
@@ -42,6 +46,9 @@ def build(tmp_path, store_name="direct.db"):
     clock = Clock()
     tools.monotonic = clock
     tools.sleep = clock.sleep
+    controller.registry = SimpleNamespace(get=lambda node_id: SimpleNamespace(
+        status="online", disk_used_bytes=82_662_125_568,
+        disk_free_bytes=382_528_630_784) if node_id else None)
     tools.handlers["legacy_task_by_request_key"] = lambda key: None
     tools.handlers["enqueue_task"] = lambda *a, **kw: pytest.fail("start must never enqueue")
     tools.direct_tasks = make_direct_task_supervisor(
@@ -274,10 +281,21 @@ def test_real_tmux_codex_durable_start_done_and_replay(tmp_path, tmux_session_fa
     from tests.test_codex_paste_settle import submit_service
 
     monkeypatch.setenv("TERMINAL_MCP_ENABLE_QUEUE", "0")
+    import shutil
+    usage = shutil.disk_usage(tmp_path)
+    if usage.free < 20 * 1024 ** 3 or usage.used * 100 >= 90 * (usage.used + usage.free):
+        pytest.skip(f"BLOCKED_ENVIRONMENT: real disposable tmux target capacity is {usage.free} bytes free")
     fixture = Path(__file__).parent / "fixtures" / "codex_marker_agent.py"
     command = f"exec -a codex python3 -u {shlex.quote(str(fixture))}"
     session = tmux_session_factory("test-durable-start", f"bash -c {shlex.quote(command)}")
     terminal = submit_service(tmp_path, TmuxClient())
+    node = SimpleNamespace(status="online", disk_used_bytes=usage.used,
+                           disk_free_bytes=usage.free)
+    monkeypatch.setattr(terminal, "registry",
+                        SimpleNamespace(get=lambda _: node), raising=False)
+    original_status = terminal.terminal_status
+    monkeypatch.setattr(terminal, "terminal_status", lambda target: {
+        **original_status(target), "node_id": "disposable-local"})
 
     def tools_for_process():
         tools = CompactTerminalTools(terminal, terminal)
@@ -357,3 +375,16 @@ def test_direct_task_status_is_read_only(rig, monkeypatch, state):
     assert result["result"]["error"] == "UNKNOWN_TASK_ID"
     assert supervisor.store.get(tid) == before
     assert controller.send_calls == sends
+
+
+def test_supervised_start_blocks_on_disk_capacity_without_sending(rig):
+    tools, controller, _ = rig
+    controller.registry = SimpleNamespace(get=lambda _: SimpleNamespace(
+        status="online", disk_used_bytes=225617035264,
+        disk_free_bytes=11411779584))
+    result = start(tools)
+    assert result["status"] == "BLOCKED"
+    assert result["dispatched"] is False
+    assert result["task"]["wait_reason"] == "DISK_CAPACITY_BLOCKED"
+    assert result["task"]["dispatches"] == 0
+    assert controller.send_calls == []

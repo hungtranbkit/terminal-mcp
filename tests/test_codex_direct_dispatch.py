@@ -1,6 +1,7 @@
 """Idle Codex starts directly even when legacy queue submission is enabled."""
 
 import pytest
+from types import SimpleNamespace
 
 from terminal_mcp.audit import AuditStore
 from tests.test_compact_tools import service
@@ -11,6 +12,16 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setenv("TERMINAL_MCP_ENABLE_QUEUE", "1")
     tools, terminal, controller = service(tmp_path / 'journal.db')
     terminal.audit = AuditStore(tmp_path / 'audit.db')
+    # Production status carries the routed node_id and the controller a
+    # registry row for it; supply explicit positive capacity so these tests
+    # exercise direct-start behavior beyond disk admission. Negative and
+    # unknown-capacity cases override the registry/status below.
+    original_status = controller.terminal_status
+    monkeypatch.setattr(controller, 'terminal_status', lambda target: {
+        'node_id': 'macbook', **original_status(target)})
+    controller.registry = SimpleNamespace(get=lambda node_id: SimpleNamespace(
+        status='online', disk_used_bytes=82_662_125_568,
+        disk_free_bytes=382_528_630_784) if node_id else None)
     clock = [0.0]
     tools.monotonic = lambda: clock[0]
     tools.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
@@ -204,6 +215,11 @@ def test_real_disposable_tmux_direct_start_and_replay(tmp_path, tmux_session_fac
     from terminal_mcp.tmux import TmuxClient
     from tests.test_codex_paste_settle import PROMPT, submit_service
 
+    import shutil
+    usage = shutil.disk_usage(tmp_path)
+    if usage.free < 20 * 1024 ** 3 or usage.used * 100 >= 90 * (usage.used + usage.free):
+        pytest.skip(f"BLOCKED_ENVIRONMENT: real disposable tmux target capacity is {usage.free} bytes free")
+
     fixture = Path(__file__).parent / 'fixtures' / 'codex_bracketed_paste.py'
     command = f'exec -a codex python3 -u {shlex.quote(str(fixture))}'
     session = tmux_session_factory('test-direct-start', f'bash -c {shlex.quote(command)}')
@@ -212,6 +228,13 @@ def test_real_disposable_tmux_direct_start_and_replay(tmp_path, tmux_session_fac
     while 'codex fixture' not in '\n'.join(terminal.tmux.capture_lines(session, 30)):
         assert time.monotonic() < limit
         time.sleep(.02)
+    node = SimpleNamespace(status='online', disk_used_bytes=usage.used,
+                           disk_free_bytes=usage.free)
+    monkeypatch.setattr(terminal, 'registry',
+                        SimpleNamespace(get=lambda _: node), raising=False)
+    original_status = terminal.terminal_status
+    monkeypatch.setattr(terminal, 'terminal_status', lambda target: {
+        **original_status(target), 'node_id': 'disposable-local'})
     tools = CompactTerminalTools(terminal, terminal)
     tools.handlers['enqueue_task'] = lambda *a, **kw: pytest.fail('must not enqueue')
     result = tools.turn(action='start', target=session, text=PROMPT, request_key='live-once', timeout=2)
@@ -270,7 +293,7 @@ def test_cold_bare_name_preflight_slower_than_two_seconds_still_starts(rig, monk
     tools, _, controller = rig
     _real_clock(tools)
     seen = []
-    replies = iter([{'state': 'IDLE', 'agent_type': 'codex', 'exists': True}])
+    replies = iter([{'state': 'IDLE', 'agent_type': 'codex', 'exists': True, 'node_id': 'macbook'}])
     def slow_then_running(session, timeout_seconds):
         seen.append(timeout_seconds)
         first = next(replies, None)
@@ -331,7 +354,7 @@ def test_retry_with_same_key_after_preflight_failure_starts_exactly_once(rig, mo
         if not healthy[0]:
             time.sleep(timeout_seconds)
             return {'error': 'STATUS_PROBE_TIMEOUT'}
-        return {'state': 'RUNNING' if controller.send_calls else 'IDLE', 'agent_type': 'codex', 'exists': True}
+        return {'state': 'RUNNING' if controller.send_calls else 'IDLE', 'agent_type': 'codex', 'exists': True, 'node_id': 'macbook'}
     monkeypatch.setattr(controller, 'terminal_status_bounded', flaky)
 
     first = tools.turn(action='start', target='codex', text='inert', timeout=1, request_key='r1')
@@ -359,8 +382,8 @@ def test_inspect_idle_but_first_wait_expires_same_request_still_starts(rig, monk
         reads.append(timeout_seconds)
         if len(reads) == 1:
             time.sleep(0.7)  # cold bare-name resolution: longer than one wait slice
-            return {'state': 'IDLE', 'agent_type': 'codex', 'exists': True}
-        return {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True}
+            return {'state': 'IDLE', 'agent_type': 'codex', 'exists': True, 'node_id': 'macbook'}
+        return {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True, 'node_id': 'macbook'}
     monkeypatch.setattr(controller, 'terminal_status_bounded', cold_then_warm)
     assert tools.turn(action='inspect', target='codex').get('error') is None  # inspect path works
     reads.clear()
@@ -390,8 +413,8 @@ def test_preflight_record_is_durable_before_the_first_probe(rig, monkeypatch):
 def test_transient_node_unreachable_is_retried_inside_the_request(rig, monkeypatch):
     tools, _, controller = rig
     replies = iter([{'error': 'NODE_UNREACHABLE'},
-                    {'state': 'IDLE', 'agent_type': 'codex', 'exists': True},
-                    {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True}])
+                    {'state': 'IDLE', 'agent_type': 'codex', 'exists': True, 'node_id': 'macbook'},
+                    {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True, 'node_id': 'macbook'}])
     monkeypatch.setattr(controller, 'terminal_status_bounded', lambda s, t: next(replies))
     result = tools.turn(action='start', target='codex', text='inert', timeout=4, request_key='blip')
     assert result['status'] == 'TASK_STARTED', result
@@ -554,8 +577,8 @@ def test_direct_start_preserves_explicit_qualified_target(rig):
     controller.ownership = SimpleNamespace(owners=lambda _session: [
         owner_row("dell-linux")])
     controller.statuses["hp-linux/codex"] = [
-        {"state": "IDLE", "agent_type": "codex", "exists": True},
-        {"state": "RUNNING", "agent_type": "codex", "exists": True},
+        {"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "hp-linux"},
+        {"state": "RUNNING", "agent_type": "codex", "exists": True, "node_id": "hp-linux"},
     ]
 
     result = tools.turn(action="start", target="hp-linux/codex", text="inert task",
@@ -1121,3 +1144,44 @@ def test_keyless_finish_cas_never_clobbers_late_truthful_receipt(rig, monkeypatc
     stored = audit.get_idempotent_result(raced['key'])
     assert stored['result']['status'] == 'TASK_DISPATCHED'
     release.set()
+
+
+@pytest.mark.parametrize("used,available", [
+    (225617035264, 11411779584),  # HP, df at #137 time
+    (99353378816, 18583187456),   # M910 root, after migration
+    (44770668544, 13670539264),   # NEC
+    (None, None),
+])
+def test_direct_start_blocks_insufficient_or_unknown_capacity(rig, used, available):
+    tools, _, controller = rig
+    controller.registry = SimpleNamespace(get=lambda _: SimpleNamespace(
+        status='online', disk_used_bytes=used, disk_free_bytes=available))
+    result = start(tools)
+    assert result['error'] == 'DISK_CAPACITY_BLOCKED'
+    assert result['dispatched'] is False
+    assert result['input_sent'] is False
+    assert controller.send_calls == []
+    # Nothing was sent, so the receipt is reclaimable: retrying while still
+    # blocked sends nothing, and the same key succeeds once capacity is back.
+    controller.statuses['codex'] = [
+        {'state': 'IDLE', 'agent_type': 'codex', 'exists': True},
+        {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True},
+    ]
+    assert start(tools)['error'] == 'DISK_CAPACITY_BLOCKED'
+    assert controller.send_calls == []
+    controller.registry = SimpleNamespace(get=lambda _: SimpleNamespace(
+        status='online', disk_used_bytes=82_662_125_568,
+        disk_free_bytes=382_528_630_784))
+    controller.statuses['codex'] = [
+        {'state': 'IDLE', 'agent_type': 'codex', 'exists': True},
+        {'state': 'RUNNING', 'agent_type': 'codex', 'exists': True},
+    ]
+    assert start(tools)['status'] == 'TASK_STARTED'
+    assert len(controller.send_calls) == 1
+
+
+def test_direct_start_blocks_missing_target_identity(rig):
+    tools, _, controller = rig
+    controller.statuses['codex'] = {'state': 'IDLE', 'agent_type': 'codex', 'node_id': None}
+    assert start(tools)['error'] == 'DISK_CAPACITY_BLOCKED'
+    assert controller.send_calls == []

@@ -695,6 +695,7 @@ class DirectTaskSupervisor:
                  send_guarded: Callable[[str, str, str], dict] | None = None,
                  admit: Callable[[dict[str, Any]], dict] | None = None,
                  repo_probe: Callable[[str, str], dict | None] | None = None,
+                 admit_first_dispatch: Callable[[str, dict], str | None] | None = None,
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
@@ -707,6 +708,7 @@ class DirectTaskSupervisor:
         self._send_guarded = send_guarded
         self._admit = admit
         self._repo_probe = repo_probe
+        self._admit_first_dispatch = admit_first_dispatch
         self.clock = clock
         self.settle_seconds = float(settle_seconds)
         self.accept_wait_seconds = float(accept_wait_seconds)
@@ -1355,6 +1357,24 @@ class DirectTaskSupervisor:
             # text into a working agent.
             return self.store.update(task["task_id"], **base, state="DISPATCHING",
                                      wait_reason="TARGET_BUSY", idle_since=None)
+        # Disk gate: only a task that has never dispatched (dispatches==0,
+        # no sent receipt -- see _tick_task) reaches _first_dispatch, so
+        # accepted work, continuations and stuck-composer recovery are never
+        # gated. A recovery successor also passes here: it was admitted
+        # through disk-gated session creation, and this rechecks CURRENT
+        # capacity before its first send rather than exempting it on a
+        # caller-forgeable idempotency-key prefix. Structured recovery
+        # shells are exempt inside the admission callable (#136).
+        if self._admit_first_dispatch is not None:
+            try:
+                disk_reason = self._admit_first_dispatch(task["target"], observed)
+            except Exception:  # noqa: BLE001 -- unknown capacity never admits
+                disk_reason = "capacity admission unavailable"
+            if disk_reason is not None:
+                return self.store.update(task["task_id"], **base, state="BLOCKED",
+                                         completed_at=now,
+                                         wait_reason="DISK_CAPACITY_BLOCKED",
+                                         reason=_clip(disk_reason), idle_since=None)
         task = self.store.update(task["task_id"], **base, wait_reason=None)
         return self._dispatch(task, now)
 
