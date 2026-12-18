@@ -19,11 +19,19 @@ import pytest
 from starlette.testclient import TestClient
 
 from terminal_mcp.config import (
-    AppConfig, InputPolicyConfig, PermissionsConfig, SessionKnowledgeConfig, SessionLifecycleConfig,
+    AppConfig,
+    InputPolicyConfig,
+    PermissionsConfig,
+    SessionKnowledgeConfig,
+    SessionLifecycleConfig,
 )
 from terminal_mcp.core import TerminalService
-from terminal_mcp.node_agent import AGENT_GENERATION, _heartbeat_loop, build_node_agent, watch_for_shutdown
-
+from terminal_mcp.node_agent import (
+    AGENT_GENERATION,
+    _heartbeat_loop,
+    build_node_agent,
+    watch_for_shutdown,
+)
 from tests.conftest import tmux_cmd
 
 TOKEN = "test-node-token-abc123"
@@ -79,6 +87,31 @@ def test_health_needs_no_auth(agent_client):
     response = agent_client.get("/v1/health")
     assert response.status_code == 200
     assert response.json()["node_id"] == "test-node"
+
+
+def test_guarded_send_route_forces_idle_check_and_forwards_receipt(agent_client, monkeypatch):
+    calls = []
+    monkeypatch.setattr(agent_client.terminal, "terminal_send_text",
+                        lambda *a, **kw: calls.append((a, kw)) or {"sent": True})
+    response = agent_client.post("/v1/sessions/agent-guarded/send-guarded", headers=_auth(), json={
+        "text": "inert", "press_enter": True, "idempotency_key": "once", "require_idle": False,
+    })
+    assert response.status_code == 200
+    assert response.json() == {"sent": True}
+    assert calls[0][1]["require_idle"] is True
+    assert calls[0][1]["idempotency_key"] == "once"
+
+
+def test_remote_lifecycle_cleanup_requires_explicit_confirmation(agent_client):
+    missing_confirmation = agent_client.post("/v1/session-lifecycle/reconcile", headers=_auth(), json={
+        "dry_run": False, "confirm": False, "active_refs": {},
+    })
+    assert missing_confirmation.status_code == 400
+    assert missing_confirmation.json()["error"] == "CONFIRMATION_REQUIRED"
+    confirmed = agent_client.post("/v1/session-lifecycle/reconcile", headers=_auth(), json={
+        "dry_run": False, "confirm": True, "active_refs": {},
+    })
+    assert confirmed.status_code == 200
 
 
 def test_node_agent_runs_submission_sweeper_for_its_lifetime(tmp_path, monkeypatch):
@@ -413,6 +446,32 @@ async def test_heartbeat_loop_survives_unreachable_controller():
     assert scope.cancelled_caught
 
 
+@pytest.mark.anyio
+async def test_heartbeat_post_uses_explicit_controller_user_agent(monkeypatch, caplog):
+    import urllib.error
+
+    import terminal_mcp.node_agent as node_agent
+
+    requests = []
+
+    def fail_after_capture(request, timeout):
+        requests.append(request)
+        raise urllib.error.URLError("fixture network failure")
+
+    monkeypatch.setattr(node_agent.urllib.request, "urlopen", fail_after_capture)
+    token = "heartbeat-secret-token"
+    with anyio.move_on_after(0.1):
+        await node_agent._heartbeat_loop(
+            node_id="test-node", terminal=TerminalService(_config_for_loop_test()),
+            controller_url="http://controller.invalid", token=token,
+            workspace_root="/", interval_seconds=100.0,
+        )
+
+    assert len(requests) == 1
+    assert requests[0].get_header("User-agent") == "TerminalMCP-node-agent/0.14"
+    assert token not in caplog.text
+
+
 def _config_for_loop_test() -> AppConfig:
     return AppConfig(
         permissions=PermissionsConfig(True, True), allowed_session_patterns=("agent-*",),
@@ -512,3 +571,27 @@ def test_the_agent_cli_hands_its_own_node_id_to_the_session_registry(tmp_path, m
 
     assert seen.get("registry_node_id") == "hp-linux", \
         "the agent must record sessions under the id it registers and heartbeats as"
+
+
+def test_ssh_management_route_requires_bearer_auth_and_uses_fixed_action(monkeypatch, agent_client):
+    from terminal_mcp import node_ssh_agent
+
+    calls = []
+    monkeypatch.setattr(node_ssh_agent, "manage_ssh", lambda action, public_key=None: calls.append((action, public_key)) or {"status": "ready"})
+
+    denied = agent_client.post("/v1/ssh/manage", json={"action": "status"})
+    assert denied.status_code == 401
+    assert calls == []
+
+    response = agent_client.post("/v1/ssh/manage", headers=_auth(), json={"action": "status"})
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "node_id": "test-node"}
+    assert calls == [("status", None)]
+
+
+def test_ssh_management_route_rejects_arbitrary_target_fields(agent_client):
+    response = agent_client.post("/v1/ssh/manage", headers=_auth(),
+                                 json={"action": "setup", "public_key": "key", "username": "root",
+                                       "host": "169.254.169.254", "command": "id"})
+    assert response.status_code == 200
+    assert response.json()["error"] == "invalid_request"

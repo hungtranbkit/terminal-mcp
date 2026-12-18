@@ -1387,3 +1387,74 @@ LAN afterward.
   task started) is still present, still local-only (never seen on a
   remote node), still not fixed here -- outside this task's stated
   multi-node-stability scope.
+
+## Linked-node SSH from Terminal MCP (2026-11-09)
+
+A controller can manage a dedicated SSH key for an already registered node without using SSH to bootstrap that node. The new authenticated node-agent operation is fixed to status, setup, or revoke; it does not accept a host, username, key path, service name, firewall change, or shell command. Setup modifies only one validated terminal-mcp:<controller-node>-<target-node>:YYYYMMDD public-key line in the effective user's authorized_keys, preserving other entries. Existing OpenSSH installation/service/admin configuration must already be usable; otherwise the node reports needs_admin with the specific prerequisite. When unprivileged `sshd -T` fails only because root-owned server host keys cannot be read, policy parsing retries with a disposable key in a private temporary directory. That key is deleted after parsing and is never installed or served. The controller still requires a real strict-host-key SSH proof before a profile is verified. Windows currently reports needs_admin until a real Windows OpenSSH account/ACL helper is available; Linux tests are not Windows proof.
+
+The controller writes one Ed25519 private key per target under the private state directory (0700 directory, 0600 key), persists a non-secret profile, and obtains the SSH host public key through the authenticated node channel. It refuses a changed pin. Verification uses an isolated client config, IdentityAgent=none, IdentitiesOnly=yes, BatchMode=yes, StrictHostKeyChecking=yes, and a dedicated known_hosts file; a nonce, SSH username, and node hostname must all match. No password prompt or machine-wide SSH config is used. terminal_turn(action=node_ssh, node_id=…, args={operation: status|setup|verify|connect|revoke}) exposes lifecycle; operation=exec takes a bounded structured argv (not a shell-string parameter) and returns a bounded result. On `/dashboard/nodes`, choose **SSH Web** on a linked node to open its web terminal in a new tab. If SSH needs setup, open the node details. The detail view has “Thiết lập SSH”, “Kiểm tra”, “Mở terminal”, and “Thu hồi key”. Its terminal opens a persistent remote tmux session: closing the browser detaches that SSH client and does not kill remote work. Dashboard WebSocket uses the existing login, origin, mutation, and terminal-input guards.
+
+The controller also reads the bounded SSH identification banner from the
+registered node address before setup or verification. `route_collision` means
+that address terminates at Tailscale SSH while the authenticated node channel
+reported the local OpenSSH host key; those identities must never be combined.
+`route_banner_mismatch` means a non-SSH service answered, and
+`route_unreachable` means no SSH banner arrived. None of these states falls
+back to an unregistered LAN address or installs a key.
+
+For an owner-approved Linux node whose tailnet port 22 is intercepted by
+Tailscale SSH, keep the tailnet network ACL in place and expose the already
+running local OpenSSH server with this one-time admin action on that node:
+
+```bash
+sudo tailscale set --ssh=false
+```
+
+Then confirm from the controller that the registered tailnet address returns
+an `SSH-2.0-OpenSSH...` banner before repeating managed setup/verify. Do not use
+a colliding LAN address, disable strict host checking, or change Docker routes.
+If the node has no OpenSSH server, the Ubuntu prerequisite is:
+
+```bash
+sudo apt-get update && sudo apt-get install -y openssh-server && sudo systemctl enable --now ssh
+```
+
+### Current rollout evidence
+
+Owner reported (2026-11-09, 20:45 Asia/Ho_Chi_Minh) a successful manual HP→Dell canary through the existing authenticated node shell: target Dell 100.81.85.120:22, user dell; a dedicated private key remained on HP at /home/kimex/.local/state/terminal-mcp/node-ssh-canary/hp-to-dell-ed25519; host public key was obtained directly from Dell and pinned in the canary known_hosts; a managed public-key line was appended while preserving prior entries and an authorized-keys backup was retained. The real SSH nonce/identity command returned dell-Latitude-5511, user dell, exit 0, and ssh -F …/ssh_config dell-linux whoami returned dell, exit 0. Owner also reported default client config fails on a permissions problem in /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf and the isolated config initially offered too many agent keys; the dedicated identity plus the strict options above resolved both. This canary is owner-verified evidence, not independently re-run by this source checkout. Product revoke only touches its own stored key and therefore does not delete that earlier canary key; do not copy or print its private key.
+
+| Node / path | Status | Evidence / next action |
+|---|---|---|
+| HP → Dell | MCP status/setup/verify/exec live; setup profile idempotency follow-up pending | HP controller + Dell node-agent run release SHA `5bd67451e9744b4ff9b0f7c7a7a8957213ecf9ef`, version 0.14.0. Product `setup` created exactly one managed authorized-key entry while the independent legacy canary stayed present; hash of all non-product authorized_keys lines was unchanged. Strict verification returned hostname `dell-Latitude-5511`, user `dell`, port 22, pinned SHA256 host key; `exec ["whoami"]` returned `dell`, exit 0. Repeating setup kept one key, but currently rewrites the stored profile as `configured` until `verify` runs again. PR #115 fixes that state regression; deploy it before calling setup fully idempotent. |
+| HP controller / Dell agent | Deployed; healthy | HP `terminal-mcp-http.service`, HP `terminal-mcp-chatgpt-v1.service`, and Dell `terminal-node-agent.service` use isolated release worktrees at SHA `5bd67451e9744b4ff9b0f7c7a7a8957213ecf9ef`. HP `/health/ready` and Dell `/v1/health` were healthy; recorded tmux pane PID lists were unchanged by each restart. Rollback snapshots/scripts are under `~/.cache/terminal-mcp/rollbacks/` on each host. Public `terminal_turn(action=node_ssh,node_id=dell-linux,args={operation:status})` succeeds. |
+| Dashboard URL | Not browser-accepted | `https://terminal-dashboard.mesflow.net/dashboard/nodes` redirects to Cloudflare Access with `auth_status=NONE`. The task-created tab was closed without entering credentials. HP Browser Gateway reports its Playwright package available but the bundled Chromium executable missing. No authenticated dashboard terminal attach/detach claim. |
+| M910, MacBook Linux, NEC1, Windows → their SSH setup | Pending | Requires per-node rollout and authenticated SSH verification; heartbeat alone is not authorization. Recheck admin/service capability per platform. |
+| Windows | Unverified/needs admin | Implement and validate Windows OpenSSH service identity, ACLs, authorized-key path, and detached terminal on a real Windows node. |
+| dell-5530, mac17-macbook-pro, local | Offline/pending | Do not claim setup or SSH verification. |
+
+HP→Dell product status, setup, strict verification, and bounded exec are live-accepted with the stated repeated-setup profile-status gap. Next deploy PR #115 and repeat setup/status/verify; then browser terminal attach/detach requires an authenticated dashboard session and a working browser runtime. Other online nodes and Windows remain unconfigured/unverified; offline nodes stay pending. Do not infer SSH readiness from node heartbeat, and never restart the fleet together.
+
+
+## Read-only current task title for an authenticated node (2026-11-22)
+
+`GET /v1/sessions/{name}/task-label` uses the same bearer token and node
+permissions as the existing node-agent status and task-label write routes.
+It is an **optional** capability; older node agents respond 404 and the
+controller must fail closed rather than guessing a task.
+
+The GET handler checks that the named session currently exists and is
+readable, then reads the node-local mirror from `AuditStore`. Only an
+explicitly supplied owner title (`source=title`) is returned, capped,
+re-normalized and redacted; prompt-derived summaries never leave the node
+through this endpoint. An orphan task label older than the current session's
+creation is rejected. The response may contain the optional private task ID
+for authenticated callers, but never a prompt, request key, command, terminal
+tail, cwd, path or credential. Unauthorized requests receive HTTP 401.
+
+`RemoteNodeClient.get_task_label()` is a thin authenticated reader, not a
+new command channel. The public ProjectFlow/CrommaCode projector maps the
+title to a fixed, server-owned broad category and intentionally removes raw
+titles and IDs. It must keep task assignment independent of execution state:
+a labelled but idle session is still IDLE, and a labelled UNKNOWN session is
+not RUNNING. Roll out the node-agent endpoint to one canary node at a time;
+the existing POST/DELETE label and every other node route are unchanged.

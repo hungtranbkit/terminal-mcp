@@ -69,7 +69,8 @@ class NodeClient(Protocol):
                        timeout_seconds: float | None = None) -> dict[str, Any]: ...
     def clear_task_label(self, session: str, *, timeout_seconds: float | None = None) -> dict[str, Any]: ...
     def delete_session(self, name: str, *, confirm: bool = False,
-                       requested_by: str | None = None) -> dict[str, Any]: ...
+                       requested_by: str | None = None,
+                       confirm_token: str | None = None) -> dict[str, Any]: ...
     def put_file(self, path: str, content_b64: str, *, overwrite: bool = False,
                  mode: str | None = None, requested_by: str | None = None) -> dict[str, Any]: ...
     def kill_session(self, name: str, confirm_name: str, *, requested_by: str | None = None) -> dict[str, Any]: ...
@@ -82,12 +83,14 @@ class NodeClient(Protocol):
     def list_killed_sessions(self) -> dict[str, Any]: ...
     def grant_read(self, name: str, enabled: bool, *, granted_by: str | None = None) -> dict[str, Any]: ...
     def grant_input(self, name: str, enabled: bool, *, granted_by: str | None = None) -> dict[str, Any]: ...
+    def ssh_manage(self, action: str, public_key: str | None = None) -> dict[str, Any]: ...
     def health(self) -> dict[str, Any]: ...
     def execution_probe(self, timeout_seconds: float = 3.0) -> dict[str, Any]: ...
     def self_heal(self, action: str) -> dict[str, Any]: ...
     def metrics(self) -> dict[str, Any]: ...
     def environment(self, roles: tuple[str, ...] = ("node",)) -> dict[str, Any]: ...
     def repo_evidence(self, cwd: str) -> dict[str, Any]: ...
+    def resolve_cwd(self, cwd: str | None = None) -> dict[str, Any]: ...
     def repo_op(self, op: str, path: str, params: dict[str, Any]) -> dict[str, Any]: ...
     def worktree_candidates(self, repo_path: str) -> dict[str, Any]: ...
     def worktree_cleanup(self, worktree_path: str, *, repo_path: str | None = None,
@@ -185,6 +188,66 @@ class LocalNodeClient:
         row = self._terminal.audit.set_task_label(node_id=NODE_LOCAL_LABEL_ID, **fields)
         return {"status": "OK", "label": row}
 
+    def get_task_label(self, session: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
+        """Read this session's last explicitly assigned task; never raw prompts.
+
+        This is the node-local 'local' mirror and is only returned for an
+        existing, readable session of the SAME instance. Failure is
+        indistinguishable from no label to avoid leaking private metadata.
+        """
+        from datetime import datetime, timezone
+        from .permissions import valid_session_name
+        from .task_labels import NODE_LOCAL_LABEL_ID, SOURCE_TITLE, normalize_title
+
+        empty = {"status": "OK", "label": None}
+        if not isinstance(session, str) or not valid_session_name(session):
+            return empty
+        state = self.status(session, timeout_seconds=timeout_seconds)
+        if not isinstance(state, dict) or state.get("exists") is not True or state.get("allowed") is not True:
+            return empty
+        listing = self.list_sessions(timeout_seconds=timeout_seconds)
+        candidates = listing.get("sessions", []) if isinstance(listing, dict) else []
+        current = next((item for item in candidates if isinstance(item, dict)
+                        and item.get("name") == session), None)
+        if current is None or current.get("effective_read") is False:
+            return empty
+        row = self._terminal.audit.get_task_label(NODE_LOCAL_LABEL_ID, session)
+        if not isinstance(row, dict) or row.get("source") != SOURCE_TITLE:
+            return empty
+        updated_raw = row.get("updated_at")
+        try:
+            updated = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+            created = current.get("created")
+            if isinstance(created, (int, float)):
+                created_epoch = float(created)
+            elif isinstance(created, str):
+                try:
+                    created_epoch = float(created)
+                except ValueError:
+                    parsed = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    created_epoch = parsed.timestamp()
+            else:
+                return empty
+            if updated.timestamp() + 5 < created_epoch:
+                return empty
+        except (TypeError, AttributeError, ValueError, OverflowError):
+            return empty
+        summary = normalize_title(row.get("summary"))
+        if summary is None:
+            return empty
+        task_id = row.get("task_id")
+        if not isinstance(task_id, str) or not 1 <= len(task_id) <= 128 or not all(
+                c.isascii() and (c.isalnum() or c in "._-") for c in task_id):
+            task_id = None
+        return {"status": "OK", "label": {
+            "summary": summary, "source": SOURCE_TITLE, "updated_at": updated.isoformat(),
+            "task_id": task_id,
+        }}
+
     def clear_task_label(self, session: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         from .permissions import valid_session_name
         from .task_labels import NODE_LOCAL_LABEL_ID
@@ -195,8 +258,10 @@ class LocalNodeClient:
         return {"status": "OK", "session": session, "removed": removed}
 
     def delete_session(self, name: str, *, confirm: bool = False,
-                       requested_by: str | None = None) -> dict[str, Any]:
-        return self._terminal.terminal_delete_session(name, confirm=confirm, requested_by=requested_by)
+                       requested_by: str | None = None,
+                       confirm_token: str | None = None) -> dict[str, Any]:
+        return self._terminal.terminal_delete_session(name, confirm=confirm, requested_by=requested_by,
+                                                      confirm_token=confirm_token)
 
     def put_file(self, path: str, content_b64: str, *, overwrite: bool = False,
                  mode: str | None = None, requested_by: str | None = None) -> dict[str, Any]:
@@ -247,6 +312,10 @@ class LocalNodeClient:
     def grant_input(self, name: str, enabled: bool, *, granted_by: str | None = None) -> dict[str, Any]:
         return self._terminal.grant_session_input(name, enabled, granted_by=granted_by)
 
+    def ssh_manage(self, action: str, public_key: str | None = None) -> dict[str, Any]:
+        from .node_ssh_agent import manage_ssh
+        return manage_ssh(action, public_key)
+
     def health(self) -> dict[str, Any]:
         return {"status": "ok"}
 
@@ -270,6 +339,11 @@ class LocalNodeClient:
     def environment(self, roles: tuple[str, ...] = ("node",)) -> dict[str, Any]:
         from . import node_profile
         return node_profile.inventory(tuple(roles))
+
+    def resolve_cwd(self, cwd: str | None = None) -> dict[str, Any]:
+        from .lifecycle import resolve_cwd
+        resolved, error = resolve_cwd(cwd, self._terminal.config)
+        return error or {"cwd": str(resolved), "resolved": True}
 
     def repo_evidence(self, cwd: str) -> dict[str, Any]:
         """Git metadata for a path on THIS host (controller == node here).
@@ -296,17 +370,29 @@ class LocalNodeClient:
         try:
             evidence = git_repo_evidence(cwd)
         except RepoEvidenceError as exc:
+            capacity = {}
+            if readable:
+                stat = os.stat(cwd)
+                statvfs = os.statvfs(cwd)
+                capacity = {"device": stat.st_dev,
+                            "statvfs_free_bytes": statvfs.f_bavail * statvfs.f_frsize,
+                            "statvfs_free_inodes": statvfs.f_favail}
             return {"cwd": cwd, "error": "REPO_EVIDENCE_FAILED", "detail": str(exc),
                     "exists": exists, "readable": readable,
                     # Only a path that IS there and readable can be judged
                     # "not a repository". Otherwise the repo question was
                     # never reached, and answering it would be a guess.
-                    "repo_valid": False if readable else None}
+                    "repo_valid": False if readable else None, **capacity}
+        stat = os.stat(cwd)
+        statvfs = os.statvfs(cwd)
         return {"cwd": cwd, "branch": evidence.branch, "head": evidence.head,
                 "clean": evidence.clean, "status_lines": list(evidence.status_lines),
                 "has_upstream": evidence.has_upstream,
                 "ahead": evidence.ahead, "behind": evidence.behind,
-                "exists": exists, "readable": readable, "repo_valid": True}
+                "exists": exists, "readable": readable, "repo_valid": True,
+                "device": stat.st_dev,
+                "statvfs_free_bytes": statvfs.f_bavail * statvfs.f_frsize,
+                "statvfs_free_inodes": statvfs.f_favail}
 
     def repo_op(self, op: str, path: str, params: dict[str, Any]) -> dict[str, Any]:
         """Read-only repo introspection on THIS host (controller == node).
@@ -510,8 +596,22 @@ class RemoteNodeClient:
         except (ValueError, TimeoutError) as exc:
             raise NodeClientError(f"{method} {path} -> {type(exc).__name__}: {exc}") from exc
 
+    def public_ai_usage(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
+        """Read the owning node's bounded aggregate, never raw provider data."""
+        return self._request("GET", "/v1/ai-usage/summary", timeout_seconds=timeout_seconds)
+
     def list_sessions(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         return self._request("GET", "/v1/sessions", timeout_seconds=timeout_seconds)
+
+    def session_lifecycle(self, action: str, *, session: str | None = None,
+                          active_refs: dict[str, list[str]] | None = None,
+                          dry_run: bool = True, confirm: bool = False) -> dict[str, Any]:
+        if action not in {"inspect", "reconcile"}:
+            return {"error": "INVALID_ACTION", "action": action}
+        return self._request("POST", f"/v1/session-lifecycle/{action}", body={
+            "session": session, "active_refs": active_refs or {},
+            "dry_run": dry_run, "confirm": confirm,
+        })
 
     def status(self, session: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         return self._request("GET", f"/v1/sessions/{urllib.parse.quote(session)}/status",
@@ -529,15 +629,25 @@ class RemoteNodeClient:
                   prompt_response: bool = False, require_idle: bool = False,
                   idempotency_key: str | None = None, origin: str | None = None, trace_id: str | None = None,
                   parent_turn_id: str | None = None, depth: int = 0) -> dict[str, Any]:
-        if require_idle:
-            # Older node agents ignore unknown request fields. Never silently
-            # drop an idle-only guard across that compatibility boundary.
-            return {"error": "IDLE_GUARD_UNSUPPORTED", "sent": False, "enter_sent": False}
-        return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session)}/send", body={
-            "text": text, "press_enter": press_enter, "dry_run": dry_run,
-            "prompt_response": prompt_response, "idempotency_key": idempotency_key,
-            "origin": origin, "trace_id": trace_id, "parent_turn_id": parent_turn_id, "depth": depth,
-        })
+        # Guarded starts use a distinct endpoint so an older worker cannot
+        # silently ignore require_idle and turn this into an unguarded send.
+        # Its 404 is surfaced as unsupported before any pane input occurs.
+        endpoint = "send-guarded" if require_idle else "send"
+        try:
+            return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session)}/{endpoint}", body={
+                "text": text, "press_enter": press_enter, "dry_run": dry_run,
+                "prompt_response": prompt_response, "idempotency_key": idempotency_key,
+                "origin": origin, "trace_id": trace_id, "parent_turn_id": parent_turn_id, "depth": depth,
+            })
+        except NodeClientError as exc:
+            # Issue #118: the node agent answered (it is reachable) but predates
+            # /send-guarded. That is a capability gap, not NODE_UNREACHABLE, and
+            # must never fall back to the unguarded /send.
+            if require_idle and exc.http_status == 404:
+                return {"error": "IDLE_GUARD_UNSUPPORTED", "sent": False, "enter_sent": False,
+                        "upgrade_required": "node_agent",
+                        "detail": "node agent has no /send-guarded route"}
+            raise
 
     def send_keys(self, session: str, keys: list[str], confirm_sensitive: bool = False) -> dict[str, Any]:
         return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session)}/send-keys",
@@ -567,14 +677,26 @@ class RemoteNodeClient:
             "summary": summary, "source": source, "task_id": task_id, "request_key": request_key,
         }, timeout_seconds=timeout_seconds)
 
+    def get_task_label(self, session: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
+        """Authenticated node-local task label read; no terminal transcript."""
+        return self._request("GET", f"/v1/sessions/{urllib.parse.quote(session, safe='')}/task-label",
+                             timeout_seconds=timeout_seconds)
+
     def clear_task_label(self, session: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         return self._request("DELETE", f"/v1/sessions/{urllib.parse.quote(session)}/task-label",
                              timeout_seconds=timeout_seconds)
 
     def delete_session(self, name: str, *, confirm: bool = False,
-                       requested_by: str | None = None) -> dict[str, Any]:
-        return self._request("DELETE", f"/v1/sessions/{urllib.parse.quote(name)}",
-                             body={"confirm": confirm, "requested_by": requested_by})
+                       requested_by: str | None = None,
+                       confirm_token: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"confirm": confirm, "requested_by": requested_by}
+        if confirm_token is not None:
+            # Scoped confirmation is sent with confirm=false ON PURPOSE: an
+            # older node agent ignores confirm_token, sees no confirm, and
+            # refuses CONFIRMATION_REQUIRED -- it can never turn a scoped
+            # request into an unscoped delete.
+            body = {"confirm": False, "confirm_token": confirm_token, "requested_by": requested_by}
+        return self._request("DELETE", f"/v1/sessions/{urllib.parse.quote(name)}", body=body)
 
     def put_file(self, path: str, content_b64: str, *, overwrite: bool = False,
                  mode: str | None = None, requested_by: str | None = None) -> dict[str, Any]:
@@ -621,6 +743,14 @@ class RemoteNodeClient:
         return self._request("POST", f"/v1/sessions/{urllib.parse.quote(name)}/grant-input",
                              body={"enabled": enabled, "granted_by": granted_by})
 
+    def ssh_manage(self, action: str, public_key: str | None = None) -> dict[str, Any]:
+        if action not in {"status", "setup", "revoke"}:
+            raise NodeClientError("unsupported SSH management action")
+        body: dict[str, Any] = {"action": action}
+        if public_key is not None:
+            body["public_key"] = public_key
+        return self._request("POST", "/v1/ssh/manage", body=body, timeout_seconds=5)
+
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/v1/health")
 
@@ -651,6 +781,11 @@ class RemoteNodeClient:
 
     def environment(self, roles: tuple[str, ...] = ("node",)) -> dict[str, Any]:
         return self._request("GET", "/v1/environment?roles=" + ",".join(roles))
+
+    def resolve_cwd(self, cwd: str | None = None) -> dict[str, Any]:
+        import urllib.parse as _urlparse
+        query = "" if cwd is None else "?cwd=" + _urlparse.quote(str(cwd), safe="")
+        return self._request("GET", "/v1/resolve-cwd" + query)
 
     def repo_evidence(self, cwd: str) -> dict[str, Any]:
         """Ask THIS node for git metadata about one of its own paths.

@@ -386,28 +386,33 @@ class ProjectWorkflowTools:
                   "untrusted_output": True, "untrusted_fields": ["targets[].tail"]}
         return _cap_result(result, max_output_chars)
 
-    def _idempotent_begin(self, namespace: str, key: str | None) -> tuple[str, dict[str, Any] | None]:
+    def _idempotent_begin(self, namespace: str, key: str | None) -> tuple[str, str, dict[str, Any] | None]:
         effective = key or str(uuid.uuid4())
         if not _SAFE_ID.fullmatch(effective):
-            return "", {"status": "BLOCKED", "error": "INVALID_IDEMPOTENCY_KEY"}
+            return "", "", {"status": "BLOCKED", "error": "INVALID_IDEMPOTENCY_KEY"}
         audit_key = f"{namespace}:{effective}"
-        if not self.audit.claim_idempotency_key(audit_key, stale_after_seconds=900):
+        # Owner token (P1 #6): the settle below is owner-checked, so a
+        # call that outlives the 900s stale window and gets reclaimed
+        # cannot overwrite the newer caller's receipt.
+        owner_id = uuid.uuid4().hex
+        if not self.audit.claim_idempotency_key(audit_key, stale_after_seconds=900,
+                                                owner_id=owner_id):
             existing = self.audit.get_idempotent_result(audit_key)
-            return audit_key, existing or {"status": "BUSY", "error": "DUPLICATE_IN_PROGRESS"}
-        return audit_key, None
+            return audit_key, owner_id, existing or {"status": "BUSY", "error": "DUPLICATE_IN_PROGRESS"}
+        return audit_key, owner_id, None
 
-    def _store(self, audit_key: str, result: dict[str, Any]) -> dict[str, Any]:
+    def _store(self, audit_key: str, owner_id: str, result: dict[str, Any]) -> dict[str, Any]:
         bounded = _cap_result(result, MAX_PROJECT_OUTPUT_CHARS)
-        self.audit.store_idempotent_result(audit_key, bounded)
+        self.audit.store_idempotent_result(audit_key, bounded, owner_id=owner_id)
         return bounded
 
-    def _finish_dispatch(self, audit_key: str, result: dict[str, Any]) -> dict[str, Any]:
+    def _finish_dispatch(self, audit_key: str, owner_id: str, result: dict[str, Any]) -> dict[str, Any]:
         self.audit.record(action="project_dispatch", session=result.get("selected_target"),
                           result=str(result.get("status", "FAILED")),
                           reason=result.get("reason") or result.get("error"),
                           correlation_id=result.get("workflow_id"),
                           actor=f"project:{result.get('project', 'unknown')}")
-        return self._store(audit_key, result)
+        return self._store(audit_key, owner_id, result)
 
     def project_dispatch(self, project: str, task: str, target: str | None = None, *,
                          wait_for_accept: bool = True, queue_if_busy: bool = True,
@@ -422,7 +427,7 @@ class ProjectWorkflowTools:
         normalized_target = profile.normalize_target(target) if target is not None else None
         if target is not None and normalized_target is None:
             return {"status": "BLOCKED", "error": "TARGET_NOT_ALLOWLISTED", "target": target}
-        audit_key, replay = self._idempotent_begin(f"project-dispatch:{profile.project_id}", idempotency_key)
+        audit_key, owner_id, replay = self._idempotent_begin(f"project-dispatch:{profile.project_id}", idempotency_key)
         if replay is not None:
             return replay
         candidates = [normalized_target] if normalized_target else list(profile.targets)
@@ -431,7 +436,7 @@ class ProjectWorkflowTools:
                          if "error" not in row and str(row.get("state", "UNKNOWN")).upper() not in BUSY_STATES),
                         candidates[0] if candidates else None)
         if selected is None:
-            return self._finish_dispatch(audit_key, {"status": "BLOCKED", "error": "NO_ALLOWLISTED_TARGET",
+            return self._finish_dispatch(audit_key, owner_id, {"status": "BLOCKED", "error": "NO_ALLOWLISTED_TARGET",
                                                      "project": profile.project_id,
                                                      "workflow_id": str(uuid.uuid4())})
         selected_status = next(row for candidate, row in statuses if candidate == selected)
@@ -439,19 +444,19 @@ class ProjectWorkflowTools:
         workflow_id = str(uuid.uuid4())
         if state in BUSY_STATES or "error" in selected_status:
             if not queue_if_busy:
-                return self._finish_dispatch(audit_key, {"status": "BUSY", "project": profile.project_id,
+                return self._finish_dispatch(audit_key, owner_id, {"status": "BUSY", "project": profile.project_id,
                                                          "selected_target": selected, "queued": False, "sent": False,
                                                          "reason": selected_status.get("error") or state,
                                                          "workflow_id": workflow_id})
             kind, value = self.compact._resolve(selected)
             if kind is None:
-                return self._finish_dispatch(audit_key, {"status": "BLOCKED", "project": profile.project_id,
+                return self._finish_dispatch(audit_key, owner_id, {"status": "BLOCKED", "project": profile.project_id,
                                                          "workflow_id": workflow_id, **value})
             session = value
             if kind == "binding":
                 binding = self.compact.terminal.terminal_get_binding(value)
                 if "error" in binding or not binding.get("session"):
-                    return self._finish_dispatch(audit_key, {
+                    return self._finish_dispatch(audit_key, owner_id, {
                         "status": "BLOCKED", "project": profile.project_id,
                         "workflow_id": workflow_id, "selected_target": selected,
                         "error": binding.get("error", "BINDING_NOT_FOUND")})
@@ -465,7 +470,7 @@ class ProjectWorkflowTools:
                       "deduplicated": queued.get("deduplicated", False), "workflow_id": workflow_id}
             if "error" in queued:
                 result.update(status="FAILED", error=queued["error"])
-            return self._finish_dispatch(audit_key, result)
+            return self._finish_dispatch(audit_key, owner_id, result)
         sent = self.compact.send_task(selected, task, wait_for_accept, timeout,
                                       idempotency_key=f"{audit_key}:send")
         result = {"status": sent.get("status", "FAILED"), "project": profile.project_id,
@@ -473,7 +478,7 @@ class ProjectWorkflowTools:
                   "sent": sent.get("status") == "SUBMIT_CONFIRMED",
                   "submission_id": sent.get("submission_id"), "evidence": sent.get("evidence", {}),
                   "reason": sent.get("reason"), "workflow_id": workflow_id}
-        return self._finish_dispatch(audit_key, result)
+        return self._finish_dispatch(audit_key, owner_id, result)
 
     def _audit_phase(self, workflow_id: str, project: str, phase: str, result: str,
                      reason: str | None = None) -> None:
@@ -511,7 +516,7 @@ class ProjectWorkflowTools:
         if missing:
             return {"status": "BLOCKED", "error": "DEPLOY_PROFILE_INCOMPLETE", "missing_fields": missing,
                     "project": profile.project_id}
-        audit_key, replay = self._idempotent_begin(f"deploy-preview:{profile.project_id}", idempotency_key)
+        audit_key, owner_id, replay = self._idempotent_begin(f"deploy-preview:{profile.project_id}", idempotency_key)
         if replay is not None:
             return replay
         workflow_id = str(uuid.uuid4())
@@ -519,7 +524,7 @@ class ProjectWorkflowTools:
         lock = self.locks.acquire(profile.project_id, lock_key, workflow_id,
                                   ttl_seconds=float(timeout) + 30, reason="deploy preview")
         if not lock.get("acquired"):
-            return self._store(audit_key, {"status": "LOCKED", "project": profile.project_id,
+            return self._store(audit_key, owner_id, {"status": "LOCKED", "project": profile.project_id,
                                            "workflow_id": workflow_id, "holder": lock.get("holder")})
         phases: list[dict[str, Any]] = []
         started = time.monotonic()
@@ -529,12 +534,12 @@ class ProjectWorkflowTools:
             if git.get("status") != "OK":
                 result = {"status": "BLOCKED", "error": "PRECHECK_FAILED", "git": git}
                 self._audit_phase(workflow_id, profile.project_id, "PRECHECK", "BLOCKED", git.get("error"))
-                return self._store(audit_key, {**result, "project": profile.project_id,
+                return self._store(audit_key, owner_id, {**result, "project": profile.project_id,
                                                "workflow_id": workflow_id, "phases": phases})
             phases.append({"phase": "PRECHECK", "status": "OK"})
             if deploy.rollback_capture_method != "git_head":
                 result = {"status": "BLOCKED", "error": "ROLLBACK_CAPTURE_NOT_ALLOWLISTED"}
-                return self._store(audit_key, {**result, "project": profile.project_id,
+                return self._store(audit_key, owner_id, {**result, "project": profile.project_id,
                                                "workflow_id": workflow_id, "phases": phases})
             rollback = {"method": "git_head", "sha": git.get("sha")}
             phases.append({"phase": "CAPTURE_ROLLBACK", "status": "OK"})
@@ -548,7 +553,7 @@ class ProjectWorkflowTools:
                 self._audit_phase(workflow_id, profile.project_id, "BUILD", str(build.get("status")),
                                   build.get("error"))
                 if build.get("status") != "OK":
-                    return self._store(audit_key, {"status": "BLOCKED", "error": build.get("error", "BUILD_FAILED"),
+                    return self._store(audit_key, owner_id, {"status": "BLOCKED", "error": build.get("error", "BUILD_FAILED"),
                                                    "project": profile.project_id, "workflow_id": workflow_id,
                                                    "phases": phases, "rollback": rollback})
             activate = self.command_runner(deploy.service_id,
@@ -559,7 +564,7 @@ class ProjectWorkflowTools:
             self._audit_phase(workflow_id, profile.project_id, "ACTIVATE", str(activate.get("status")),
                               activate.get("error"))
             if activate.get("status") != "OK":
-                return self._store(audit_key, {"status": "BLOCKED", "error": activate.get("error", "ACTIVATE_FAILED"),
+                return self._store(audit_key, owner_id, {"status": "BLOCKED", "error": activate.get("error", "ACTIVATE_FAILED"),
                                                "project": profile.project_id, "workflow_id": workflow_id,
                                                "phases": phases, "rollback": rollback})
             probe_map = {probe.probe_id: probe for probe in profile.health_probes}
@@ -573,7 +578,7 @@ class ProjectWorkflowTools:
             final_status = "ROLLBACK_REQUIRED" if failed else "COMPLETE"
             self._audit_phase(workflow_id, profile.project_id, final_status, final_status,
                               "probe failure" if failed else None)
-            return self._store(audit_key, {"status": final_status, "project": profile.project_id,
+            return self._store(audit_key, owner_id, {"status": final_status, "project": profile.project_id,
                                            "workflow_id": workflow_id, "requested_sha": sha,
                                            "source_branch": source_branch, "wait": bool(wait),
                                            "phases": phases, "health": health, "public_proof": public,

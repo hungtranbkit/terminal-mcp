@@ -5,8 +5,6 @@ import time
 import logging
 import os
 import secrets
-import socket
-import urllib.parse
 from pathlib import Path
 
 import anyio
@@ -26,8 +24,14 @@ from .node_onboarding import OnboardingService
 from .node_transport import TransportStore
 from .rescue_gateway import RescuePortAllocator
 from .replay_guard import HeartbeatReplayGuard
-from .controller import LOCAL_NODE_ID, ControllerService
+from .controller import ControllerService
+# Moved to node_boot.py so the observer can share them; re-exported here so
+# existing importers (tests, doctor) are unchanged.
+from .node_boot import endpoint_is_this_host, register_remote_nodes, resolve_boot_token  # noqa: F401
 from .core import TerminalService
+# Re-exported: tests and callers import it from here. Lives in node_identity
+# so the observer can share it without importing this module.
+from .node_identity import local_node_identity  # noqa: F401
 from .dashboard import node_token_env_var, register_dashboard
 from .fleet_loop import FleetSyncLoop, FleetSyncLoopConfig
 from .fleet_registry import FleetRegistryStore
@@ -132,93 +136,6 @@ def build_archify_service(config: AppConfig) -> ArchifyService:
         ArchifyStore(state_dir / "archify.db"),
         artifact_root=state_dir / "archify_artifacts",
     )
-
-
-def local_node_identity() -> tuple[str, str]:
-    """Optional host-local identity; preserve local/Local compatibility."""
-    node_id = os.environ.get("TERMINAL_MCP_LOCAL_NODE_ID", "local").strip() or "local"
-    node_name = os.environ.get("TERMINAL_MCP_LOCAL_NODE_NAME", "Local").strip() or "Local"
-    return node_id, node_name
-
-
-def endpoint_is_this_host(endpoint: str) -> bool:
-    """True if `endpoint`'s address belongs to the machine we are running on.
-
-    Guards the one topology mistake docs/CONTROLLER_RUNBOOK.md calls out by
-    name: the controller listing ITSELF in `nodes.remote`, so it registers
-    itself as one of its own remote nodes. That is easy to reach by accident
-    -- the repo ships a tracked `config.yaml`, and `default_config_path()`
-    falls back to it whenever TERMINAL_MCP_CONFIG is unset, so a controller
-    started by hand on a host that config still names as a worker registers
-    a loop back to itself.
-
-    Detection is a bind test rather than an interface enumeration: binding a
-    UDP socket to an address succeeds only on a host that actually owns that
-    address, it needs no third-party dependency (this project deliberately
-    has none for host introspection -- see host_metrics.py) and it behaves
-    the same on Linux, macOS and Windows. Port 0 is ephemeral, so this never
-    collides with anything already listening.
-    """
-    host = urllib.parse.urlsplit(endpoint).hostname
-    if not host:
-        return False
-    try:
-        candidates = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
-    except socket.gaierror:
-        # Unresolvable is not "local" -- leave it to fail loudly as an
-        # unreachable node rather than silently dropping it here.
-        return False
-    for family, socktype, proto, _canonname, sockaddr in candidates:
-        try:
-            probe = socket.socket(family, socktype, proto)
-        except OSError:
-            continue
-        try:
-            probe.bind(sockaddr)
-            return True
-        except OSError:
-            continue
-        finally:
-            probe.close()
-    return False
-
-
-def register_remote_nodes(controller, config) -> list[str]:
-    """Registers every `nodes.remote` entry on `controller`; returns the ids
-    actually registered.
-
-    Fails SOFT, never startup-fatal: a misconfigured or not-yet-deployed
-    worker (token not exported, typo'd endpoint) must never take down the
-    whole controller -- it just stays OFFLINE until onboarding finishes.
-
-    The one entry it refuses outright is THIS host. A controller listed in
-    its own `nodes.remote` registers itself as one of its own remote nodes,
-    which docs/CONTROLLER_RUNBOOK.md calls out by name. That is refused here
-    rather than left to config review, because the tracked `config.yaml`
-    these entries can come from outlives any single host's topology -- it
-    still described the previous controller as a worker after the fleet had
-    moved on.
-    """
-    registered: list[str] = []
-    for remote in config.nodes.remote_nodes:
-        if remote.node_id == LOCAL_NODE_ID or endpoint_is_this_host(remote.endpoint):
-            _log.error("nodes: refusing to register remote node %r (%s) -- that address is THIS host. "
-                       "A controller listed in its own nodes.remote registers itself as one of its own "
-                       "remote nodes; remove this entry from config.yaml.", remote.node_id, remote.endpoint)
-            continue
-        token = os.environ.get(remote.token_env)
-        if not token:
-            _log.warning("nodes: skipping remote node %r -- environment variable %s is not set "
-                        "(this node will not be registered until it is)", remote.node_id, remote.token_env)
-            continue
-        controller.register_remote_node(remote.node_id, display_name=remote.display_name, hostname=remote.hostname,
-                                        endpoint=remote.endpoint, token=token, max_sessions=remote.max_sessions,
-                                        timeout=remote.timeout_seconds,
-                                        self_heal_enabled=remote.self_heal_enabled,
-                                        self_heal_action=remote.self_heal_action)
-        _log.info("nodes: registered remote node %r (%s)", remote.node_id, remote.endpoint)
-        registered.append(remote.node_id)
-    return registered
 
 
 def bootstrap_secret_path(webauth_db_path: Path) -> Path:
@@ -423,14 +340,17 @@ def main() -> None:
                                    local_client=LocalNodeClient(terminal),
                                    local_workspace_root=workspace_root,
                                    node_health_config=config.nodes.health)
-    register_remote_nodes(controller, config)
+    # Built before register_remote_nodes so a config-declared node boots
+    # with its ledger-ACTIVE token -- see resolve_boot_token.
+    connection_store = ConnectionStore()
+    credentials = NodeCredentialStore()
+    register_remote_nodes(controller, config, connection_store=connection_store, credentials=credentials)
 
     # ONE explicit, persistent (real default ~/.local/state/terminal-mcp/
     # connections.db) ConnectionStore, same "never fall into the private-
     # temp-file test default" discipline as ControllerService/NodeRegistry
     # just above -- see dashboard.py's register_dashboard docstring for
     # why that fallback exists and must never be the production path.
-    connection_store = ConnectionStore()
     # Re-hydrate any node connected at runtime via the LAN-discovery/
     # remote-connect dashboard feature (LAN SSH, Cloudflare-tunnel SSH, or
     # agent-token) from ITS last run -- task's own "controller restart
@@ -500,7 +420,6 @@ def main() -> None:
     # after a restart with no extra code, and every enroll/revoke/remove
     # lands in the SAME audit log as every other action.
     # Persistent node credentials -- the durable half of rotation/revocation.
-    credentials = NodeCredentialStore()
 
     def _manage_enrolled_token(node_id: str, token: str) -> None:
         os.environ[node_token_env_var(node_id)] = token
@@ -508,6 +427,11 @@ def main() -> None:
             credentials.adopt(node_id, token)
         except Exception:  # noqa: BLE001 -- never fail an enrollment over bookkeeping
             _log.exception("could not record node %s's token for rotation", node_id)
+
+    def _replace_enrolled_token(node_id: str, token: str) -> None:
+        """Approved repair cuts over credentials without touching sessions."""
+        credentials.replace(node_id, token, reason="approved_pairing_repair")
+        os.environ[node_token_env_var(node_id)] = token
     onboarding = OnboardingService(
         config, controller=controller, connection_store=connection_store,
         enrollment_store=EnrollmentStore(), transport_store=TransportStore(),
@@ -523,6 +447,7 @@ def main() -> None:
         # today is rotatable/revocable without a later adoption step
         # (blg_a3cc401d8275). Same helper shape as dashboard.py's own.
         token_env_setter=_manage_enrolled_token,
+        replace_token_setter=_replace_enrolled_token,
     )
 
     # Same "constructed ONCE, shared by both build_mcp and register_

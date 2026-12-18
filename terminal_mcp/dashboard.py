@@ -50,6 +50,7 @@ from .windows_onboarding import (SCRIPT_VERSION as SETUP_SCRIPT_VERSION,
                                  SETUP_SCRIPT_SHORT_PATH, build_quick_install_command,
                                  list_profiles, quick_install_fits_run_dialog,
                                  render_setup_script, script_fingerprint)
+from .linux_onboarding import build_linux_pair_command, render_linux_pair_script
 from .fleet_service import ControllerFleetSync, FleetService, auth_status_for_node
 from .controller import ControllerService, build_default_controller
 from .node_client import NodeClientError, RemoteNodeClient
@@ -5164,8 +5165,8 @@ SESSIONS_ADMIN_HTML = """<!doctype html>
       </div>
       <div>
         <label for="csCwd">Working directory (tuỳ chọn)</label>
-        <input type="text" id="csCwd" maxlength="512" placeholder="để trống = mặc định" autocomplete="off">
-        <div class="cs-hint">Phải nằm trong thư mục được phép cấu hình sẵn trên server.</div>
+        <input type="text" id="csCwd" maxlength="512" placeholder="Để trống = workspace mặc định của node" autocomplete="off">
+        <div class="cs-hint">Linux thêm qua Add Node mặc định dùng ~/workspace trên node đó (tự tạo và chỉ trust workspace này lần đầu). Có thể nhập thư mục khác nếu node cho phép.</div>
       </div>
       <div>
         <label for="csGrant">Quyền truy cập cho bạn</label>
@@ -6058,6 +6059,7 @@ NODES_ADMIN_HTML = """<!doctype html>
     button.icon-btn:hover { background:#233252 }
     main { flex:1; min-height:0; overflow:auto; padding:18px 24px 24px }
     #cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:14px }
+    .nc-ssh { border:1px solid var(--line); border-radius:10px; padding:10px; margin:10px 0; }
     .node-card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; cursor:pointer; transition:border-color .15s }
     .node-card:hover { border-color:var(--accent) }
     .node-card.selected { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) }
@@ -6079,6 +6081,8 @@ NODES_ADMIN_HTML = """<!doctype html>
     .meter > div { height:100%; background:var(--accent) }
     .meter.warn > div { background:var(--amber) } .meter.danger > div { background:var(--red) }
     .nc-foot { margin-top:10px; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--muted) }
+    .card-ssh { display:inline-block; margin-top:10px; padding:5px 11px; border:1px solid var(--accent); border-radius:6px; color:var(--text); text-decoration:none }
+    .card-ssh:hover, .card-ssh:focus-visible { background:#233252 }
     .empty { text-align:center; color:var(--muted); padding:48px 8px }
     #detail { margin-top:20px; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px 18px }
     #detail[hidden] { display:none }
@@ -6166,6 +6170,7 @@ NODES_ADMIN_HTML = """<!doctype html>
     .an-big-btn[aria-busy="true"] { cursor:progress }
     .an-note { font-size:11px; margin-top:8px }
     .an-helper { margin-top:10px; padding:14px; border:1px solid #6ee7a0; border-radius:10px; background:#12331f }
+    .an-helper.linux-hidden { display:none }
     .an-helper .an-big { color:#8ef0b8 }
     .an-live { margin-top:10px; padding:9px 12px; border-radius:8px; background:#12243d; border:1px solid var(--accent);
                font-size:12px; display:flex; gap:10px; align-items:center }
@@ -6239,7 +6244,7 @@ NODES_ADMIN_HTML = """<!doctype html>
         <div class="an-hint">Chọn hệ điều hành của máy bạn muốn thêm.</div>
         <div class="an-os-grid">
           <button class="an-os" type="button" data-os="windows"><span class="an-os-icon">🪟</span><span>Windows</span><span class="muted">10 / 11 / Server</span></button>
-          <button class="an-os" type="button" data-os="linux" disabled><span class="an-os-icon">🐧</span><span>Linux</span><span class="muted">dùng Connect Node</span></button>
+          <button class="an-os" type="button" data-os="linux"><span class="an-os-icon">🐧</span><span>Linux</span><span class="muted">Ubuntu / systemd</span></button>
           <button class="an-os" type="button" data-os="macos" disabled><span class="an-os-icon">🍎</span><span>macOS</span><span class="muted">dùng Connect Node</span></button>
         </div>
       </div>
@@ -6250,6 +6255,10 @@ NODES_ADMIN_HTML = """<!doctype html>
         <div class="cx-row">
           <label class="cx-field">Node name<input type="text" id="anNodeId" placeholder="win-work" autocomplete="off"></label>
         </div>
+        <label id="anRepairConsent" class="an-hint" hidden style="margin-top:10px">
+          <input id="anRepairApproved" type="checkbox" style="margin-top:3px">
+          <span>I approve replacing the connection for this existing node. The repair code is bound to its registered hostname; its sessions are preserved.</span>
+        </label>
         <div id="anProfiles" class="an-profiles"></div>
         <details id="anAdvanced" class="an-advanced">
           <summary>Advanced (connectivity)</summary>
@@ -6282,7 +6291,6 @@ NODES_ADMIN_HTML = """<!doctype html>
           <div class="cx-row" style="margin-top:10px">
             <button class="icon-btn an-primary an-big-btn" id="anHelperBtn" type="button"
                     aria-describedby="anHelperWhy" aria-busy="true" aria-disabled="true" disabled>Cài và kết nối máy này</button>
-            <button class="icon-btn" id="anRegenBtn" type="button" hidden>Tạo lại</button>
             <button class="icon-btn" id="anDoneBtn" type="button">Đã xong</button>
           </div>
           <div class="d-msg" id="anHelperMsg" role="status" aria-live="polite"></div>
@@ -6303,6 +6311,10 @@ NODES_ADMIN_HTML = """<!doctype html>
               </div>
             </div>
           </div>
+        </div>
+
+        <div class="cx-row" style="margin-top:8px">
+          <button class="icon-btn" id="anRegenBtn" type="button" hidden>Tạo mã mới</button>
         </div>
 
         <!-- Everything below is the fallback: the copy/paste Win + R path
@@ -6561,6 +6573,10 @@ NODES_ADMIN_HTML = """<!doctype html>
       return parts.join(' · ');
     }
 
+    function sshTerminalUrl(nodeId) {
+      return '/dashboard/terminal?' + new URLSearchParams({ transport: 'ssh', node_id: nodeId });
+    }
+
     function nodeCardHtml(node) {
       const capBadge = node.capacity_status || 'unknown';
       const draining = node.draining ? '<span class="badge draining">draining</span>' : '';
@@ -6596,6 +6612,8 @@ NODES_ADMIN_HTML = """<!doctype html>
             <span>${node.tmux_session_count ?? 0} session${(node.tmux_session_count ?? 0) === 1 ? '' : 's'}</span>
             <span>heartbeat: ${heartbeatAge(node.last_heartbeat_at)}</span>
           </div>
+          ${node.endpoint === 'local' || node.id === 'local' ? '' :
+            `<a class="card-ssh" href="${sshTerminalUrl(node.id)}" target="_blank" rel="noopener">SSH Web</a>`}
           ${(node.overload_reasons && node.overload_reasons.length) ? `<div class="d-sessions-error" style="margin-top:8px">${node.overload_reasons.join('; ')}</div>` : ''}
         </div>`;
     }
@@ -6605,7 +6623,10 @@ NODES_ADMIN_HTML = """<!doctype html>
       if (!nodesCache.length) { container.innerHTML = '<div class="empty">Chưa có node nào đăng ký.</div>'; return; }
       container.innerHTML = nodesCache.map(nodeCardHtml).join('');
       container.querySelectorAll('.node-card').forEach((card) => {
-        card.addEventListener('click', () => { selectedNodeId = card.dataset.nodeId; renderCards(); loadDetail(selectedNodeId); });
+        card.addEventListener('click', (event) => {
+          if (event.target.closest('.card-ssh')) return;
+          selectedNodeId = card.dataset.nodeId; renderCards(); loadDetail(selectedNodeId);
+        });
       });
     }
 
@@ -6626,10 +6647,21 @@ NODES_ADMIN_HTML = """<!doctype html>
           <div class="d-actions">
             <button id="refreshDetailBtn" type="button">⟳ Refresh</button>
             <button id="testConnBtn" type="button"${isLocal ? ' disabled title="Node local luôn kết nối"' : ''}>Test connection</button>
+            ${!isLocal && node.platform === 'linux' ? '<button id="repairPairBtn" type="button">Repair connection</button>' : ''}
             <button id="drainBtn" type="button">${node.draining ? 'Resume (nhận session mới)' : 'Drain (ngừng nhận session mới)'}</button>
           </div>
         </div>
         <div class="d-msg" id="detailMsg"></div>
+        <section class="nc-ssh" aria-label="Quản lý SSH">
+          <div><b>SSH</b> <span id="nodeSshStatus" class="muted">Đang đọc trạng thái…</span></div>
+          <div id="nodeSshProfile" class="muted" style="font-size:12px;margin:4px 0"></div>
+          <div class="d-actions">
+            <button id="nodeSshSetup" type="button">Thiết lập SSH</button>
+            <button id="nodeSshVerify" type="button">Kiểm tra</button>
+            <button id="nodeSshOpen" type="button" disabled>Mở terminal</button>
+            <button id="nodeSshRevoke" type="button">Thu hồi key</button>
+          </div>
+        </section>
         <table>
           <thead><tr><th>Session</th><th>Node</th><th>Windows</th><th>Đã đính kèm</th></tr></thead>
           <tbody>
@@ -6639,7 +6671,56 @@ NODES_ADMIN_HTML = """<!doctype html>
         </table>
         <div id="nodeTransports"></div>`;
       renderOnboardingSection(nodeId);
+      const sshStatusEl = document.getElementById('nodeSshStatus');
+      const sshProfileEl = document.getElementById('nodeSshProfile');
+      const sshOpenEl = document.getElementById('nodeSshOpen');
+      async function refreshNodeSsh() {
+        const r = await api('/dashboard/api/nodes/' + encodeURIComponent(nodeId) + '/ssh');
+        const ssh = r.data || {};
+        sshStatusEl.textContent = ssh.status || ssh.error || 'UNKNOWN';
+        sshProfileEl.textContent = [ssh.username && ('user ' + ssh.username), ssh.address, ssh.port && ('port ' + ssh.port),
+          ssh.host_key_fingerprint, ssh.error || ssh.detail].filter(Boolean).join(' · ');
+        sshOpenEl.disabled = !(ssh.verified || ssh.connect_available);
+        sshOpenEl.title = (ssh.verified || ssh.connect_available) ? 'Mở SSH terminal an toàn; kết nối sẽ xác minh lại host key' : 'Cần xác minh SSH thành công trước';
+      }
+      async function sshAction(operation) {
+        sshStatusEl.textContent = operation === 'setup' ? 'Đang thiết lập…' : 'Đang kiểm tra…';
+        const r = await api('/dashboard/api/nodes/' + encodeURIComponent(nodeId) + '/ssh/' + operation, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+        });
+        const ssh = r.data || {};
+        sshStatusEl.textContent = ssh.status || ssh.error || ('HTTP ' + r.status);
+        sshProfileEl.textContent = [ssh.username && ('user ' + ssh.username), ssh.address, ssh.port && ('port ' + ssh.port),
+          ssh.host_key_fingerprint, ssh.error || ssh.reason || ssh.detail].filter(Boolean).join(' · ');
+        sshOpenEl.disabled = !(ssh.verified || ssh.connect_available || ssh.status === 'verified');
+        await refreshNodeSsh();
+      }
+      document.getElementById('nodeSshSetup').addEventListener('click', () => sshAction('setup'));
+      document.getElementById('nodeSshVerify').addEventListener('click', () => sshAction('verify'));
+      document.getElementById('nodeSshRevoke').addEventListener('click', async () => {
+        if (!window.confirm('Thu hồi đúng public key do Terminal MCP quản lý trên node này?')) return;
+        await sshAction('revoke');
+      });
+      sshOpenEl.addEventListener('click', () => {
+        if (!sshOpenEl.disabled) window.open(sshTerminalUrl(nodeId), '_blank', 'noopener');
+      });
+      refreshNodeSsh();
       document.getElementById('refreshDetailBtn').addEventListener('click', () => loadDetail(nodeId));
+      const repairButton = document.getElementById('repairPairBtn');
+      if (repairButton) repairButton.addEventListener('click', async () => {
+        await anOpen();
+        anOs = 'linux';
+        document.getElementById('anNodeId').value = nodeId;
+        anRepairNodeId = nodeId;
+        document.getElementById('anRepairApproved').checked = false;
+        document.getElementById('anRepairConsent').hidden = false;
+        document.getElementById('anProfiles').hidden = true;
+        document.getElementById('anAdvanced').hidden = true;
+        anPanel.querySelector('#anStepForm > .an-hint').textContent =
+          'Ubuntu/Linux dùng Tailscale và systemd. Mã có hiệu lực 15 phút, dùng một lần.';
+        anShow('anStepForm');
+        anPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
       document.getElementById('testConnBtn').addEventListener('click', async () => {
         const msg = document.getElementById('detailMsg');
         msg.textContent = 'Đang kiểm tra...'; msg.className = 'd-msg';
@@ -6755,7 +6836,9 @@ NODES_ADMIN_HTML = """<!doctype html>
     const anPanel = document.getElementById('addNodePanel');
     let anCatalog = null;        // last /onboard/profiles payload
     let anProfile = 'minimal';
+    let anOs = 'windows';
     let anGenerated = null;      // the one create-enrollment response, held only in this tab
+    let anRepairNodeId = null;   // set only by the registered node's Repair connection action
 
     function anShow(step) {
       for (const id of ['anStepOs', 'anStepForm', 'anStepDone']) {
@@ -6841,6 +6924,11 @@ NODES_ADMIN_HTML = """<!doctype html>
     async function anOpen() {
       anPanel.hidden = false;
       anGenerated = null;
+      anOs = 'windows';
+      anRepairNodeId = null;
+      document.getElementById('anNodeId').value = '';
+      document.getElementById('anRepairApproved').checked = false;
+      document.getElementById('anRepairConsent').hidden = true;
       anShow('anStepOs');
       const result = await api('/dashboard/api/nodes/onboard/profiles');
       if (!result.ok) {
@@ -6862,14 +6950,30 @@ NODES_ADMIN_HTML = """<!doctype html>
 
     for (const button of anPanel.querySelectorAll('.an-os')) {
       button.addEventListener('click', () => {
-        if (button.dataset.os !== 'windows') return;
-        anRenderProfiles();
-        anRenderConnectivity();
+        anOs = button.dataset.os;
+        // Linux fresh-add is the default. Repair consent is exposed only
+        // by the per-node Repair connection action in loadDetail().
+        document.getElementById('anRepairConsent').hidden = true;
+        document.getElementById('anProfiles').hidden = anOs === 'linux';
+        document.getElementById('anAdvanced').hidden = anOs === 'linux';
+        document.getElementById('anNodeId').placeholder = anOs === 'linux' ? 'macbook' : 'win-work';
+        anPanel.querySelector('#anStepForm > .an-hint').textContent = anOs === 'linux'
+          ? 'Ubuntu/Linux dùng Tailscale và systemd. Mã có hiệu lực 15 phút, dùng một lần.'
+          : 'Máy Windows này sẽ tự đăng ký, tự bật SSH và tự hoạt động lại sau khi khởi động lại.';
+        if (anOs === 'windows') { anRenderProfiles(); anRenderConnectivity(); }
         anSetMsg('anFormMsg', '');
         anShow('anStepForm');
         document.getElementById('anNodeId').focus();
       });
     }
+
+    document.getElementById('anNodeId').addEventListener('input', (event) => {
+      if (anRepairNodeId && event.target.value.trim() !== anRepairNodeId) {
+        anRepairNodeId = null;
+        document.getElementById('anRepairApproved').checked = false;
+        document.getElementById('anRepairConsent').hidden = true;
+      }
+    });
 
     document.getElementById('anGenerateBtn').addEventListener('click', async () => {
       const button = document.getElementById('anGenerateBtn');
@@ -6881,15 +6985,34 @@ NODES_ADMIN_HTML = """<!doctype html>
       }
       button.disabled = true;
       anSetMsg('anFormMsg', 'Đang tạo setup...', '');
+      const repairApproved = anOs === 'linux' && anRepairNodeId === nodeId
+        && document.getElementById('anRepairApproved').checked;
+      const enrollmentRequest = { node_id: nodeId, os: anOs, profile: anOs === 'linux' ? 'minimal' : anProfile,
+        connectivity };
+      if (repairApproved) enrollmentRequest.replace_existing = true;
       const result = await api('/dashboard/api/nodes/onboard/enrollments', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ node_id: nodeId, os: 'windows', profile: anProfile, connectivity }),
+        body: JSON.stringify(enrollmentRequest),
       });
       button.disabled = false;
       if (!result.ok) {
         const detail = result.data.detail || result.data.error || 'Lỗi';
-        anSetMsg('anFormMsg', result.data.error === 'NODE_ALREADY_EXISTS'
-          ? `Đã có node tên "${nodeId}". Chọn tên khác, hoặc xoá node cũ trước.` : detail, 'error');
+        if (result.data.error === 'NODE_ALREADY_EXISTS') {
+          anSetMsg('anFormMsg', 'Node "' + nodeId + '" đã được đăng ký. Không xóa node hiện có; mở chi tiết để tiếp tục cài đặt hoặc sửa kết nối.', 'error');
+          const goExisting = document.createElement('button');
+          goExisting.type = 'button';
+          goExisting.textContent = 'Mở node ' + nodeId;
+          goExisting.addEventListener('click', async () => {
+            anPanel.hidden = true;
+            selectedNodeId = nodeId;
+            renderCards();
+            await loadDetail(nodeId);
+            document.getElementById('detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+          });
+          document.getElementById('anFormMsg').append(' ', goExisting);
+        } else {
+          anSetMsg('anFormMsg', detail, 'error');
+        }
         return;
       }
       anGenerated = result.data;
@@ -7268,6 +7391,24 @@ NODES_ADMIN_HTML = """<!doctype html>
       const copyBtn = document.getElementById('anCopyCmdBtn');
       cmdEl.value = anGenerated.quick_install_command || '';
 
+      if (anOs === 'linux') {
+        document.querySelector('.an-helper').classList.add('linux-hidden');
+        document.querySelector('.an-manual').open = true;
+        const linuxSteps = document.querySelector('#anQuickBox .an-steps');
+        linuxSteps.replaceChildren();
+        const linuxStep = document.createElement('li');
+        linuxStep.textContent = 'On the Ubuntu machine, open a terminal and paste this one command. Tailscale must be connected.';
+        linuxSteps.append(linuxStep);
+        document.getElementById('anDownloadBtn').hidden = true;
+        document.getElementById('anCopyCodeBtn').hidden = true;
+        document.getElementById('anCopyCmdBtn').textContent = '📋 Copy Linux pairing command';
+      } else {
+        document.querySelector('.an-helper').classList.remove('linux-hidden');
+        document.getElementById('anDownloadBtn').hidden = false;
+        document.getElementById('anCopyCodeBtn').hidden = false;
+        document.getElementById('anCopyCmdBtn').textContent = '📋 Copy lệnh cài đặt';
+      }
+
       // A command longer than the Run dialog accepts would be silently
       // truncated on paste -- say so rather than let them find out.
       const note = document.getElementById('anPlatformNote');
@@ -7276,7 +7417,7 @@ NODES_ADMIN_HTML = """<!doctype html>
         notes.push('Lệnh dài hơn giới hạn của hộp Win + R — dùng cách thủ công bên dưới.');
       }
       if (!/Win/i.test(navigator.platform || '')) {
-        notes.push('Chạy lệnh này trên máy Windows cần thêm.');
+        if (anOs === 'windows') notes.push('Chạy lệnh này trên máy Windows cần thêm.');
       }
       note.textContent = notes.join(' ');
       note.hidden = notes.length === 0;
@@ -7314,13 +7455,37 @@ NODES_ADMIN_HTML = """<!doctype html>
       // is never removed from here on: anDecideCta only chooses which of
       // the three live meanings it carries.
       if (anDetectTimer) { clearInterval(anDetectTimer); anDetectTimer = null; }
-      anSetCtaMode('checking');
-      anDecideCta();
+      if (anOs === 'windows') {
+        anSetCtaMode('checking');
+        anDecideCta();
+      }
       // The status panel stays dark until the operator actually uses the
       // CTA -- generating a code is not yet an install to watch.
       if (anExpiryTimer) clearInterval(anExpiryTimer);
       tick();
       anExpiryTimer = setInterval(tick, 1000);
+
+      if (anOs === 'linux') {
+        anSetMsg('anDoneMsg', 'Dán lệnh trên máy Ubuntu. Tailscale phải đang kết nối; chi tiết lỗi sẽ hiện trong terminal.', '');
+        const fine = document.getElementById('anFine');
+        fine.replaceChildren();
+        for (const [label, value] of [
+          ['Node', anGenerated.enrollment.node_id],
+          ['Controller', anGenerated.controller_url],
+          ['Code expiry', new Date(anGenerated.enrollment.expires_at).toLocaleTimeString()],
+        ]) {
+          const row = document.createElement('div');
+          const strong = document.createElement('b');
+          strong.textContent = label + ': ';
+          const code = document.createElement('code');
+          code.textContent = value;
+          row.append(strong, code);
+          fine.append(row);
+        }
+        document.getElementById('anTrouble').textContent =
+          'Tailscale chưa sẵn sàng: kết nối tailnet rồi chạy lại lệnh. Mã hết hạn hoặc đã dùng: tạo mã mới.';
+        return;
+      }
 
       anSetMsg('anDoneMsg', '');
       const fine = document.getElementById('anFine');
@@ -12472,6 +12637,19 @@ WEBTERM_HTML = """<!doctype html>
     #banner.error { background:rgba(255,107,107,.15); color:var(--err) }
     #banner button { margin-left:10px; background:transparent; border:1px solid currentColor; border-radius:6px; color:inherit; padding:2px 8px; cursor:pointer; font:inherit; font-size:11px }
     #fontRow { display:flex; gap:2px }
+    #mobileInput { display:none; flex:0 0 auto; background:var(--panel); border-top:1px solid var(--line);
+      padding:6px 10px max(6px,env(safe-area-inset-bottom)); max-height:48vh; overflow-y:auto }
+    #mobileDraft, #mobileCopyFallback { width:100%; min-width:0; border:1px solid var(--line); border-radius:6px;
+      background:var(--bg); color:var(--text); font:16px/1.3 var(--mono); padding:7px; resize:vertical }
+    #mobileActions { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px }
+    #mobileActions button { min-height:44px; min-width:44px }
+    #mobileSend { background:#245c41; border-color:var(--green) }
+    #mobileStatus { font-size:11px; color:var(--muted); margin-top:4px; overflow-wrap:anywhere }
+    #mobileCopyFallback[hidden] { display:none }
+    @media (max-width:768px), (pointer:coarse) {
+      #mobileInput { display:block; max-height:48%; }
+      html, body { height:var(--webterm-viewport-height,100dvh) }
+    }
   </style>
 </head>
 <body>
@@ -12490,11 +12668,29 @@ WEBTERM_HTML = """<!doctype html>
   </header>
   <div id="banner"></div>
   <div id="termWrap"><div id="termHost"></div></div>
+  <section id="mobileInput" aria-label="Nhập lệnh terminal">
+    <textarea id="mobileDraft" rows="2" aria-label="Nhập hoặc dán lệnh" placeholder="Nhập hoặc dán lệnh SSH…" data-pty-input disabled
+      autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+    <div id="mobileActions">
+      <button class="hdr-btn" id="mobilePaste" type="button" data-pty-input disabled>Dán</button>
+      <button class="hdr-btn" id="mobileSendText" type="button" data-pty-input disabled title="Gửi nội dung, không nhấn Enter">Gửi</button>
+      <button class="hdr-btn" id="mobileSend" type="button" data-pty-input disabled title="Gửi nội dung rồi nhấn Enter">Gửi + Enter</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="interrupt" disabled>Ctrl+C</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="tab" disabled>Tab</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="up" aria-label="Mũi tên lên" disabled>↑</button>
+      <button class="hdr-btn" type="button" data-pty-input data-mobile-key="down" aria-label="Mũi tên xuống" disabled>↓</button>
+      <button class="hdr-btn" id="mobileCopy" type="button">Sao chép</button>
+    </div>
+    <div id="mobileStatus" role="status">Chờ kết nối. Dán lệnh vào ô, sau đó bấm Gửi + Enter để thực thi.</div>
+    <textarea id="mobileCopyFallback" rows="2" aria-label="Nội dung terminal để sao chép" readonly hidden></textarea>
+  </section>
   <script src="/dashboard/assets/xterm.js"></script>
   <script src="/dashboard/assets/xterm-addon-fit.js"></script>
   <script>
     const params = new URLSearchParams(location.search);
-    const sessionName = params.get('session') || '';
+    const sshMode = params.get('transport') === 'ssh';
+    const sshNodeId = params.get('node_id') || '';
+    const sessionName = sshMode ? `SSH ${sshNodeId}` : (params.get('session') || '');
     let takeover = params.get('takeover') === '1';
     document.getElementById('sessName').textContent = sessionName || '(thiếu tên session)';
 
@@ -12503,6 +12699,12 @@ WEBTERM_HTML = """<!doctype html>
     const attachPillEl = document.getElementById('attachPill');
     const bannerEl = document.getElementById('banner');
     const takeoverBtnEl = document.getElementById('takeoverBtn');
+    if (sshMode) {
+      takeoverBtnEl.hidden = true;
+      const backLink = document.querySelector('header a.back');
+      backLink.href = '/dashboard/nodes';
+      backLink.textContent = '← Danh sách node';
+    }
     const WS_PATH = '/dashboard/ws/terminal';
 
     const FONT_KEY = 'terminal-mcp:webterm-font-size';
@@ -12550,9 +12752,9 @@ WEBTERM_HTML = """<!doctype html>
     document.getElementById('fontMinusBtn').onclick = () => applyFontSize(fontSize - 1);
     document.getElementById('fontPlusBtn').onclick = () => applyFontSize(fontSize + 1);
 
-    if (!sessionName) {
+    if (!sessionName || (sshMode && !sshNodeId)) {
       connPillEl.textContent = '● lỗi'; connPillEl.className = 'pill err';
-      bannerEl.textContent = 'Thiếu tham số ?session=<tên session>.';
+      bannerEl.textContent = sshMode ? 'Thiếu node_id SSH.' : 'Thiếu tham số ?session=<tên session>.';
       bannerEl.className = 'show error';
       term.write('\\r\\n\\x1b[31mThiếu tham số session.\\x1b[0m\\r\\n');
       throw new Error('missing session param');
@@ -12562,12 +12764,170 @@ WEBTERM_HTML = """<!doctype html>
     let closedByUser = false;
     let reconnectAttempt = 0;
     let reconnectTimer = null;
-    let readonlyMode = false;
+    let readonlyMode = true;
+    let inputReady = false;
+    let inputAck = false;
+    let nextInputId = 0;
+    let pendingInput = null;
+    let uncertainInput = false;
     const textEncoder = new TextEncoder();
+    const mobileDraft = document.getElementById('mobileDraft');
+    const mobileStatus = document.getElementById('mobileStatus');
+    const mobileSend = document.getElementById('mobileSend');
+    const mobileSendText = document.getElementById('mobileSendText');
+    const mobileCopyFallback = document.getElementById('mobileCopyFallback');
+    const inputControls = document.querySelectorAll('[data-pty-input]');
+    const INPUT_FRAME_LIMIT = 65536; // Same as webterm.MAX_INPUT_FRAME_BYTES.
+
+    function canSendInput() {
+      return inputReady && !readonlyMode && ws && ws.readyState === WebSocket.OPEN;
+    }
+
+    const uncertainMessage = 'Một phần lệnh có thể đã đến terminal. Bản nháp được giữ lại. Kiểm tra terminal trước khi gửi lại.';
+
+    function updateInputControls() {
+      const enabled = !!canSendInput();
+      term.options.disableStdin = !enabled;
+      inputControls.forEach(control => { control.disabled = !enabled || !!pendingInput; });
+      mobileSend.disabled = !enabled || !inputAck || !!pendingInput;
+      mobileSendText.disabled = mobileSend.disabled;
+    }
+
+    function finishInput(message, uncertain) {
+      clearTimeout(pendingInput.timer);
+      pendingInput = null;
+      uncertainInput = uncertain;
+      updateInputControls();
+      mobileStatus.textContent = message;
+    }
+
+    function setInputReady(ready) {
+      inputReady = ready;
+      if (!ready && pendingInput) finishInput(uncertainMessage, true);
+      updateInputControls();
+      if (uncertainInput || pendingInput) return;
+      mobileStatus.textContent = !canSendInput()
+        ? 'Chưa kết nối hoặc chỉ có quyền xem. Không thể gửi lệnh.'
+        : inputAck
+          ? 'Dán vào ô rồi bấm Gửi + Enter để chạy, hoặc Gửi để chỉ nhập. Enter trong ô chỉ xuống dòng.'
+          : 'Kết nối này chưa hỗ trợ xác nhận gửi bản nháp.';
+    }
+
+    function sendInput(data) {
+      if (!canSendInput()) return false;
+      const bytes = textEncoder.encode(data);
+      if (bytes.length > INPUT_FRAME_LIMIT) {
+        mobileStatus.textContent = 'Lệnh quá dài (tối đa 64 KiB). Hãy chia nhỏ.';
+        return false;
+      }
+      try { ws.send(bytes); return true; }
+      catch (error) {
+        mobileStatus.textContent = 'Không gửi được lệnh. Kiểm tra kết nối.';
+        return false;
+      }
+    }
+
+    // Bracketed-paste end marker must never come from the draft itself: it would end the
+    // paste early and let the remainder run as typed keystrokes.
+    const PASTE_START = '\\x1b[200~', PASTE_END = '\\x1b[201~';
+    function draftPayload(draft, withEnter) {
+      const command = draft.replace(/\\r\\n|\\n|\\r/g, '\\r');
+      if (withEnter) return command.endsWith('\\r') ? command : command + '\\r';
+      const body = command.replace(/\\r+$/, '');
+      if (!body.includes('\\r')) return body;
+      // Multiline without Enter: only safe as a bracketed paste the running program asked
+      // for; otherwise every embedded newline would execute a line.
+      if (!term.modes.bracketedPasteMode) return null;
+      return PASTE_START + body.split('\\x1b[201~').join('') + PASTE_END;
+    }
+
+    function submitDraft(withEnter) {
+      if (!canSendInput() || !inputAck || pendingInput) return;
+      const socket = ws;
+      const draft = mobileDraft.value;
+      const data = draftPayload(draft, withEnter);
+      if (data === '') return;  // Gửi on an empty or newline-only draft sends nothing.
+      if (data === null) {
+        mobileStatus.textContent = 'Nội dung nhiều dòng: chương trình này không hỗ trợ dán an toàn. Dùng Gửi + Enter, hoặc gửi từng dòng.';
+        return;
+      }
+      const size = textEncoder.encode(data).length;
+      if (size > INPUT_FRAME_LIMIT) {
+        mobileStatus.textContent = 'Lệnh quá dài (tối đa 64 KiB). Hãy chia nhỏ.';
+        return;
+      }
+      if (uncertainInput && !confirm(uncertainMessage + ' Bạn vẫn muốn gửi?')) return;
+      const id = ++nextInputId;
+      try { socket.send(JSON.stringify({ type: 'input', id, data })); }
+      catch (error) {
+        mobileStatus.textContent = uncertainInput ? uncertainMessage : 'Không gửi được lệnh. Bản nháp được giữ lại.';
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (ws !== socket || pendingInput?.id !== id) return;
+        setInputReady(false);
+        socket.close();
+      }, 5000);
+      pendingInput = { id, size, draft, timer };
+      updateInputControls();
+      mobileStatus.textContent = 'Đang chờ terminal xác nhận đã nhận dữ liệu…';
+    }
+    mobileSend.onclick = () => submitDraft(true);
+    mobileSendText.onclick = () => submitDraft(false);
+
+    document.getElementById('mobilePaste').onclick = async () => {
+      if (!canSendInput() || pendingInput) return;
+      const socket = ws;
+      const original = mobileDraft.value;
+      const start = mobileDraft.selectionStart, end = mobileDraft.selectionEnd;
+      try {
+        const value = await navigator.clipboard.readText();
+        if (ws !== socket || !canSendInput() || pendingInput || mobileDraft.value !== original ||
+            mobileDraft.selectionStart !== start || mobileDraft.selectionEnd !== end) return;
+        mobileDraft.setRangeText(value, start, end, 'end');
+        mobileStatus.textContent = 'Đã dán vào ô. Chưa gửi lệnh.';
+      } catch (error) {
+        if (ws !== socket || !canSendInput() || pendingInput) return;
+        mobileDraft.focus();
+        mobileStatus.textContent = 'Nhấn giữ trong ô nhập để chọn Dán bằng bàn phím iPhone.';
+      }
+    };
+
+    const mobileKeys = { interrupt:'\\x03', tab:'\\t', up:'\\x1b[A', down:'\\x1b[B' };
+    document.querySelectorAll('[data-mobile-key]').forEach(button => {
+      button.onclick = () => sendInput(mobileKeys[button.dataset.mobileKey]);
+    });
+
+    document.getElementById('mobileCopy').onclick = async () => {
+      let output = term.getSelection();
+      if (!output) {
+        const buffer = term.buffer.active;
+        const lines = [];
+        for (let row = 0; row < term.rows; row++) {
+          const line = buffer.getLine(buffer.viewportY + row);
+          if (line) lines.push(line.translateToString(true));
+        }
+        output = lines.join('\\n');
+      }
+      if (!output) { mobileStatus.textContent = 'Chưa có nội dung để sao chép.'; return; }
+      try {
+        await navigator.clipboard.writeText(output);
+        mobileCopyFallback.hidden = true;
+        mobileCopyFallback.value = '';
+        mobileStatus.textContent = 'Đã sao chép nội dung terminal.';
+      } catch (error) {
+        mobileCopyFallback.value = output;
+        mobileCopyFallback.hidden = false;
+        mobileCopyFallback.focus();
+        mobileCopyFallback.select();
+        mobileStatus.textContent = 'Nhấn giữ nội dung bên dưới để sao chép.';
+      }
+    };
+    setInputReady(false);
 
     function wsUrl() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const q = new URLSearchParams({ session: sessionName });
+      const q = sshMode ? new URLSearchParams({ transport: 'ssh', node_id: sshNodeId }) : new URLSearchParams({ session: sessionName });
       if (takeover) q.set('takeover', '1');
       return `${proto}//${location.host}${WS_PATH}?${q.toString()}`;
     }
@@ -12593,33 +12953,69 @@ WEBTERM_HTML = """<!doctype html>
       reconnectTimer = setTimeout(connect, delayMs);
     }
 
-    function connect() {
+    let checkingSsh = false;
+    async function connect() {
       clearTimeout(reconnectTimer);
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      inputAck = false;
+      setInputReady(false);
+      if (sshMode) {
+        if (checkingSsh || closedByUser) return;
+        checkingSsh = true;
+        try {
+          const response = await fetch('/dashboard/api/nodes/' + encodeURIComponent(sshNodeId) + '/ssh', { cache: 'no-store' });
+          if (response.redirected || response.status === 401 || response.status === 403) {
+            throw new Error('Hãy đăng nhập lại dashboard và kiểm tra quyền truy cập.');
+          }
+          if (!response.ok) throw new Error('Không đọc được trạng thái SSH (HTTP ' + response.status + ').');
+          const ssh = await response.json();
+          if (!(ssh.verified || ssh.connect_available)) {
+            const reasons = {
+              not_configured: 'Mở chi tiết node và chọn Thiết lập SSH.',
+              needs_admin: 'Node cần quản trị viên hoàn tất thiết lập OpenSSH.',
+              route_collision: 'Đường kết nối đang trỏ tới dịch vụ SSH khác.',
+              host_key_mismatch: 'Khóa máy chủ SSH khác với khóa đã xác minh.',
+              offline: 'Node đang offline.',
+            };
+            throw new Error(reasons[ssh.status] || ('Kiểm tra SSH trong chi tiết node (' + (ssh.status || 'unknown') + ').'));
+          }
+        } catch (error) {
+          connPillEl.textContent = '● SSH chưa sẵn sàng'; connPillEl.className = 'pill err';
+          setBanner(error.message, 'error');
+          return;
+        } finally {
+          checkingSsh = false;
+        }
+        if (closedByUser) return;
+      }
       connPillEl.textContent = '● đang kết nối…'; connPillEl.className = 'pill';
-      ws = new WebSocket(wsUrl());
-      ws.binaryType = 'arraybuffer';
+      const socket = new WebSocket(wsUrl());
+      ws = socket;
+      socket.binaryType = 'arraybuffer';
 
-      ws.onopen = () => {
+      socket.onopen = () => {
+        if (ws !== socket) return;
         reconnectAttempt = 0;
         setBanner('', '');
         sendResize();
       };
 
-      ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (ws !== socket) return;
         if (typeof event.data === 'string') {
           let payload = null;
           try { payload = JSON.parse(event.data); } catch (error) { return; }
           if (!payload || typeof payload !== 'object') return;
           if (payload.type === 'ready') {
-            readonlyMode = !!payload.readonly;
+            readonlyMode = payload.readonly !== false;
+            inputAck = payload.input_ack === true;
+            setInputReady(!closedByUser && socket.readyState === WebSocket.OPEN);
             connPillEl.textContent = '● LIVE'; connPillEl.className = 'pill on';
             modePillEl.style.display = '';
             if (readonlyMode) {
               modePillEl.textContent = '👁 Chỉ xem'; modePillEl.className = 'pill warn';
-              term.options.disableStdin = true;
             } else {
               modePillEl.textContent = '⌨ Có thể gõ'; modePillEl.className = 'pill on';
-              term.options.disableStdin = false;
             }
             if (typeof payload.attached === 'boolean') {
               attachPillEl.style.display = '';
@@ -12627,7 +13023,19 @@ WEBTERM_HTML = """<!doctype html>
               attachPillEl.className = payload.attached ? 'pill warn' : 'pill';
               takeoverBtnEl.style.display = (payload.attached && !readonlyMode && !takeover) ? '' : 'none';
             }
+          } else if (payload.type === 'input_ack' && pendingInput?.id === payload.id && canSendInput()) {
+            if (payload.complete === true && payload.forwarded === pendingInput.size) {
+              if (mobileDraft.value === pendingInput.draft) mobileDraft.value = '';
+              finishInput('PTY đã nhận toàn bộ dữ liệu. Chưa xác nhận lệnh đã chạy.', false);
+            } else if (payload.complete === false && payload.forwarded === 0) {
+              finishInput('PTY chưa nhận dữ liệu. Bản nháp được giữ lại.', uncertainInput);
+            } else {
+              inputReady = false;
+              finishInput(uncertainMessage, true);
+              socket.close();
+            }
           } else if (payload.type === 'closed') {
+            setInputReady(false);
             setBanner('Phiên attach đã kết thúc (tiến trình tmux thoát hoặc session bị đóng).', 'error');
           }
           return;
@@ -12635,7 +13043,9 @@ WEBTERM_HTML = """<!doctype html>
         term.write(new Uint8Array(event.data));
       };
 
-      ws.onclose = (event) => {
+      socket.onclose = (event) => {
+        if (ws !== socket) return;
+        setInputReady(false);
         if (closedByUser) return;
         if (event.code >= 4400 && event.code < 4500) {
           // Server-side refusal (auth/permission/not-found) -- never a
@@ -12651,17 +13061,15 @@ WEBTERM_HTML = """<!doctype html>
         }
         scheduleReconnect();
       };
-      ws.onerror = () => { /* onclose always follows; handled there */ };
+      socket.onerror = () => { if (ws === socket) setInputReady(false); /* onclose handles reconnect */ };
     }
 
-    term.onData((data) => {
-      if (readonlyMode) return;
-      ws && ws.readyState === WebSocket.OPEN && ws.send(textEncoder.encode(data));
-    });
+    term.onData((data) => { sendInput(data); });
 
     takeoverBtnEl.onclick = () => {
       if (!confirm('Chiếm quyền sẽ ngắt kết nối của client khác đang gắn vào session này (không mất dữ liệu, chỉ ngắt kết nối xem). Tiếp tục?')) return;
       takeover = true;
+      setInputReady(false);
       closedByUser = true;
       if (ws) ws.close();
       closedByUser = false;
@@ -12685,7 +13093,19 @@ WEBTERM_HTML = """<!doctype html>
       });
     }
     window.addEventListener('resize', requestFit);
-    if (window.visualViewport) window.visualViewport.addEventListener('resize', requestFit);
+    if (window.visualViewport) {
+      const syncViewport = () => {
+        const v = window.visualViewport;
+        if (window.matchMedia('(max-width:768px), (pointer:coarse)').matches && Math.abs(v.scale - 1) < 0.01) {
+          document.documentElement.style.setProperty('--webterm-viewport-height', Math.floor(v.height) + 'px');
+        } else {
+          document.documentElement.style.removeProperty('--webterm-viewport-height');
+        }
+        requestFit();
+      };
+      window.visualViewport.addEventListener('resize', syncViewport);
+      syncViewport();
+    }
     new ResizeObserver(requestFit).observe(document.getElementById('termWrap'));
 
     document.addEventListener('visibilitychange', () => {
@@ -13366,6 +13786,11 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         # server_http.py's real main() always passes an explicit,
         # persistent ConnectionStore instead of relying on this fallback.
         connection_store = ConnectionStore(ephemeral_db_path("connections", "connections.db"))
+    from .node_ssh import NodeSSHService
+    node_ssh_service = getattr(server, "node_ssh_service", None)
+    if node_ssh_service is None:
+        node_ssh_service = NodeSSHService(controller, connection_store.path.parent / "node-ssh", audit=terminal.audit)
+        server.node_ssh_service = node_ssh_service
     if projects is None:
         projects = getattr(queue, "projects", None)
     if agents is None:
@@ -13508,6 +13933,10 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         except Exception:  # noqa: BLE001
             _log.exception("could not record node %s's token for rotation -- "
                            "it will authenticate via the legacy env var", node_id)
+
+    def _replace_node_token(node_id: str, token: str) -> None:
+        credentials.replace(node_id, token, reason="approved_pairing_repair")
+        os.environ[node_token_env_var(node_id)] = token
     if onboarding is None:
         # SAME private-temp-file discipline as connection_store/queue/pm
         # above: an ad-hoc caller (every test that does not pass one)
@@ -13526,6 +13955,7 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
                             terminal.config.nodes.onboarding.rescue.port_range_end)),
             audit=terminal.audit,
             token_env_setter=_manage_node_token,
+            replace_token_setter=_replace_node_token,
         )
 
     def _origin_allowed(request: Request) -> bool:
@@ -14664,6 +15094,57 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
                        "counts": {}}
         payload["expanded_tail_lines"] = EXPANDED_TAIL_LINES
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/session-cleanup-preview", methods=["GET"], include_in_schema=False)
+    async def dashboard_session_cleanup_preview(request: Request) -> JSONResponse:
+        blocked, _identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        reconciler = getattr(server, "session_reconciler", None)
+        if reconciler is None:
+            return JSONResponse({"error": "SESSION_LIFECYCLE_UNAVAILABLE"}, status_code=503)
+        try:
+            report = await anyio.to_thread.run_sync(reconciler.inspect)
+            rows = report.get("sessions", [])
+            capacity = []
+            for node in controller.list_nodes():
+                node_id = node.id
+                node_rows = [row for row in rows if row.get("node_id") == node_id and row.get("session") != "*"]
+                count = node.tmux_session_count
+                limit = node.max_sessions
+                capacity.append({"node_id": node_id, "node_name": node.display_name, "status": node.status,
+                                 "capacity_status": node.capacity_status, "sessions": count,
+                                 "max_sessions": limit,
+                                 "available": max(0, limit - count) if isinstance(limit, int)
+                                 and isinstance(count, int) else None,
+                                 "cleanup_candidates": sum(row.get("action") == "close" for row in node_rows),
+                                 "idle": sum(row.get("pane_state") == "IDLE" for row in node_rows),
+                                 "blocked": sum(row.get("lifecycle_state") == "BLOCKED" for row in node_rows),
+                                 "protected": sum(row.get("classification") == "PROTECTED" for row in node_rows)})
+            return JSONResponse({**report, "capacity_by_node": capacity},
+                                headers={"Cache-Control": "no-store"})
+        except Exception as exc:  # noqa: BLE001 -- preserve preview as an explicit error
+            return JSONResponse({"error": "SESSION_CLEANUP_PREVIEW_FAILED",
+                                 "detail": f"{type(exc).__name__}: {exc}"}, status_code=503)
+
+    @server.custom_route("/dashboard/api/session-cleanup-safe", methods=["POST"], include_in_schema=False)
+    async def dashboard_session_cleanup_safe(request: Request) -> JSONResponse:
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        if _role(identity) not in ("operator", "owner"):
+            return JSONResponse({"error": "OPERATOR_REQUIRED"}, status_code=403)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            return JSONResponse({"error": "CONFIRMATION_REQUIRED"}, status_code=400)
+        reconciler = getattr(server, "session_reconciler", None)
+        if reconciler is None:
+            return JSONResponse({"error": "SESSION_LIFECYCLE_UNAVAILABLE"}, status_code=503)
+        result = await anyio.to_thread.run_sync(lambda: reconciler.run(dry_run=False))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @server.custom_route("/dashboard/ai-usage", methods=["GET"], include_in_schema=False)
     async def dashboard_ai_usage_page(request: Request) -> HTMLResponse | JSONResponse:
@@ -17757,6 +18238,40 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         if not _origin_allowed(websocket):
             await websocket.close(code=4403)
             return
+        if websocket.query_params.get("transport") == "ssh":
+            blocked, _identity = _mutation_guard(websocket)
+            if blocked is not None or not terminal.config.permissions.terminal_input:
+                await websocket.close(code=4403)
+                return
+            node_id = websocket.query_params.get("node_id", "")
+            try:
+                verified = await anyio.to_thread.run_sync(lambda: node_ssh_service.verify(node_id))
+                if verified.get("status") != "verified":
+                    await websocket.close(code=4404, reason=str(verified.get("status") or "ssh_not_ready")[:100])
+                    return
+                argv = node_ssh_service.connect_argv(node_id)
+            except (ValueError, OSError):
+                await websocket.close(code=4404)
+                return
+            from .webterm import SshWebTerminalProcess
+            await websocket.accept()
+            try:
+                proc = await anyio.to_thread.run_sync(lambda: SshWebTerminalProcess(argv, readonly=False))
+            except OSError:
+                await websocket.send_json({"type": "closed", "reason": "ssh_client_unavailable"})
+                await websocket.close()
+                return
+            terminal.audit.record(action="node_ssh_terminal_open", session=None, node_id=node_id,
+                                  result="OPENED", source_transport="dashboard")
+            try:
+                await websocket.send_json({"type": "ready", "session": "managed-ssh-terminal",
+                                           "readonly": False, "input_ack": True})
+                await pump_websocket(websocket, proc)
+            finally:
+                await anyio.to_thread.run_sync(proc.close)
+                terminal.audit.record(action="node_ssh_terminal_close", session=None, node_id=node_id,
+                                      result="DETACHED", source_transport="dashboard")
+            return
         session = websocket.query_params.get("session", "")
         takeover_requested = websocket.query_params.get("takeover") == "1"
         if not valid_session_name(session):
@@ -17821,7 +18336,7 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         )
         try:
             await websocket.send_json({"type": "ready", "session": session, "readonly": not input_enabled,
-                                       "attached": access.get("attached", False)})
+                                       "attached": access.get("attached", False), "input_ack": True})
             await pump_websocket(websocket, proc)
         finally:
             await anyio.to_thread.run_sync(proc.close)
@@ -17940,6 +18455,54 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
             return {"nodes": [_node_to_dict(n) for n in nodes], "controller_endpoints": endpoints}
 
         result = await anyio.to_thread.run_sync(_compute)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/nodes/{node_id}/ssh", methods=["GET"], include_in_schema=False)
+    async def node_ssh_status(request: Request) -> JSONResponse:
+        blocked, _identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        node_id = request.path_params.get("node_id", "")
+        try:
+            from .remote_connect import validate_node_id
+            validate_node_id(node_id)
+        except ValueError:
+            return JSONResponse({"status": "error", "error": "INVALID_NODE_ID"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        result = await anyio.to_thread.run_sync(lambda: node_ssh_service.status(node_id))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/nodes/{node_id}/ssh/{operation}", methods=["POST"], include_in_schema=False)
+    async def node_ssh_mutation(request: Request) -> JSONResponse:
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        node_id, operation = request.path_params.get("node_id", ""), request.path_params.get("operation", "")
+        try:
+            from .remote_connect import validate_node_id
+            validate_node_id(node_id)
+        except ValueError:
+            return JSONResponse({"status": "error", "error": "INVALID_NODE_ID"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        if operation not in {"setup", "verify", "revoke"}:
+            return JSONResponse({"status": "error", "error": "INVALID_OPERATION"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        # Profile fields always come from the registered node and authenticated
+        # node operation. Request bodies cannot override host/user/key/command.
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"status": "error", "error": "INVALID_REQUEST"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        if body not in ({}, None):
+            return JSONResponse({"status": "error", "error": "INVALID_REQUEST"}, status_code=400,
+                                headers={"Cache-Control": "no-store"})
+        result = await anyio.to_thread.run_sync(lambda: getattr(node_ssh_service, operation)(node_id))
+        terminal.audit.record(action=f"node_ssh_{operation}", session=None,
+                              result=str(result.get("status") or "UNKNOWN"),
+                              reason=str(result.get("error") or result.get("reason") or "")[:200] or None,
+                              source_transport="dashboard", actor=getattr(identity, "subject", None),
+                              node_id=node_id)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @server.custom_route("/dashboard/api/node", methods=["GET"], include_in_schema=False)
@@ -18489,12 +19052,22 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         except ValueError:
             return JSONResponse({"error": "INVALID_REQUEST"}, status_code=400)
 
+        from .node_registry import valid_nonnegative_integer
+        raw_count = body.get("tmux_session_count")
+        if not valid_nonnegative_integer(raw_count):
+            return JSONResponse({"error": "INVALID_CAPACITY_EVIDENCE",
+                                 "field": "tmux_session_count"}, status_code=422)
+        metrics_raw = body.get("metrics") or {}
+        for field in ("disk_total_bytes", "disk_used_bytes", "disk_free_bytes"):
+            value = metrics_raw.get(field)
+            if value is not None and not valid_nonnegative_integer(value):
+                return JSONResponse({"error": "INVALID_CAPACITY_EVIDENCE", "field": field}, status_code=422)
+
         def _compute() -> dict:
             from .host_metrics import NodeMetrics
-            metrics_raw = body.get("metrics") or {}
             metrics = NodeMetrics(**{k: metrics_raw.get(k) for k in NodeMetrics.__dataclass_fields__})
             node = controller.receive_remote_heartbeat(
-                node_id, metrics=metrics, tmux_session_count=int(body.get("tmux_session_count") or 0),
+                node_id, metrics=metrics, tmux_session_count=raw_count,
                 agent_counts=dict(body.get("agent_counts") or {}),
                 agent_types=tuple(body.get("agent_types") or ()),
                 agent_version=body.get("agent_version"), labels=tuple(body.get("labels") or ()),
@@ -18946,14 +19519,24 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         connectivity = body.get("connectivity") if isinstance(body.get("connectivity"), dict) else {}
 
         def _compute() -> dict:
-            created = onboarding.create_enrollment(
-                node_id=body.get("node_id"), display_name=body.get("display_name"),
-                os_name=(body.get("os") or "windows"), profile=(body.get("profile") or "minimal"),
-                connectivity=connectivity, created_by=(identity.email if identity else None),
-                hostname_hint=body.get("hostname"))
-            node_id = created["enrollment"]["node_id"]
+            os_name = body.get("os") or "windows"
             controller_urls = onboarding.controller_urls(request_base_url=_request_base_url(request))
             controller_url = controller_urls[0]
+            if os_name == "linux" and not controller_url.startswith("https://"):
+                raise ValueError("Configure nodes.onboarding.bootstrap_origin as a trusted HTTPS URL before Linux pairing")
+            created = onboarding.create_enrollment(
+                node_id=body.get("node_id"), display_name=body.get("display_name"),
+                os_name=os_name, profile=(body.get("profile") or "minimal"),
+                connectivity=connectivity, created_by=(identity.email if identity else None),
+                hostname_hint=body.get("hostname"),
+                replace_existing=(body.get("replace_existing") is True))
+            node_id = created["enrollment"]["node_id"]
+            if created["enrollment"]["os"] == "linux":
+                created["quick_install_command"] = build_linux_pair_command(
+                    controller_url=controller_url, node_id=node_id, enrollment_code=created["code"])
+                created["install_script_path"] = "/enroll/linux-pair.sh"
+                created["controller_url"] = controller_url
+                return created
             script = render_setup_script(
                 enrollment_code=created["code"], controller_url=controller_url, node_id=node_id,
                 display_name=created["enrollment"]["display_name"], profile=created["enrollment"]["profile"],
@@ -19113,12 +19696,19 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         if not code or not hostname:
             return JSONResponse({"error": "INVALID_REQUEST", "detail": "code and hostname are required"},
                                 status_code=400, headers={"Cache-Control": "no-store"})
+        platform = str(body.get("platform") or "windows")[:32].lower()
+        # Uvicorn trusts forwarded scheme only from the local TLS proxy;
+        # never trust an arbitrary caller-supplied X-Forwarded-Proto.
+        if platform in ("linux", "macos") and request.url.scheme != "https":
+            return JSONResponse({"error": "HTTPS_REQUIRED",
+                                 "detail": "Linux/macOS pairing credentials are returned only over HTTPS"},
+                                status_code=400, headers={"Cache-Control": "no-store"})
         addresses = body.get("addresses") if isinstance(body.get("addresses"), dict) else {}
 
         def _compute() -> dict:
             return onboarding.consume_enrollment(
                 code, hostname=hostname, source_ip=source,
-                platform=str(body.get("platform") or "windows")[:32],
+                platform=platform,
                 addresses=addresses, rescue_public_key=body.get("rescue_public_key"),
                 agent_version=str(body.get("script_version") or "")[:64] or None,
                 request_base_url=_request_base_url(request))
@@ -19337,6 +19927,17 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
             "X-Terminal-Mcp-Setup-Version": SETUP_SCRIPT_VERSION,
             "X-Terminal-Mcp-Setup-Sha256": script_fingerprint(text),
             "Content-Disposition": 'attachment; filename="windows-setup.ps1"',
+        })
+
+    @server.custom_route("/enroll/linux-pair.sh", methods=["GET"], include_in_schema=False)
+    async def enroll_linux_pair_script(request: Request) -> Response:
+        """Secret-free Linux installer; the one-time code is a runtime arg."""
+        if not terminal.config.nodes.onboarding.enabled:
+            return PlainTextResponse("Terminal MCP node onboarding is disabled on this controller.\n",
+                                     status_code=403)
+        return PlainTextResponse(render_linux_pair_script(), media_type="text/plain; charset=utf-8", headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": 'attachment; filename="terminal-mcp-linux-pair.sh"',
         })
 
     # ---------------------------------------------------------------- Project Backlog

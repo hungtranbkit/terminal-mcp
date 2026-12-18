@@ -81,8 +81,13 @@ class NodeHealthService:
         self.policies[node_id] = policy
 
     def _delay(self, failures: int) -> float:
+        # Cap the exponent: past ~2**60 the delay is far above any sane
+        # backoff_max_seconds, and 2 ** 1024 overflows float, which raised in
+        # _failure before the failure was recorded (live: node `win` froze at
+        # 1024 failures with no next_retry_at and was re-probed on every
+        # fleet listing, each probe a 10 s transport timeout).
         base = min(self.config.backoff_max_seconds,
-                   self.config.backoff_base_seconds * (2 ** max(0, failures - 1)))
+                   self.config.backoff_base_seconds * (2 ** min(60, max(0, failures - 1))))
         spread = base * self.config.backoff_jitter_ratio
         return min(self.config.backoff_max_seconds,
                    max(1.0, base + self.jitter(-spread, spread)))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import base64
 import binascii
@@ -40,7 +41,7 @@ from .session_knowledge import SessionKnowledgeStore, make_instance_id
 from .session_registry import SessionRegistryStore, instance_identity, linked_worktree_root
 from .session_resource import (ContextPolicy, build_resource_block,
                               parse_session_resources, probe_git_state)
-from .status import classify_status, detect_waiting_input
+from .status import classify_permission_request, classify_status, detect_waiting_input
 from .submit_watchdog import (ACK_ACCEPTED, ACK_NODE_UNAVAILABLE, ACK_RUNNING, ACK_STUCK, Submission,
                                SubmissionStore, SubmissionSweeper, VerifiedSubmitWatchdog, WatchdogConfig)
 from .tmux import SEND_TEXT_ENTER_SETTLE_SECONDS, TmuxClient, TmuxError, iso_timestamp
@@ -203,6 +204,23 @@ WIDE_VERIFY_ADAPTERS = {"codex", "claude"}
 # needlessly failing one of them.
 PANE_LEASE_WAIT_SECONDS = 5.0
 PANE_LEASE_POLL_INTERVAL_SECONDS = 0.1
+# P1 #6: heartbeat renewal for the two expiring holds a send takes -- the
+# pane lease (DEFAULT_LEASE_TTL_SECONDS=20) and, when keyed, the
+# idempotency claim (stale after 30s, audit.py). Neither was renewed, so a
+# send slower than those TTLs -- config-legal on its own: composer grace
+# alone may be 30s, before settle, recovery polls and 10s tmux subprocess
+# stalls -- silently lost both: another process could take the pane
+# mid-send, and a same-key retry reclaimed the claim and dispatched a
+# second time. While a send is in progress a heartbeat thread now renews
+# both, owner-token checked (lease owner_id / claim_owner, both the
+# attempt's correlation_id), every interval below. Renewal is BOUNDED:
+# after PANE_LEASE_RENEW_MAX_SECONDS it stops and the holds expire
+# naturally, so a genuinely wedged send still frees the pane/key for
+# crash recovery instead of holding them forever -- and the owner-checked
+# receipt store means even that late caller cannot clobber a newer
+# owner's stored receipt.
+PANE_LEASE_RENEW_INTERVAL_SECONDS = 5.0
+PANE_LEASE_RENEW_MAX_SECONDS = 300.0
 
 
 def _extract_composer_text(snapshot: list[str]) -> str:
@@ -1554,6 +1572,14 @@ class TerminalService:
             output = "\n".join(self.tmux.capture_lines(session, 80))
             state, input_required, reason = classify_status(info, output)
             last_output = "\n".join(output.splitlines()[-20:])
+            permission_request = (
+                classify_permission_request(
+                    output,
+                    cwd=info.pane_current_path,
+                    allowed_roots=self.config.session_lifecycle.allowed_cwd_roots,
+                )
+                if state == "WAITING_INPUT" else None
+            )
             payload = {
                 "session": session,
                 "exists": True,
@@ -1581,7 +1607,17 @@ class TerminalService:
                 # ControllerService.terminal_status's own node-routed
                 # response unchanged, same as every other field here).
                 "cwd": info.pane_current_path or None,
+                # Instance identity of the exact tmux session observed, so a
+                # caller routing by a recorded owner can verify the live
+                # session is that instance -- not a same-name recreation.
+                # Additive; None when the backend does not know it.
+                "session_id": info.session_id or None,
+                "created_epoch": info.created_epoch or None,
+                "instance_id": (f"{info.session_id}@{info.created_epoch}"
+                                if info.session_id and info.created_epoch else None),
             }
+            if permission_request:
+                payload["permission_request"] = permission_request
             # P0 HOTFIX (task: "P0 WINDOWS SESSION STATE-LOSS / STALE
             # STREAM", item 7's own health-metadata requirement): only
             # ever present for a backend that actually supervises a real
@@ -1696,6 +1732,63 @@ class TerminalService:
             if self.leases.acquire(lock_key, owner_id, ttl_seconds=DEFAULT_LEASE_TTL_SECONDS):
                 return True
         return False
+
+    @contextlib.contextmanager
+    def _send_heartbeat(self, lock_key: str, owner_id: str,
+                        idempotency_key: str | None = None):
+        """Renew this attempt's pane lease + idempotency claim while its
+        send is in progress (P1 #6; see PANE_LEASE_RENEW_* above).
+
+        Yields a small state dict: set ``state["lease_held"] = True``
+        once the pane lease is acquired (before that there is nothing to
+        renew, and a renew attempt would correctly fail as not-the-
+        holder) and back to False just before releasing it. The claim
+        is renewed from entry, so the bounded wait for a busy pane also
+        counts as in-progress rather than towards staleness. A renew
+        that returns False (ownership already lost -- reclaimed after
+        the renewal bound, or settled) is recorded in ``state["lost"]``
+        and that hold is not renewed again: both renewals are
+        owner-checked in their WHERE clauses, so this thread cannot
+        extend a newer owner's lease or claim. Transient store errors
+        are swallowed and retried next interval; the send itself is
+        never failed by its heartbeat."""
+        state: dict[str, Any] = {"lease_held": False, "lost": [],
+                                 "claim_key": idempotency_key}
+        stop = threading.Event()
+
+        def beat() -> None:
+            started = time.monotonic()
+            while not stop.wait(PANE_LEASE_RENEW_INTERVAL_SECONDS):
+                if time.monotonic() - started > PANE_LEASE_RENEW_MAX_SECONDS:
+                    return  # bounded: let the holds expire for recovery
+                if state["claim_key"] is not None:
+                    try:
+                        if not self.audit.renew_idempotency_claim(state["claim_key"], owner_id):
+                            state["lost"].append("claim")
+                            state["claim_key"] = None
+                    except Exception:  # noqa: BLE001 -- heartbeat must not kill the send
+                        pass
+                if state["lease_held"]:
+                    try:
+                        if not self.leases.renew(lock_key, owner_id,
+                                                 ttl_seconds=DEFAULT_LEASE_TTL_SECONDS):
+                            state["lost"].append("lease")
+                            state["lease_held"] = False
+                    except Exception:  # noqa: BLE001 -- heartbeat must not kill the send
+                        pass
+
+        thread = threading.Thread(target=beat, daemon=True,
+                                  name=f"send-heartbeat-{owner_id[:8]}")
+        thread.start()
+        try:
+            yield state
+        finally:
+            stop.set()
+            # Bounded join: a renew stuck in sqlite (10s timeout) must not
+            # stall the completed send. A stray late renew is harmless --
+            # both are owner-checked and fail once the receipt is stored
+            # or the lease released/reclaimed.
+            thread.join(timeout=1.0)
 
     # Evidence-code vocabulary for the `evidence` receipt field (P6/P2,
     # docs/prompt-submission.md) -- deliberately just ONE honest code per
@@ -1815,6 +1908,11 @@ class TerminalService:
         result; see AuditStore.claim_idempotency_key), in which case this
         call reclaims it and actually sends, rather than reporting
         DUPLICATE_IN_PROGRESS forever for an attempt that will never finish.
+        P1 #6: a slow-but-live winner heartbeat-renews its claim and pane
+        lease (owner-checked, bounded -- _send_heartbeat), so mid-send is
+        never mistaken for crashed merely for outliving the 30s/20s TTLs,
+        and its receipt store is owner-checked so it cannot clobber a
+        newer owner's receipt if ownership was nevertheless lost.
 
         Different concurrent attempts to the same pane (no shared
         idempotency key -- two genuinely different sends racing for the
@@ -1822,45 +1920,65 @@ class TerminalService:
         fail safely (PANE_BUSY, delivery_state BLOCKED) rather than risk
         interleaving keystrokes from two processes into the same pane.
         """
+        # P1 #6: one fresh owner token for the whole attempt -- the
+        # idempotency claim, the pane lease, their heartbeat renewals
+        # and the final receipt store are all checked against it.
+        correlation_id = uuid.uuid4().hex
         if idempotency_key is not None:
-            if not self.audit.claim_idempotency_key(idempotency_key):
+            if not self.audit.claim_idempotency_key(idempotency_key, owner_id=correlation_id):
                 existing = self.audit.get_idempotent_result(idempotency_key)
                 if existing is not None:
                     return existing
                 return {"session": session, "error": "DUPLICATE_IN_PROGRESS", "idempotency_key": idempotency_key}
         identity = self.resolve_identity(session)
         lock_key = identity.lease_key if identity is not None else f"name:{session}"
-        correlation_id = uuid.uuid4().hex
-        if not self._acquire_pane_lease(lock_key, correlation_id):
-            result = self._enrich_receipt({
-                "session": session, "error": "PANE_BUSY", "correlation_id": correlation_id,
-                "delivery_state": DELIVERY_BLOCKED, "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED),
-                "submit_reason": "another process is currently holding the send lease for this pane"})
+        with self._send_heartbeat(lock_key, correlation_id, idempotency_key) as heartbeat:
+            if not self._acquire_pane_lease(lock_key, correlation_id):
+                result = self._enrich_receipt({
+                    "session": session, "error": "PANE_BUSY", "correlation_id": correlation_id,
+                    "delivery_state": DELIVERY_BLOCKED, "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED),
+                    "submit_reason": "another process is currently holding the send lease for this pane"})
+                if idempotency_key is not None:
+                    self._store_send_receipt(idempotency_key, result, correlation_id)
+                return result
+            heartbeat["lease_held"] = True
+            try:
+                with self._pane_locks.get(lock_key):
+                    # Read while holding the same cross-process pane lease as the
+                    # write. Concurrent immediate starts cannot turn into queued
+                    # follow-ups merely because both saw IDLE before taking it.
+                    state = self._status_payload(session) if require_idle else None
+                    if state is not None and (state.get("error") or state.get("state") != "IDLE"
+                            or state.get("input_required") or state.get("exists") is False):
+                        result = {"session": session, "error": "DIRECT_TARGET_NOT_IDLE",
+                                  "sent": False, "enter_sent": False,
+                                  "delivery_state": DELIVERY_BLOCKED,
+                                  "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
+                    else:
+                        result = self._send_text_and_verify_locked(
+                            session, text, press_enter, correlation_id=correlation_id,
+                            prompt_response=prompt_response)
+            finally:
+                heartbeat["lease_held"] = False
+                self.leases.release(lock_key, correlation_id)
+            result = self._enrich_receipt(result)
             if idempotency_key is not None:
-                self.audit.store_idempotent_result(idempotency_key, result)
+                self._store_send_receipt(idempotency_key, result, correlation_id)
             return result
-        try:
-            with self._pane_locks.get(lock_key):
-                # Read while holding the same cross-process pane lease as the
-                # write. Concurrent immediate starts cannot turn into queued
-                # follow-ups merely because both saw IDLE before taking it.
-                state = self._status_payload(session) if require_idle else None
-                if state is not None and (state.get("error") or state.get("state") != "IDLE"
-                        or state.get("input_required") or state.get("exists") is False):
-                    result = {"session": session, "error": "DIRECT_TARGET_NOT_IDLE",
-                              "sent": False, "enter_sent": False,
-                              "delivery_state": DELIVERY_BLOCKED,
-                              "submit_status": to_legacy_submit_status(DELIVERY_BLOCKED)}
-                else:
-                    result = self._send_text_and_verify_locked(
-                        session, text, press_enter, correlation_id=correlation_id,
-                        prompt_response=prompt_response)
-        finally:
-            self.leases.release(lock_key, correlation_id)
-        result = self._enrich_receipt(result)
-        if idempotency_key is not None:
-            self.audit.store_idempotent_result(idempotency_key, result)
-        return result
+
+    def _store_send_receipt(self, idempotency_key: str, result: dict[str, Any],
+                            owner_id: str) -> None:
+        """Owner-checked receipt settle (P1 #6). If ownership was lost
+        (heartbeat bound exceeded and a newer caller reclaimed the key),
+        the newer owner's row is left untouched and this caller is told
+        plainly its receipt was not the stored one -- never a silent
+        overwrite, and never the other caller's receipt echoed back as
+        if it were this attempt's outcome."""
+        if not self.audit.store_idempotent_result(idempotency_key, result, owner_id=owner_id):
+            result["idempotency_receipt_stored"] = False
+            result.setdefault("idempotency_receipt_reason",
+                              "claim ownership was lost before the receipt could be "
+                              "stored; the stored receipt belongs to a newer caller")
 
     def _send_text_and_verify_locked(self, session: str, text: str, press_enter: bool, *,
                                      correlation_id: str, prompt_response: bool = False) -> dict[str, Any]:
@@ -3065,19 +3183,26 @@ class TerminalService:
         identity = self.resolve_identity(session)
         lock_key = identity.lease_key if identity is not None else f"name:{session}"
         correlation_id = uuid.uuid4().hex
-        if not self._acquire_pane_lease(lock_key, correlation_id):
-            return {"session": session, "error": "PANE_BUSY", "correlation_id": correlation_id,
-                    "reason": "another process is currently holding the send lease for this pane"}
-        try:
-            with self._pane_locks.get(lock_key):
-                if keys != ["Enter"]:
-                    self.tmux.send_keys(session, keys)
-                    return {"session": session, "sent": True, "keys": keys, "correlation_id": correlation_id}
-                return self._send_enter_key_verified_locked(session, keys, correlation_id=correlation_id)
-        except TmuxError as exc:
-            return {"error": "SESSION_NOT_FOUND", "session": session, "reason": str(exc)}
-        finally:
-            self.leases.release(lock_key, correlation_id)
+        # P1 #6: same lease heartbeat as the text path -- a verified
+        # Enter can poll for the full composer grace (up to 30s), past
+        # the 20s lease TTL, and another process must not take the pane
+        # mid-verification. No idempotency claim on this path.
+        with self._send_heartbeat(lock_key, correlation_id) as heartbeat:
+            if not self._acquire_pane_lease(lock_key, correlation_id):
+                return {"session": session, "error": "PANE_BUSY", "correlation_id": correlation_id,
+                        "reason": "another process is currently holding the send lease for this pane"}
+            heartbeat["lease_held"] = True
+            try:
+                with self._pane_locks.get(lock_key):
+                    if keys != ["Enter"]:
+                        self.tmux.send_keys(session, keys)
+                        return {"session": session, "sent": True, "keys": keys, "correlation_id": correlation_id}
+                    return self._send_enter_key_verified_locked(session, keys, correlation_id=correlation_id)
+            except TmuxError as exc:
+                return {"error": "SESSION_NOT_FOUND", "session": session, "reason": str(exc)}
+            finally:
+                heartbeat["lease_held"] = False
+                self.leases.release(lock_key, correlation_id)
 
     def _send_enter_key_verified_locked(self, session: str, keys: list[str], *, correlation_id: str) -> dict[str, Any]:
         try:
@@ -4792,8 +4917,85 @@ class TerminalService:
             "recovery_state": None,
         }
 
+    def _delete_confirmations(self):
+        store = getattr(self, "_delete_confirmation_store", None)
+        if store is None:
+            from .delete_confirmation import DeleteConfirmationStore
+            store = self._delete_confirmation_store = DeleteConfirmationStore()
+        return store
+
+    def _session_delete_lifecycle_check(self, name: str, *,
+                                        expected_identity: Any = ...) -> dict[str, Any]:
+        """Everything that must be true of the LIVE instance right before a
+        kill. Shared by the request step (a token is issued only for a
+        deletable instance) and the confirm step (re-checked beside the
+        kill). Returns {"info", "identity", "checks"} or {"error", ...}."""
+        from .delete_confirmation import active_child_processes
+        try:
+            info = self.tmux.get_session(name)
+        except TmuxError as exc:
+            return {"error": "TMUX_ERROR", "reason": str(exc)}
+        if info is None:
+            if expected_identity is not ... and expected_identity is not None:
+                return {"error": "SESSION_GENERATION_CHANGED", "identity": None}
+            return {"info": None, "identity": None, "checks": {"present": False}}
+        identity = instance_identity(getattr(info, "session_id", None), getattr(info, "created_epoch", None))
+        if identity is not None and getattr(info, "pane_pid", 0):
+            # session_id@created_epoch alone collides when the tmux server
+            # restarts within one second ($0 again, same epoch); the pane's
+            # live pid cannot be shared by the old and the new instance.
+            identity = f"{identity}#pid{info.pane_pid}"
+        if expected_identity is not ... and identity != expected_identity:
+            # Checked first: a recreated instance is refused as such, before
+            # any of its own state is looked at.
+            return {"error": "SESSION_GENERATION_CHANGED", "identity": identity}
+        if (blocker := self._session_delete_runtime_blocker(name, info)) is not None:
+            return {"error": blocker, "identity": identity}
+        checks: dict[str, Any] = {"present": True, "attached": False, "lease": None,
+                                  "durable_tasks": "none" if getattr(self, "durable_deletion_guard", None)
+                                  else "not_on_this_node"}
+        try:
+            output = "\n".join(self.tmux.capture_lines(name, 80))
+            state, _, _ = classify_status(info, output)
+        except TmuxError as exc:
+            return {"error": "TMUX_ERROR", "reason": str(exc), "identity": identity}
+        checks["state"] = state
+        from .delete_confirmation import SHELL_NAMES
+        pane_command = os.path.basename(getattr(info, "pane_current_command", "") or "").lstrip("-").lower()
+        # Agent in the foreground (codex, claude, ...): RUNNING is read from
+        # its own working indicator. With a shell in the foreground RUNNING
+        # is only a quiet-time timer; the process tree below is the evidence
+        # (and catches a shell's foreground job, whatever its name).
+        if state == "RUNNING" and pane_command not in SHELL_NAMES:
+            return {"error": "SESSION_RUNNING", "identity": identity, "checks": checks}
+        if os.name == "nt":
+            checks["active_children"] = "unsupported_platform"
+        else:
+            lister = getattr(self.tmux, "list_pane_processes", None)
+            try:
+                panes = lister(name) if lister is not None else []
+            except TmuxError as exc:
+                return {"error": "TMUX_ERROR", "reason": str(exc), "identity": identity}
+            if not panes:
+                if getattr(info, "windows", 1) != 1 or not getattr(info, "pane_pid", 0):
+                    return {"error": "SESSION_PANES_UNVERIFIED", "identity": identity, "checks": checks}
+                panes = [(info.pane_pid, info.pane_current_command)]
+            children: list[dict[str, Any]] = []
+            for pane_pid, command in panes:
+                found = active_child_processes(pane_pid, command)
+                if found is None:
+                    return {"error": "PROCESS_TABLE_UNAVAILABLE", "identity": identity, "checks": checks}
+                children.extend(found)
+            checks["panes"] = len(panes)
+            if children:
+                checks["active_children"] = children[:10]
+                return {"error": "SESSION_HAS_ACTIVE_CHILD", "identity": identity, "checks": checks}
+            checks["active_children"] = []
+        return {"info": info, "identity": identity, "checks": checks}
+
     def terminal_delete_session(self, name: str, *, confirm: bool = False,
-                                requested_by: str | None = None) -> dict[str, Any]:
+                                requested_by: str | None = None,
+                                confirm_token: str | None = None) -> dict[str, Any]:
         """Terminate and remove exactly one tmux session (`kill-session`,
         never `kill-server`) -- the protected set (config.session_
         lifecycle.protected_sessions, always including "terminal-mcp")
@@ -4818,30 +5020,61 @@ class TerminalService:
             self.audit.record(action=action, session=None, result="BLOCKED", reason="ACCESS_DENIED",
                               actor=requested_by, node_id=self.REGISTRY_LOCAL_NODE_ID)
             return {"error": "ACCESS_DENIED"}
-        if confirm is not True:
-            self.audit.record(action=action, session=name, result="BLOCKED", reason="CONFIRMATION_REQUIRED",
-                              actor=requested_by, node_id=self.REGISTRY_LOCAL_NODE_ID)
+        node_id = self.REGISTRY_LOCAL_NODE_ID
+        not_attempted = {"node_id": node_id, "tmux_kill": "not_attempted", "registry_tombstone": None}
+        if name in self.config.session_lifecycle.protected_sessions:
+            self.audit.record(action=action, session=name, result="BLOCKED", reason="SESSION_PROTECTED",
+                              actor=requested_by, node_id=node_id)
+            return {"error": "SESSION_PROTECTED", "session": name, "deleted": False, "receipt": not_attempted}
+
+        def refuse(code: str, fingerprint: str | None = None, **extra: Any) -> dict[str, Any]:
+            self.audit.record(action=action, session=name, result="BLOCKED", reason=code,
+                              actor=requested_by, node_id=node_id, correlation_id=fingerprint)
+            return {"error": code, "session": name, "deleted": False, "receipt": not_attempted, **extra}
+
+        scope: dict[str, Any] | None = None
+        if confirm_token is not None:
+            error, scope = self._delete_confirmations().redeem(
+                confirm_token, node_id=node_id, session=name, actor=requested_by)
+            if error is not None:
+                return refuse(error, scope.get("fingerprint"), confirmation=scope,
+                              next_action="request a new confirmation: delete_session without confirm")
+        if confirm is not True and scope is None:
+            # Request step. Run every check first so a token is only ever
+            # issued for an instance that is deletable right now.
+            checked = self._session_delete_lifecycle_check(name)
+            if "error" in checked:
+                return refuse(checked["error"], **{k: v for k, v in checked.items()
+                                                   if k in ("reason", "checks", "identity")})
+            challenge = self._delete_confirmations().issue(
+                node_id=node_id, session=name, identity=checked["identity"], actor=requested_by)
             # `deleted: false` + receipt: nothing was killed and nothing was
             # tombstoned. Callers that skimmed past `error` used to report
             # these refusals as successful deletes.
-            return {"error": "CONFIRMATION_REQUIRED", "session": name, "deleted": False,
-                    "receipt": {"node_id": self.REGISTRY_LOCAL_NODE_ID, "tmux_kill": "not_attempted",
-                                "registry_tombstone": None},
-                    "next_action": ("retry with confirm=true (terminal_delete_session) or "
-                                    "terminal_turn(action='delete_session', target=<name>, "
-                                    "args={'confirm': true})")}
-        try:
-            info = self.tmux.get_session(name)
-        except TmuxError as exc:
-            self.audit.record(action=action, session=name, result="BLOCKED", reason="TMUX_ERROR",
-                              actor=requested_by, node_id=self.REGISTRY_LOCAL_NODE_ID)
-            return {"error": "TMUX_ERROR", "reason": str(exc), "session": name}
-        if info is not None and (blocker := self._session_delete_runtime_blocker(name, info)) is not None:
-            self.audit.record(action=action, session=name, result="BLOCKED", reason=blocker,
-                              actor=requested_by, node_id=self.REGISTRY_LOCAL_NODE_ID)
-            return {"error": blocker, "session": name}
+            result = refuse("CONFIRMATION_REQUIRED", challenge["fingerprint"],
+                            confirmation=challenge, checks=checked["checks"])
+            result["next_action"] = (
+                "the owner confirms THIS instance within %ds: terminal_turn(action='delete_session', "
+                "target='%s', confirm=true, confirm_token='%s')" % (
+                    challenge["ttl_seconds"], name, challenge["confirm_token"]))
+            return result
+        checked = self._session_delete_lifecycle_check(
+            name, **({"expected_identity": scope.get("identity")} if scope is not None else {}))
+        fingerprint = scope.get("fingerprint") if scope else None
+        if checked.get("error") == "SESSION_GENERATION_CHANGED":
+            return refuse("SESSION_GENERATION_CHANGED", fingerprint, confirmation=scope,
+                          identity=checked["identity"],
+                          next_action="the session was recreated or replaced; request a new confirmation")
+        if "error" in checked:
+            return refuse(checked["error"], fingerprint, **{k: v for k, v in checked.items()
+                                                            if k in ("reason", "checks", "identity")})
+        info = checked["info"]
         references = self._session_delete_local_references(name)
-        result = self.lifecycle.delete(name, protected_sessions=self.config.session_lifecycle.protected_sessions)
+        result = self.lifecycle.delete(
+            name, protected_sessions=self.config.session_lifecycle.protected_sessions,
+            expected_instance={key: getattr(info, key, None) or None
+                               for key in ("session_id", "created_epoch", "pane_pid")}
+            if scope is not None and info is not None else None)
         ok = "error" not in result
         if ok:
             self._cleanup_after_session_gone(name)
@@ -4849,10 +5082,13 @@ class TerminalService:
                                          getattr(info, "created_epoch", None)) if info is not None else None
             result["receipt"] = self._delete_tombstone(name, identity, result,
                                                        actor=requested_by or "dashboard:delete")
+            result["receipt"]["confirmation"] = ({"scoped": True, **scope} if scope is not None
+                                                 else {"scoped": False})
+            result["receipt"]["checks"] = checked["checks"]
             result["references"] = references
         self.audit.record(action=action, session=name, result="DELETED" if ok else "BLOCKED",
                           reason=result.get("error") or result.get("action"), actor=requested_by,
-                          node_id=self.REGISTRY_LOCAL_NODE_ID)
+                          node_id=self.REGISTRY_LOCAL_NODE_ID, correlation_id=fingerprint)
         return result
 
     def _delete_tombstone(self, name: str, identity: str | None, result: dict[str, Any], *,
