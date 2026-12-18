@@ -401,6 +401,7 @@ def test_turn_send_wait_sends_once_then_creates_one_durable_wait():
         "attempts": 1, "correlation_id": "corr-turn",
     }
     controller.statuses["worker"] = [
+        {"session": "worker", "state": "IDLE"},  # pre-send baseline
         {"session": "worker", "state": "RUNNING"},
         {"session": "worker", "state": "IDLE"},
     ]
@@ -508,7 +509,8 @@ def test_send_wait_shares_budget_with_submission_and_resume_never_resends():
         clock.sleep(8)
         return original(*args, **kwargs)
     controller.terminal_send_text = slow_send
-    controller.statuses['worker'] = {'state': 'RUNNING'}
+    # Baseline IDLE, then RUNNING for the rest of the slice.
+    controller.statuses['worker'] = [{'state': 'IDLE'}, {'state': 'RUNNING'}]
     result = compact.turn(action='send_wait', target='worker', text='sleep 60', timeout=10)
     assert result['status'] == 'PENDING'
     assert result['wait']['execution_required'] is True
@@ -567,6 +569,7 @@ def test_send_wait_waiting_input_counts_as_execution_evidence():
     compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
     controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
     controller.statuses["worker"] = [
+        {"session": "worker", "state": "IDLE"},  # pre-send baseline
         {"session": "worker", "state": "WAITING_INPUT", "input_required": True},
         {"session": "worker", "state": "IDLE"},
     ]
@@ -585,6 +588,136 @@ def test_plain_wait_still_matches_idle_without_execution_evidence():
                           desired_states=["IDLE"], timeout=5)
     assert result["status"] == "MATCHED"
     assert result["result"]["execution_required"] is False
+    assert result["result"]["baseline_state"] is None
+
+
+def test_send_wait_preexisting_running_is_not_execution_evidence():
+    """Busy from earlier work: RUNNING -> IDLE must not match the new send.
+
+    The IDLE only proves the earlier turn ended (and arms evidence); the
+    queued new prompt still has to be observed running before a later IDLE
+    can match. Baseline + armed flag persist across resume and reopen.
+    """
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"state": "RUNNING"},  # pre-send baseline: earlier work
+        {"state": "RUNNING"},
+        {"state": "IDLE"},     # earlier work ends; new prompt not yet seen
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="new work",
+                          timeout=3, poll_interval=1)
+    assert result["status"] == "PENDING"
+    assert result["wait"]["baseline_state"] == "RUNNING"
+    assert result["wait"]["execution_observed"] is False
+    assert result["wait"]["execution_armed"] is True
+    token = result["wait"]["resume_token"]
+    # Resume on a reopened journal: baseline/armed survive, IDLE alone
+    # still does not match, and nothing is resent.
+    reopened = CompactTerminalTools(
+        FakeTerminal(controller), controller,
+        run_journal=RunJournalStore(compact.run_journal.path))
+    reopened.monotonic, reopened.sleep = clock.monotonic, clock.sleep
+    resumed = reopened.resume_wait(token, timeout=1)
+    assert resumed["status"] == "PENDING"
+    assert resumed["baseline_state"] == "RUNNING"
+    assert resumed["execution_observed"] is False
+    # The new prompt is finally observed running, then idle: now it matches.
+    controller.statuses["worker"] = [{"state": "RUNNING"}, {"state": "IDLE"}]
+    resumed = reopened.resume_wait(token, timeout=5)
+    assert resumed["status"] == "MATCHED"
+    assert resumed["execution_observed"] is True
+    assert len(controller.send_calls) == 1
+
+
+def test_send_wait_preexisting_waiting_input_is_not_execution_evidence():
+    """WAITING_INPUT already up before the send must not match immediately,
+    even though it is in the default desired states."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = {"state": "WAITING_INPUT", "input_required": True}
+    result = compact.turn(action="send_wait", target="worker", text="new work",
+                          timeout=2, poll_interval=1)
+    assert result["status"] == "PENDING"
+    assert result["wait"]["baseline_state"] == "WAITING_INPUT"
+    assert result["wait"]["execution_observed"] is False
+    assert result["wait"]["last_observed_state"] == "WAITING_INPUT"
+    resumed = compact.resume_wait(result["wait"]["resume_token"], timeout=1)
+    assert resumed["status"] == "PENDING"
+    assert resumed["execution_observed"] is False
+    assert len(controller.send_calls) == 1
+
+
+def test_send_wait_waiting_baseline_then_running_is_evidence():
+    """Blocked on input before the send, running after it: the confirmed
+    submit is what the target was waiting for, so RUNNING is evidence."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"state": "WAITING_INPUT", "input_required": True},  # baseline
+        {"state": "RUNNING"},
+        {"state": "IDLE"},
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="the answer",
+                          desired_states=["IDLE"], timeout=5, poll_interval=1)
+    assert result["status"] == "MATCHED"
+    assert result["wait"]["baseline_state"] == "WAITING_INPUT"
+    assert result["wait"]["execution_observed"] is True
+
+
+def test_send_wait_running_baseline_then_waiting_is_not_evidence():
+    """Earlier work hitting a prompt (RUNNING -> WAITING_INPUT) must not
+    match; only after an IDLE ends that turn does a WAITING_INPUT count."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"state": "RUNNING"},  # baseline
+        {"state": "WAITING_INPUT", "input_required": True},
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="new work",
+                          timeout=3, poll_interval=1)
+    assert result["status"] == "PENDING"
+    assert result["wait"]["execution_observed"] is False
+    controller.statuses["worker"] = [
+        {"state": "IDLE"},
+        {"state": "WAITING_INPUT", "input_required": True},
+    ]
+    resumed = compact.resume_wait(result["wait"]["resume_token"], timeout=5)
+    assert resumed["status"] == "MATCHED"
+    assert resumed["execution_observed"] is True
+    assert len(controller.send_calls) == 1
+
+
+def test_send_wait_unknown_baseline_requires_idle_cycle():
+    """A failed baseline probe is conservative, not fatal: the send still
+    happens, RUNNING alone is not evidence, IDLE -> RUNNING is."""
+    compact, _, controller = service()
+    clock = FakeClock()
+    compact.monotonic, compact.sleep = clock.monotonic, clock.sleep
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True}
+    controller.statuses["worker"] = [
+        {"error": "SESSION_NOT_FOUND", "session": "worker"},  # baseline probe
+        {"state": "RUNNING"},
+        {"state": "IDLE"},
+    ]
+    result = compact.turn(action="send_wait", target="worker", text="new work",
+                          timeout=3, poll_interval=1)
+    assert result["send"]["status"] == "SUBMIT_CONFIRMED"
+    assert result["status"] == "PENDING"
+    assert result["wait"]["baseline_state"] == "UNKNOWN"
+    assert result["wait"]["execution_observed"] is False
+    controller.statuses["worker"] = [{"state": "RUNNING"}, {"state": "IDLE"}]
+    resumed = compact.resume_wait(result["wait"]["resume_token"], timeout=5)
+    assert resumed["status"] == "MATCHED"
+    assert len(controller.send_calls) == 1
 
 
 def test_slow_binding_status_returns_pending_without_cancelling_read():
@@ -639,7 +772,10 @@ def test_slow_submission_exhausts_wait_budget_without_extra_probe():
     result = compact.turn(action='send_wait', target='worker', text='sleep 60', timeout=10)
     assert result['status'] == 'PENDING'
     assert result['wait']['resume_token']
-    assert controller.status_calls == 0
+    # Exactly one probe: the pre-send baseline. Once the submission exhausts
+    # the sync budget, the wait slice itself must not probe again.
+    assert controller.status_calls == 1
+    assert result['wait']['baseline_state'] == 'UNKNOWN'
     assert clock.now == 12
 
 

@@ -176,6 +176,8 @@ class RunJournalStore:
                     status TEXT NOT NULL,
                     require_execution INTEGER NOT NULL DEFAULT 0,
                     execution_observed INTEGER NOT NULL DEFAULT 0,
+                    baseline_state TEXT,
+                    execution_armed INTEGER NOT NULL DEFAULT 0,
                     last_observed_state TEXT,
                     input_required INTEGER NOT NULL DEFAULT 0,
                     reason TEXT,
@@ -199,6 +201,18 @@ class RunJournalStore:
             if "execution_observed" not in wait_columns:
                 connection.execute(
                     "ALTER TABLE wait_continuations ADD COLUMN execution_observed "
+                    "INTEGER NOT NULL DEFAULT 0")
+            # send_wait baseline (#188 follow-up): the target state captured
+            # BEFORE the send, plus whether a post-send IDLE has armed
+            # execution evidence. Legacy rows keep baseline_state NULL /
+            # execution_armed 0, which the wait slice treats conservatively
+            # (an active state alone is not evidence for the new send).
+            if "baseline_state" not in wait_columns:
+                connection.execute(
+                    "ALTER TABLE wait_continuations ADD COLUMN baseline_state TEXT")
+            if "execution_armed" not in wait_columns:
+                connection.execute(
+                    "ALTER TABLE wait_continuations ADD COLUMN execution_armed "
                     "INTEGER NOT NULL DEFAULT 0")
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_wait_continuations_updated "
@@ -473,6 +487,8 @@ class RunJournalStore:
             "status": row["status"],
             "require_execution": bool(row["require_execution"]),
             "execution_observed": bool(row["execution_observed"]),
+            "baseline_state": row["baseline_state"],
+            "execution_armed": bool(row["execution_armed"]),
             "last_observed_state": row["last_observed_state"],
             "input_required": bool(row["input_required"]),
             "reason": row["reason"],
@@ -495,6 +511,8 @@ class RunJournalStore:
         tail_lines: int,
         requested_timeout_seconds: float,
         require_execution: bool = False,
+        baseline_state: str | None = None,
+        execution_armed: bool = False,
         ttl_seconds: float = DEFAULT_WAIT_TTL_SECONDS,
     ) -> dict[str, Any]:
         """Persist continuation coordinates before the first observation.
@@ -506,6 +524,12 @@ class RunJournalStore:
             raise ValueError("wait target must not contain credential material")
         if any(redact_text(state) != state for state in desired_states):
             raise ValueError("desired states must not contain credential material")
+        if baseline_state is not None:
+            if (not isinstance(baseline_state, str) or not baseline_state.strip()
+                    or len(baseline_state) > 64
+                    or redact_text(baseline_state) != baseline_state):
+                raise ValueError("baseline state must be a short state name")
+            baseline_state = baseline_state.strip().upper()
         resume_token = f"wait_{uuid.uuid4().hex}"
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
@@ -534,12 +558,14 @@ class RunJournalStore:
                 INSERT INTO wait_continuations (
                     resume_token, run_id, target, target_type, desired_states,
                     tail_lines, requested_timeout_seconds, status, require_execution,
+                    baseline_state, execution_armed,
                     created_at, updated_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)
                 """,
                 (resume_token, run["run_id"], target, target_type,
                  json.dumps(desired_states, separators=(",", ":")), tail_lines,
-                 requested_timeout_seconds, int(require_execution), now, now, expires_at),
+                 requested_timeout_seconds, int(require_execution),
+                 baseline_state, int(execution_armed), now, now, expires_at),
             )
             row = connection.execute(
                 "SELECT * FROM wait_continuations WHERE resume_token = ?",
@@ -573,6 +599,7 @@ class RunJournalStore:
         polls: int,
         waited_ms: int,
         execution_observed: bool = False,
+        execution_armed: bool = False,
     ) -> dict[str, Any]:
         """Atomically checkpoint one bounded slice; retries never dispatch work.
 
@@ -602,6 +629,7 @@ class RunJournalStore:
                 UPDATE wait_continuations
                 SET status = ?, last_observed_state = ?, input_required = ?,
                     execution_observed = MAX(execution_observed, ?),
+                    execution_armed = MAX(execution_armed, ?),
                     reason = ?, checkpoint_version = ?, polls = polls + ?,
                     waited_ms = waited_ms + ?,
                     pending_return_count = pending_return_count + ?,
@@ -609,6 +637,7 @@ class RunJournalStore:
                 WHERE resume_token = ?
                 """,
                 (status, last_observed_state, int(input_required), int(execution_observed),
+                 int(execution_armed),
                  _bounded(reason, MAX_WAIT_REASON_CHARS), version, max(0, int(polls)),
                  max(0, int(waited_ms)), 1 if status == "PENDING" else 0,
                  now, now if completed else None, resume_token),

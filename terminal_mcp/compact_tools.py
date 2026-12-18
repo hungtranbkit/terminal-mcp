@@ -28,6 +28,14 @@ MAX_REASON_CHARS = 500
 # 2.0 s wait turned every first start into STATUS_PROBE_TIMEOUT dispatched=false. The same
 # value is handed to the status read itself so its own deadline matches the wait.
 DIRECT_START_PREFLIGHT_SECONDS = 6.0
+# send_wait baseline probe cap. The probe shares the send_wait sync budget
+# (at most half of what remains, so send + first wait slice still fit) and
+# never exceeds the direct-start preflight budget a cold bare-name status
+# read was measured to need.
+SEND_WAIT_BASELINE_MAX_SECONDS = DIRECT_START_PREFLIGHT_SECONDS
+# States that can prove a send executed -- but only as a transition from the
+# pre-send baseline (see _wait_slice), never as a pre-existing condition.
+_EXECUTION_EVIDENCE_STATES = frozenset({"RUNNING", "WAITING_INPUT"})
 # Errors a pre-send probe may retry inside its own budget: nothing was sent,
 # and a node that missed one health beat is not a failed start.
 DIRECT_START_TRANSIENT_ERRORS = frozenset({"STATUS_PROBE_TIMEOUT", "NODE_UNREACHABLE"})
@@ -946,6 +954,11 @@ class CompactTerminalTools:
             "desired_states": wait["desired_states"],
             "execution_required": wait.get("require_execution", False),
             "execution_observed": wait.get("execution_observed", False),
+            # Pre-send baseline for send_wait (None for a plain wait / legacy
+            # row); execution_armed records that a post-send IDLE (or an IDLE
+            # baseline) makes the next active state count as new evidence.
+            "baseline_state": wait.get("baseline_state"),
+            "execution_armed": bool(wait.get("execution_armed", False)),
             "last_observed_state": wait["last_observed_state"] or "UNKNOWN",
             # Compatibility aliases from the original response.
             "state": wait["last_observed_state"] or "UNKNOWN",
@@ -992,6 +1005,8 @@ class CompactTerminalTools:
         final: dict[str, Any] = {}
         matched = False
         execution_observed = bool(wait.get("execution_observed"))
+        execution_armed = bool(wait.get("execution_armed"))
+        baseline_state = str(wait.get("baseline_state") or "").upper() or None
         probe_timed_out = False
         while True:
             remaining = deadline - self.monotonic()
@@ -1010,8 +1025,36 @@ class CompactTerminalTools:
             if "error" in final:
                 break
             state = str(final.get("state", "UNKNOWN")).upper()
-            if state in {"RUNNING", "WAITING_INPUT"}:
-                execution_observed = True
+            if state in _EXECUTION_EVIDENCE_STATES:
+                # Execution evidence must be a transition attributable to
+                # THIS send, not a condition that already held before it
+                # (#188 follow-up). A session already RUNNING/WAITING_INPUT
+                # from earlier work used to satisfy the wait the moment that
+                # earlier work went IDLE (or immediately, for a pre-existing
+                # WAITING_INPUT in the default desired states), even though
+                # the new prompt was still queued or never ran. So an active
+                # state counts only when armed: the baseline was IDLE, or an
+                # IDLE has been observed since the send (the previous turn
+                # ended, so the next active state is a new turn). The one
+                # direct transition that also counts is WAITING_INPUT ->
+                # RUNNING: the target was blocked on input and our confirmed
+                # submit is what it was waiting for. RUNNING -> WAITING_INPUT
+                # deliberately does not count; earlier work hitting a prompt
+                # looks exactly like that. Activity/pane change is not used
+                # as evidence either: earlier work still running produces
+                # both, so neither distinguishes the new send. The known
+                # trade-off is preserved -- an agent that runs and finishes
+                # before the first poll (or a queued prompt whose IDLE gap
+                # falls between polls) stays PENDING, never a false MATCHED.
+                # A plain wait keeps the old reporting: it observes state,
+                # it does not attribute execution to a send.
+                if (not wait.get("require_execution") or execution_armed
+                        or (baseline_state == "WAITING_INPUT" and state == "RUNNING")):
+                    execution_observed = True
+            elif state == "IDLE" and wait.get("require_execution"):
+                # The previous turn has ended since the send; the next
+                # active state is a new turn. IDLE itself is never evidence.
+                execution_armed = True
             # A send_wait must not match a pre-existing IDLE: SUBMIT_CONFIRMED
             # alone is not proof the agent executed anything (#75 part B).
             if (state in set(wait["desired_states"])
@@ -1034,6 +1077,7 @@ class CompactTerminalTools:
             input_required=bool(final.get("input_required", False)), reason=reason,
             polls=polls, waited_ms=waited_ms,
             execution_observed=execution_observed,
+            execution_armed=execution_armed,
         )
         # Preserve the useful final tail for the legacy MATCHED shape. A
         # PENDING slice deliberately does no extra remote read after its wait
@@ -1057,10 +1101,36 @@ class CompactTerminalTools:
         result["tail_unavailable"] = bool(tail.get("error"))
         return result
 
+    def _capture_send_baseline(self, target: str, deadline: float) -> str:
+        """Target state BEFORE a send_wait submit, for execution evidence.
+
+        Best-effort and bounded by the caller's sync budget: a probe that
+        errors or times out yields "UNKNOWN", which the wait slice treats
+        conservatively (an active state alone is then not evidence; an
+        IDLE -> active cycle after the send still is). The baseline never
+        blocks or alters the send itself -- the guarded submit remains the
+        authority on whether input was accepted.
+        """
+        remaining = deadline - self.monotonic()
+        if remaining <= 0:
+            return "UNKNOWN"
+        budget = min(SEND_WAIT_BASELINE_MAX_SECONDS, remaining / 2)
+        try:
+            result = self._bounded_read(
+                ("status", target),
+                lambda: self._status(target, timeout_seconds=budget),
+                budget)
+        except Exception:  # noqa: BLE001 -- baseline is evidence, not a gate
+            return "UNKNOWN"
+        if not isinstance(result, dict) or "error" in result:
+            return "UNKNOWN"
+        return str(result.get("state") or "UNKNOWN").upper()
+
     def wait_for_state(self, target: str, desired_states: list[str], timeout: float = DEFAULT_WAIT_SECONDS,
                        poll_interval: float = 1, tail_lines: int = 20,
                        _deadline: float | None = None,
-                       _require_execution: bool = False) -> dict[str, Any]:
+                       _require_execution: bool = False,
+                       _baseline_state: str | None = None) -> dict[str, Any]:
         if (not isinstance(target, str) or not target.strip() or len(target) > _MAX_TARGET_CHARS
                 or redact_text(target) != target):
             return {"status": "FAILED", "error": "INVALID_TARGET"}
@@ -1086,6 +1156,11 @@ class CompactTerminalTools:
                 desired_states=normalized_states, tail_lines=tail_lines,
                 requested_timeout_seconds=float(timeout),
                 require_execution=_require_execution,
+                # Persisted with the wait so resume applies the same
+                # baseline; a plain wait stores no baseline and is unchanged.
+                baseline_state=_baseline_state if _require_execution else None,
+                execution_armed=bool(_require_execution
+                                     and _baseline_state == "IDLE"),
             )
         except Exception as exc:  # noqa: BLE001 -- persistence is mandatory here
             return {"status": "FAILED", "error": "CONTINUATION_PERSIST_FAILED",
@@ -1419,6 +1494,10 @@ class CompactTerminalTools:
         if error := self._validate_wait(timeout, poll_interval):
             return error
         deadline = self.monotonic() + min(float(timeout), SYNC_WAIT_BUDGET_SECONDS)
+        # Capture the pre-send baseline first: execution evidence for this
+        # send is a transition from that state, so work already RUNNING /
+        # WAITING_INPUT before the send cannot satisfy the wait (#188).
+        baseline_state = self._capture_send_baseline(target, deadline)
         sent = self.send_task(target, text, wait_for_accept=True,
                               timeout=min(float(timeout), MAX_SEND_WAIT_SECONDS),
                               idempotency_key=idempotency_key)
@@ -1431,7 +1510,8 @@ class CompactTerminalTools:
         waited = self.wait_for_state(target, states, timeout=timeout,
                                      poll_interval=poll_interval,
                                      tail_lines=tail_lines, _deadline=deadline,
-                                     _require_execution=True)
+                                     _require_execution=True,
+                                     _baseline_state=baseline_state)
         return self._with_label(
             self._annotate({"status": waited.get("status", "FAILED"),
                             "action": normalized, "send": sent, "wait": waited}, target),

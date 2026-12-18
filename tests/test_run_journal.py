@@ -164,3 +164,69 @@ def test_schema_creation_is_additive(tmp_path):
     RunJournalStore(path)
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT value FROM unrelated").fetchone()[0] == "keep"
+
+
+def test_wait_baseline_columns_migrate_from_legacy_schema(tmp_path):
+    path = tmp_path / "journal.db"
+    with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE journal_runs (
+                run_id TEXT PRIMARY KEY, root_task_id TEXT,
+                project_id TEXT NOT NULL, session TEXT NOT NULL,
+                binding TEXT NOT NULL, state TEXT NOT NULL, next_action TEXT,
+                result_summary TEXT, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, completed_at TEXT,
+                metadata TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE journal_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL REFERENCES journal_runs(run_id),
+                event_key TEXT NOT NULL UNIQUE, tool_name TEXT NOT NULL,
+                state TEXT NOT NULL, error TEXT, checkpoint_ref TEXT,
+                next_action TEXT, result_summary TEXT, created_at TEXT NOT NULL
+            );
+            CREATE TABLE wait_continuations (
+                resume_token TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL UNIQUE REFERENCES journal_runs(run_id),
+                target TEXT NOT NULL, target_type TEXT NOT NULL,
+                desired_states TEXT NOT NULL, tail_lines INTEGER NOT NULL,
+                requested_timeout_seconds REAL NOT NULL, status TEXT NOT NULL,
+                require_execution INTEGER NOT NULL DEFAULT 0,
+                execution_observed INTEGER NOT NULL DEFAULT 0,
+                last_observed_state TEXT, input_required INTEGER NOT NULL DEFAULT 0,
+                reason TEXT, checkpoint_version INTEGER NOT NULL DEFAULT 0,
+                polls INTEGER NOT NULL DEFAULT 0, waited_ms INTEGER NOT NULL DEFAULT 0,
+                pending_return_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL, completed_at TEXT
+            );
+            INSERT INTO journal_runs VALUES (
+                'wait_legacy', NULL, 'terminal-wait', 'worker', '', 'PENDING',
+                NULL, NULL, '2026-12-18T00:00:00+00:00',
+                '2026-12-18T00:00:00+00:00', NULL, '{}');
+            INSERT INTO wait_continuations (
+                resume_token, run_id, target, target_type, desired_states,
+                tail_lines, requested_timeout_seconds, status, require_execution,
+                created_at, updated_at, expires_at)
+            VALUES ('wait_legacy', 'wait_legacy', 'worker', 'session',
+                    '["IDLE"]', 20, 5, 'PENDING', 1,
+                    '2026-12-18T00:00:00+00:00', '2026-12-18T00:00:00+00:00',
+                    '2999-01-01T00:00:00+00:00');
+            """)
+    store = RunJournalStore(path)
+    legacy = store.get_wait("wait_legacy")
+    assert legacy["baseline_state"] is None
+    assert legacy["execution_armed"] is False
+    wait = store.start_wait(
+        target="other", target_type="session", desired_states=["IDLE"],
+        tail_lines=20, requested_timeout_seconds=5, require_execution=True,
+        baseline_state="running", execution_armed=False)
+    assert wait["baseline_state"] == "RUNNING"
+    assert wait["execution_armed"] is False
+    saved = store.record_wait_observation(
+        wait["resume_token"], status="PENDING", last_observed_state="IDLE",
+        input_required=False, reason=None, polls=1, waited_ms=10,
+        execution_armed=True)
+    assert saved["execution_armed"] is True
+    assert RunJournalStore(path).get_wait(wait["resume_token"])["execution_armed"] is True
