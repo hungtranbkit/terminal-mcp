@@ -1,0 +1,356 @@
+"""Durable task queue for the ChatGPT -> Muse bridge (docs/MUSE_BRIDGE.md).
+
+ChatGPT reaches this queue through the EXISTING terminal-mcp surface only:
+the OpenAI tunnel -> chatgpt sidecar (8768, one tool ``terminal_turn``) ->
+controller (8766) -> ``terminal_enqueue_task(session="muse", ...)``.
+Muse drains it over SSH with the ``terminal-mcp-muse-queue`` CLI.
+No new port, sidecar, tunnel or connector is involved.
+
+The queue is deliberately NOT the retired tmux queue: a ``muse`` task is
+never typed into a pane. It is a durable record Muse polls, claims
+atomically, executes with its own tools/memory, and answers by writing
+``result_md`` back for ChatGPT to read via ``task_status``.
+
+Lifecycle: queued -> claimed -> running -> done | failed | cancelled,
+with waiting_approval as a pause Muse sets when the task needs the
+owner's explicit approval (merge/deploy/delete/post/spend). A claimed or
+running task whose heartbeat goes stale (Muse poller died mid-task) is
+requeued up to MAX_ATTEMPTS times, then failed -- never silently lost,
+never claimed twice. waiting_approval never expires: the owner may take
+as long as they take.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+MUSE_TARGET = "muse"
+TASK_ID_PREFIX = "muse_"
+
+STATUSES = ("queued", "claimed", "running", "waiting_approval",
+            "done", "failed", "cancelled")
+TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
+# Legal transitions Muse (or a cancel) may drive. queued->claimed happens
+# only inside claim_next(); it is listed so the table reads as the full
+# lifecycle, and set_status refuses it explicitly.
+_TRANSITIONS: dict[str, frozenset[str]] = {
+    "queued": frozenset({"claimed", "cancelled"}),
+    "claimed": frozenset({"running", "waiting_approval", "done", "failed", "cancelled"}),
+    "running": frozenset({"waiting_approval", "done", "failed", "cancelled"}),
+    "waiting_approval": frozenset({"running", "done", "failed", "cancelled"}),
+    "done": frozenset(),
+    "failed": frozenset(),
+    "cancelled": frozenset(),
+}
+
+MAX_TITLE_CHARS = 300
+MAX_PROMPT_CHARS = 20_000
+MAX_FIELD_CHARS = 5_000          # context / acceptance / limits / approval_note
+MAX_RESULT_CHARS = 50_000
+MAX_ERROR_CHARS = 5_000
+MAX_IDEMPOTENCY_KEY_CHARS = 200
+MAX_OPEN_TASKS = 100             # queued+claimed+running+waiting_approval
+HEARTBEAT_TTL_SECONDS = 1_800    # claimed/running with no heartbeat -> requeue
+MAX_ATTEMPTS = 3
+
+
+class MuseQueueError(ValueError):
+    """Validation / transition refusal with a stable machine-readable code."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail or code
+
+
+def default_muse_db_path() -> Path:
+    override = os.environ.get("TERMINAL_MCP_MUSE_DB")
+    if override:
+        return Path(override).expanduser()
+    state_home = os.environ.get("XDG_STATE_HOME")
+    base = Path(state_home).expanduser() if state_home else Path.home() / ".local" / "state"
+    return base / "terminal-mcp" / "muse_tasks.db"
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _check_text(name: str, value: Any, limit: int, *, required: bool = False) -> str | None:
+    if value is None:
+        if required:
+            raise MuseQueueError("INVALID_ARGUMENT", f"{name} is required")
+        return None
+    if not isinstance(value, str):
+        raise MuseQueueError("INVALID_ARGUMENT", f"{name} must be a string")
+    if required and not value.strip():
+        raise MuseQueueError("INVALID_ARGUMENT", f"{name} must not be empty")
+    if len(value) > limit:
+        raise MuseQueueError(
+            "INVALID_ARGUMENT", f"{name} is {len(value)} chars; limit is {limit}")
+    if "\x00" in value:
+        raise MuseQueueError("INVALID_ARGUMENT", f"{name} must not contain NUL")
+    return value
+
+
+class MuseTaskStore:
+    """SQLite-backed muse_tasks queue. One short connection per operation,
+    WAL + busy_timeout, so the controller process and the SSH CLI process
+    can share the file safely."""
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path = Path(path) if path is not None else default_muse_db_path()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS muse_tasks (
+                    id TEXT PRIMARY KEY,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'chatgpt',
+                    title TEXT,
+                    prompt TEXT NOT NULL,
+                    context TEXT,
+                    acceptance TEXT,
+                    limits TEXT,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    claimed_at REAL,
+                    heartbeat_at REAL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    result_md TEXT,
+                    error TEXT,
+                    approval_note TEXT,
+                    idempotency_key TEXT
+                )""")
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS muse_tasks_idempotency
+                ON muse_tasks(idempotency_key)
+                WHERE idempotency_key IS NOT NULL""")
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS muse_tasks_status_created
+                ON muse_tasks(status, created_at)""")
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    @staticmethod
+    def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
+        task = dict(row)
+        for key in ("created_at", "updated_at", "claimed_at", "heartbeat_at"):
+            task[key] = _iso(task.get(key))
+        task["task_id"] = task["id"]
+        task["target"] = MUSE_TARGET
+        return task
+
+    # -- submit ---------------------------------------------------------
+    def submit(self, prompt: Any, *, title: Any = None, context: Any = None,
+               acceptance: Any = None, limits: Any = None,
+               source: Any = "chatgpt",
+               idempotency_key: Any = None) -> dict[str, Any]:
+        prompt = _check_text("prompt", prompt, MAX_PROMPT_CHARS, required=True)
+        title = _check_text("title", title, MAX_TITLE_CHARS)
+        context = _check_text("context", context, MAX_FIELD_CHARS)
+        acceptance = _check_text("acceptance", acceptance, MAX_FIELD_CHARS)
+        limits = _check_text("limits", limits, MAX_FIELD_CHARS)
+        source = _check_text("source", source, 64) or "chatgpt"
+        key = _check_text("idempotency_key", idempotency_key,
+                          MAX_IDEMPOTENCY_KEY_CHARS)
+        if key is not None and not key.strip():
+            raise MuseQueueError("INVALID_ARGUMENT",
+                                 "idempotency_key must not be empty")
+        now = _now()
+        task_id = TASK_ID_PREFIX + uuid.uuid4().hex[:24]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if key:
+                    existing = conn.execute(
+                        "SELECT * FROM muse_tasks WHERE idempotency_key = ?",
+                        (key,)).fetchone()
+                    if existing is not None:
+                        conn.execute("COMMIT")
+                        task = self._row_to_task(existing)
+                        task["deduplicated"] = True
+                        return task
+                open_count = conn.execute(
+                    "SELECT COUNT(*) FROM muse_tasks WHERE status IN "
+                    "('queued','claimed','running','waiting_approval')"
+                ).fetchone()[0]
+                if open_count >= MAX_OPEN_TASKS:
+                    raise MuseQueueError(
+                        "QUEUE_FULL",
+                        f"{open_count} open muse tasks; limit is {MAX_OPEN_TASKS}")
+                conn.execute(
+                    "INSERT INTO muse_tasks (id, created_at, updated_at, source,"
+                    " title, prompt, context, acceptance, limits, status,"
+                    " idempotency_key) VALUES (?,?,?,?,?,?,?,?,?,'queued',?)",
+                    (task_id, now, now, source, title, prompt, context,
+                     acceptance, limits, key))
+                row = conn.execute("SELECT * FROM muse_tasks WHERE id = ?",
+                                   (task_id,)).fetchone()
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        task = self._row_to_task(row)
+        task["deduplicated"] = False
+        return task
+
+    # -- read -----------------------------------------------------------
+    def get(self, task_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM muse_tasks WHERE id = ?",
+                               (task_id,)).fetchone()
+        return self._row_to_task(row) if row is not None else None
+
+    def count_queued(self) -> int:
+        """Count-only probe for the Muse hook poller: no task content
+        leaves the queue, one indexed COUNT."""
+        with self._connect() as conn:
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM muse_tasks WHERE status = 'queued'"
+            ).fetchone()[0])
+
+    def list_queued(self, limit: int = 20) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 100))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM muse_tasks WHERE status = 'queued'"
+                " ORDER BY created_at ASC LIMIT ?", (limit,)).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    # -- claim / heartbeat ----------------------------------------------
+    def _reap_expired(self, conn: sqlite3.Connection, now: float) -> None:
+        """claimed/running with a stale heartbeat: requeue, or fail after
+        MAX_ATTEMPTS. Runs inside the caller's write transaction."""
+        cutoff = now - HEARTBEAT_TTL_SECONDS
+        stale = conn.execute(
+            "SELECT id, attempts FROM muse_tasks WHERE status IN"
+            " ('claimed','running') AND COALESCE(heartbeat_at, claimed_at, 0) < ?",
+            (cutoff,)).fetchall()
+        for row in stale:
+            if row["attempts"] >= MAX_ATTEMPTS:
+                conn.execute(
+                    "UPDATE muse_tasks SET status='failed', updated_at=?,"
+                    " error=? WHERE id=?",
+                    (now, "heartbeat expired after "
+                     f"{row['attempts']} attempts; Muse poller presumed dead",
+                     row["id"]))
+            else:
+                conn.execute(
+                    "UPDATE muse_tasks SET status='queued', claimed_at=NULL,"
+                    " heartbeat_at=NULL, updated_at=? WHERE id=?",
+                    (now, row["id"]))
+
+    def claim_next(self) -> dict[str, Any] | None:
+        """Atomically claim the oldest queued task. BEGIN IMMEDIATE takes
+        the write lock before the SELECT, so two concurrent claimants can
+        never receive the same task."""
+        now = _now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._reap_expired(conn, now)
+                row = conn.execute(
+                    "SELECT id FROM muse_tasks WHERE status = 'queued'"
+                    " ORDER BY created_at ASC LIMIT 1").fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                cur = conn.execute(
+                    "UPDATE muse_tasks SET status='claimed', claimed_at=?,"
+                    " heartbeat_at=?, attempts=attempts+1, updated_at=?"
+                    " WHERE id=? AND status='queued'",
+                    (now, now, now, row["id"]))
+                if cur.rowcount != 1:  # lost a race despite the lock; be honest
+                    conn.execute("COMMIT")
+                    return None
+                claimed = conn.execute(
+                    "SELECT * FROM muse_tasks WHERE id = ?",
+                    (row["id"],)).fetchone()
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return self._row_to_task(claimed)
+
+    def heartbeat(self, task_id: str) -> dict[str, Any]:
+        now = _now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE muse_tasks SET heartbeat_at=?, updated_at=?"
+                " WHERE id=? AND status IN ('claimed','running','waiting_approval')",
+                (now, now, task_id))
+            if cur.rowcount != 1:
+                raise MuseQueueError(
+                    "INVALID_TRANSITION",
+                    f"heartbeat refused: task {task_id} is not claimed/running")
+            row = conn.execute("SELECT * FROM muse_tasks WHERE id = ?",
+                               (task_id,)).fetchone()
+        return self._row_to_task(row)
+
+    # -- status ---------------------------------------------------------
+    def set_status(self, task_id: str, status: str, *,
+                   result_md: Any = None, error: Any = None,
+                   approval_note: Any = None) -> dict[str, Any]:
+        if status not in STATUSES:
+            raise MuseQueueError("INVALID_ARGUMENT",
+                                 f"status must be one of {STATUSES}")
+        if status in ("queued", "claimed"):
+            raise MuseQueueError(
+                "INVALID_TRANSITION",
+                f"set_status cannot move a task to {status}; "
+                "claim_next owns claiming, requeue is automatic on heartbeat expiry")
+        result_md = _check_text("result_md", result_md, MAX_RESULT_CHARS)
+        error = _check_text("error", error, MAX_ERROR_CHARS)
+        approval_note = _check_text("approval_note", approval_note, MAX_FIELD_CHARS)
+        now = _now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM muse_tasks WHERE id = ?",
+                                   (task_id,)).fetchone()
+                if row is None:
+                    raise MuseQueueError("TASK_NOT_FOUND", f"no muse task {task_id}")
+                current = row["status"]
+                if status not in _TRANSITIONS[current]:
+                    raise MuseQueueError(
+                        "INVALID_TRANSITION",
+                        f"muse task {task_id} is {current}; cannot become {status}")
+                conn.execute(
+                    "UPDATE muse_tasks SET status=?, updated_at=?,"
+                    " heartbeat_at=?,"
+                    " result_md=COALESCE(?, result_md),"
+                    " error=COALESCE(?, error),"
+                    " approval_note=COALESCE(?, approval_note)"
+                    " WHERE id=?",
+                    (status, now, now, result_md, error, approval_note, task_id))
+                updated = conn.execute(
+                    "SELECT * FROM muse_tasks WHERE id = ?",
+                    (task_id,)).fetchone()
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return self._row_to_task(updated)
+
+    def cancel(self, task_id: str) -> dict[str, Any]:
+        """Cancel only a task that is not already terminal. A claimed/
+        running task may be cancelled too -- Muse checks status before
+        consequential steps -- but a done task stays done."""
+        return self.set_status(task_id, "cancelled")

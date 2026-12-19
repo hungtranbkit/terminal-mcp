@@ -1386,7 +1386,15 @@ class CompactTerminalTools:
         # Queue submission is retired for normal public use.  The legacy
         # engine remains for historical/running tasks, but no new queue row is
         # created unless the server operator explicitly opts in.
-        if (normalized in QUEUE_SUBMISSION_ACTIONS or (normalized == "send" and long_task)) and not queue_submission_enabled():
+        # Muse bridge (docs/MUSE_BRIDGE.md): enqueue_task target="muse" is
+        # NOT the retired tmux queue -- it records a durable task for the
+        # Muse poller and types nothing into any pane, so the queue
+        # retirement does not apply to it. Every other target keeps the
+        # exact QUEUE_DISABLED behaviour.
+        _muse_enqueue = (normalized == "enqueue_task" and isinstance(target, str)
+                         and target.strip().lower() == "muse")
+        if ((normalized in QUEUE_SUBMISSION_ACTIONS or (normalized == "send" and long_task))
+                and not queue_submission_enabled() and not _muse_enqueue):
             return queue_disabled_response(action=normalized)
 
         if normalized == "delete_session" and confirm is not None:

@@ -236,3 +236,12 @@ tailnet socket) cannot reappear under a new path.
 The sidecar holds no credential of its own: it reaches the controller over
 loopback, and the controller's own authorization gates apply to every
 forwarded call exactly as they do for a local client.
+
+## Asking Muse to do work (muse bridge)
+
+ChatGPT can hand a task to the Muse personal agent through this same
+connector -- no new tool, port, sidecar or tunnel:
+`terminal_turn action=enqueue_task target="muse" text="..."` records a
+durable task Muse polls over SSH; read it back with
+`action=task_status task_id="muse_..."`. Full contract:
+docs/MUSE_BRIDGE.md.
