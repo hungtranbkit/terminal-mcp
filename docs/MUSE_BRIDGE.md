@@ -70,8 +70,15 @@ never expires.
 Claim is atomic (write-locked select+update): two pollers can never
 receive the same task. A claimed/running task whose heartbeat is stale
 for 30 minutes is requeued, up to 3 attempts, then `failed` with the
-reason recorded -- never silently lost. Muse heartbeats long tasks via
-`terminal-mcp-muse-queue heartbeat <id>`.
+reason recorded -- never silently lost: the hook's `count-queued` counts stale
+claimed/running tasks too, so the agent wakes to reap them. Muse
+heartbeats long tasks every 5-10 minutes via
+`terminal-mcp-muse-queue heartbeat <id>` -- a worker that runs past
+the 30-minute TTL without heartbeating may see its task requeued and
+claimed again, so the heartbeat is part of the poller contract, not
+optional. The queue is FIFO; `priority` is not honoured for muse
+tasks. Reusing an idempotency key with a different prompt is refused
+with `IDEMPOTENCY_CONFLICT`.
 
 Limits: prompt 20k chars, context/acceptance/limits 5k each, result
 50k, at most 100 open tasks. Never put credentials in a task or a

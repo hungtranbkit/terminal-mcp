@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 
 from .muse_queue import MuseQueueError, MuseTaskStore
@@ -65,8 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("task_id")
 
     args = parser.parse_args(argv)
-    store = MuseTaskStore(args.db)
     try:
+        store = MuseTaskStore(args.db)
         if args.command == "submit":
             out: dict = {"task": store.submit(
                 args.prompt, title=args.title, context=args.context,
@@ -86,6 +87,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "heartbeat":
             out = {"task": store.heartbeat(args.task_id)}
         elif args.command == "set-status":
+            chosen = sum(x is not None and x is not False
+                         for x in (args.result, args.result_file, args.result_stdin))
+            if chosen > 1:
+                raise MuseQueueError(
+                    "INVALID_ARGUMENT",
+                    "pass only one of --result/--result-file/--result-stdin")
             result = _read_text_arg(args.result, args.result_file, args.result_stdin)
             out = {"task": store.set_status(
                 args.task_id, args.status, result_md=result,
@@ -96,6 +103,13 @@ def main(argv: list[str] | None = None) -> int:
             raise MuseQueueError("INVALID_ARGUMENT", args.command)
     except MuseQueueError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail},
+                         ensure_ascii=False))
+        return 1
+    except (OSError, sqlite3.Error) as exc:
+        # Hook poller parses JSON; a traceback would break it. No path or
+        # content in the detail beyond the OS/sqlite message itself.
+        print(json.dumps({"error": "MUSE_QUEUE_UNAVAILABLE",
+                          "detail": type(exc).__name__},
                          ensure_ascii=False))
         return 1
     print(json.dumps(out, ensure_ascii=False))

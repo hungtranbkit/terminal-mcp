@@ -1310,6 +1310,22 @@ class CompactTerminalTools:
         """
         normalized = str(action or "").strip().lower().replace("-", "_")
         normalized = TURN_ACTION_ALIASES.get(normalized, normalized)
+        # Muse bridge: target="muse" is reserved for the Muse queue.
+        # Any session verb aimed at it (send/start/supervise/create...)
+        # would dispatch into a tmux session named "muse" or strand a
+        # direct task -- refuse and point at the one correct call.
+        if (isinstance(target, str) and target.strip().lower() == "muse"
+                and normalized in {"inspect", "send", "send_wait", "wait",
+                                   "resume", "start", "supervise",
+                                   "supervise_status", "supervise_complete",
+                                   "supervise_cancel", "create_session",
+                                   "delete_session", "queue_resume",
+                                   "queue_run_once", "route_start"}):
+            return {"status": "FAILED", "error": "USE_ENQUEUE_TASK_TARGET_MUSE",
+                    "action": normalized, "target": "muse",
+                    "next_action": "terminal_turn action=enqueue_task "
+                                   "target=muse text=<task>; read back with "
+                                   "action=task_status task_id=<muse_ id>"}
         required_tools, required_tools_error = _validated_required_tools(required_tools)
         if required_tools_error is not None:
             return {"status": "FAILED", "error": "INVALID_REQUIRED_TOOLS", "action": normalized,
@@ -1433,6 +1449,13 @@ class CompactTerminalTools:
                                 task_id=task_id, agent=agent_type)
 
         if normalized in TURN_HANDLER_ACTIONS:
+            if normalized == "enqueue_task":
+                if (request_key and idempotency_key
+                        and request_key != idempotency_key):
+                    return {"status": "FAILED", "error": "IDEMPOTENCY_CONFLICT",
+                            "action": normalized,
+                            "detail": "request_key and idempotency_key differ"}
+                request_key = request_key or idempotency_key
             return self._handler_turn(
                 normalized, target=target, text=text, agent_type=agent_type,
                 required_tools=required_tools,

@@ -358,7 +358,18 @@ def build_mcp(service: TerminalService | None = None,
     compact_tools = CompactTerminalTools(terminal, controller, run_journal=run_journal)
     # ChatGPT -> Muse bridge queue (docs/MUSE_BRIDGE.md). Same state dir
     # as audit.db & friends; honours TERMINAL_MCP_MUSE_DB / XDG_STATE_HOME.
-    muse_queue = muse_queue or MuseTaskStore()
+    # Constructed LAZILY on first muse call: a corrupt/unwritable muse DB
+    # must degrade to MUSE_QUEUE_UNAVAILABLE, never stop the controller.
+    _muse_queue_box: list = [muse_queue]
+
+    def _muse_store() -> MuseTaskStore | None:
+        if _muse_queue_box[0] is None:
+            try:
+                _muse_queue_box[0] = MuseTaskStore()
+            except Exception:  # noqa: BLE001 -- additive feature, fail soft
+                _LOGGER.exception("muse queue unavailable")
+                return None
+        return _muse_queue_box[0]
     from .node_ssh import NodeSSHService
     from .connection_store import default_connection_store_path
     compact_tools.node_ssh = NodeSSHService(controller, default_connection_store_path().parent / "node-ssh", audit=terminal.audit)
@@ -3781,13 +3792,20 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     # so a busy/offline session can never cause a prompt to be silently
     # missed -- it just sits QUEUED/WAITING_SESSION until eligible.
 
-    def _muse_submit(prompt, title=None, metadata=None, request_key=None) -> dict:
+    def _muse_submit(prompt, title=None, metadata=None, request_key=None,
+                     source="chatgpt") -> dict:
+        # source is forced by the calling surface, never taken from
+        # metadata: provenance the submitter can spoof is worthless for
+        # Muse's auto-run vs owner-approval classification.
         meta = metadata if isinstance(metadata, dict) else {}
+        store = _muse_store()
+        if store is None:
+            return {"error": "MUSE_QUEUE_UNAVAILABLE", "target": MUSE_TARGET}
         try:
-            task = muse_queue.submit(
+            task = store.submit(
                 prompt, title=title, context=meta.get("context"),
                 acceptance=meta.get("acceptance"), limits=meta.get("limits"),
-                source=meta.get("source") or "chatgpt",
+                source=source,
                 idempotency_key=request_key)
         except MuseQueueError as exc:
             return {"error": exc.code, "detail": exc.detail, "target": MUSE_TARGET}
@@ -3800,7 +3818,10 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
                                "with this task_id to read status and result_md."}
 
     def _muse_status(task_id: str) -> dict:
-        task = muse_queue.get(task_id)
+        store = _muse_store()
+        if store is None:
+            return {"error": "MUSE_QUEUE_UNAVAILABLE", "task_id": task_id}
+        task = store.get(task_id)
         if task is None:
             return {"error": "TASK_NOT_FOUND", "task_id": task_id}
         out = {"task": task, "task_id": task["id"], "status": task["status"],
@@ -4306,6 +4327,7 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         normalized = str(action or "").strip().lower()
         if normalized == "submit":
             return _muse_submit(prompt, title=title, request_key=idempotency_key,
+                                source="controller",
                                 metadata={"context": context,
                                           "acceptance": acceptance,
                                           "limits": limits})
@@ -4316,8 +4338,11 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         if normalized == "cancel":
             if not task_id:
                 return {"error": "TASK_ID_REQUIRED"}
+            store = _muse_store()
+            if store is None:
+                return {"error": "MUSE_QUEUE_UNAVAILABLE"}
             try:
-                task = muse_queue.cancel(task_id.strip())
+                task = store.cancel(task_id.strip())
             except MuseQueueError as exc:
                 return {"error": exc.code, "detail": exc.detail}
             return {"task": task, "task_id": task["id"], "status": task["status"]}

@@ -140,6 +140,13 @@ class MuseTaskStore:
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS muse_tasks_status_created
                 ON muse_tasks(status, created_at)""")
+        # Prompt/result may carry owner-sensitive content; match the
+        # codebase convention (audit.db etc.) of 0600 state files.
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(str(self.path) + suffix, 0o600)
+            except OSError:
+                pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
@@ -183,6 +190,11 @@ class MuseTaskStore:
                         "SELECT * FROM muse_tasks WHERE idempotency_key = ?",
                         (key,)).fetchone()
                     if existing is not None:
+                        if existing["prompt"] != prompt:
+                            raise MuseQueueError(
+                                "IDEMPOTENCY_CONFLICT",
+                                "idempotency_key already used for a different "
+                                "prompt; use a new key for a new task")
                         conn.execute("COMMIT")
                         task = self._row_to_task(existing)
                         task["deduplicated"] = True
@@ -220,11 +232,18 @@ class MuseTaskStore:
 
     def count_queued(self) -> int:
         """Count-only probe for the Muse hook poller: no task content
-        leaves the queue, one indexed COUNT."""
+        leaves the queue, one indexed COUNT. Counts queued tasks PLUS
+        claimed/running tasks whose heartbeat is stale -- otherwise a
+        poller that died mid-task would leave the task claimed forever:
+        count 0, hook never wakes, nobody calls claim_next to reap it.
+        The woken agent's claim_next reaps and re-claims as usual."""
+        cutoff = _now() - HEARTBEAT_TTL_SECONDS
         with self._connect() as conn:
             return int(conn.execute(
                 "SELECT COUNT(*) FROM muse_tasks WHERE status = 'queued'"
-            ).fetchone()[0])
+                " OR (status IN ('claimed','running')"
+                "     AND COALESCE(heartbeat_at, claimed_at, 0) < ?)",
+                (cutoff,)).fetchone()[0])
 
     def list_queued(self, limit: int = 20) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 100))

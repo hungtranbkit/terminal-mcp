@@ -44,10 +44,13 @@ def test_submit_get_and_count(store):
 
 def test_idempotent_resubmit_returns_same_task(store):
     first = store.submit("do it", idempotency_key="same")
-    second = store.submit("do it again, different words", idempotency_key="same")
+    second = store.submit("do it", idempotency_key="same")
     assert second["id"] == first["id"]
     assert second["deduplicated"] is True
     assert store.count_queued() == 1
+    with pytest.raises(MuseQueueError) as exc:
+        store.submit("a different task", idempotency_key="same")
+    assert exc.value.code == "IDEMPOTENCY_CONFLICT"
 
 
 def test_validation_limits(store):
@@ -275,3 +278,39 @@ async def test_muse_bridge_through_real_mcp_path(tmp_path, monkeypatch):
 
     via_tool = await call("muse_task", action="status", task_id=task_id)
     assert via_tool["status"] == "done"
+
+
+def test_count_queued_wakes_hook_for_stale_claim(store):
+    """P1: poller died mid-task -> heartbeat stale -> count must be >0
+    or the hook never wakes and the task is claimed forever."""
+    task = store.submit("orphaned")
+    store.claim_next()
+    assert store.count_queued() == 0
+    _age_heartbeat(store, task["id"], HEARTBEAT_TTL_SECONDS + 60)
+    assert store.count_queued() == 1
+    reclaimed = store.claim_next()
+    assert reclaimed["id"] == task["id"] and reclaimed["attempts"] == 2
+
+
+def test_turn_target_muse_reserved_for_enqueue(monkeypatch):
+    monkeypatch.delenv("TERMINAL_MCP_ENABLE_QUEUE", raising=False)
+    recorder = _Recorder({"status": "TASK_ACCEPTED", "task_id": "muse_x"})
+    tools = _tools({"enqueue_task": recorder})
+    for action, kw in [("send", {"text": "x", "long_task": True}),
+                       ("start", {"text": "x"}),
+                       ("send_wait", {"text": "x"}),
+                       ("supervise", {"text": "x"}),
+                       ("create_session", {}),
+                       ("delete_session", {}),
+                       ("inspect", {})]:
+        result = tools.turn(action=action, target="muse", **kw)
+        assert result["error"] == "USE_ENQUEUE_TASK_TARGET_MUSE", action
+    assert recorder.calls == []
+    # idempotency_key spelling also works for enqueue (fallback).
+    ok = tools.turn(action="enqueue_task", target="muse", text="t",
+                    idempotency_key="IK1")
+    assert ok["status"] == "OK"
+    assert recorder.calls[0][1]["request_key"] == "IK1"
+    conflict = tools.turn(action="enqueue_task", target="muse", text="t",
+                          request_key="A", idempotency_key="B")
+    assert conflict["error"] == "IDEMPOTENCY_CONFLICT"
