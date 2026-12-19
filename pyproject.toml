@@ -71,6 +71,7 @@ terminal-mcp-prompt-watcher = "terminal_mcp.prompt_start_watcher:main"
 # Canonical name -- deliberately IDENTICAL to chatgpt_sidecar.SERVER_NAME, so
 # `ps`/`systemctl`/journal output names the same surface the connector itself
 terminal-mcp-chatgpt-v1 = "terminal_mcp.chatgpt_sidecar:main"
+terminal-mcp-muse-queue = "terminal_mcp.muse_queue_cli:main"
 terminal-mcp-registry-cleanup = "terminal_mcp.registry_cleanup:main"
 terminal-node-agent = "terminal_mcp.node_agent:main"
 terminal-windows-node-agent = "terminal_mcp.windows_agent:main"

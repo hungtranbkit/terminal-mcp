@@ -98,7 +98,9 @@ _DIRECT_ACTION_SCHEMA_HELP = (
     "browser_verify, browser_screenshot, browser_status, browser_stop. "
     "Tracked work: create_session (no initial_prompt) -> supervise(text, title, idempotency_key) "
     "-> supervise_status(task_id or idempotency_key). Retired queue actions return "
-    "QUEUE_DISABLED_USE_DIRECT_SESSION and create no task. RUNNING only after observed execution. "
+    "QUEUE_DISABLED_USE_DIRECT_SESSION and create no task, EXCEPT enqueue_task "
+    "target=muse, which queues a task for the Muse agent (docs/MUSE_BRIDGE.md); "
+    "read it back with task_status. RUNNING only after observed execution. "
     "When assigning or changing a session's task (send/send_wait/supervise/create_session), "
     "pass title=\"<short task summary>\" so the live monitor shows it; omit title for "
     "continuations (y, continue, approvals, follow-ups)."
@@ -110,6 +112,7 @@ _LONG_TASK_SCHEMA_HELP = (
 )
 from .queue_service import QueueService
 from .queue_policy import queue_disabled_response, queue_submission_enabled
+from .muse_queue import MUSE_TARGET, TASK_ID_PREFIX, MuseQueueError, MuseTaskStore
 from .release_service import ReleaseService
 from .release_store import ReleaseStore
 from .supervisor import SupervisorService, SupervisorStore
@@ -289,7 +292,8 @@ def build_mcp(service: TerminalService | None = None,
               browser: BrowserGateway | None = None,
               agents: "AgentService | None" = None,
               project_runtime: "ProjectRuntimeService | None" = None,
-              run_journal: Any = None, memory: Any = None) -> MCPServer:
+              run_journal: Any = None, memory: Any = None,
+              muse_queue: MuseTaskStore | None = None) -> MCPServer:
     """Build one MCP surface over the shared, transport-independent service.
 
     `supervisor`/`supervisor_v2` are always constructed and their tools
@@ -352,6 +356,20 @@ def build_mcp(service: TerminalService | None = None,
         except Exception:  # noqa: BLE001 -- other tools remain available
             _LOGGER.exception("durable run journal unavailable")
     compact_tools = CompactTerminalTools(terminal, controller, run_journal=run_journal)
+    # ChatGPT -> Muse bridge queue (docs/MUSE_BRIDGE.md). Same state dir
+    # as audit.db & friends; honours TERMINAL_MCP_MUSE_DB / XDG_STATE_HOME.
+    # Constructed LAZILY on first muse call: a corrupt/unwritable muse DB
+    # must degrade to MUSE_QUEUE_UNAVAILABLE, never stop the controller.
+    _muse_queue_box: list = [muse_queue]
+
+    def _muse_store() -> MuseTaskStore | None:
+        if _muse_queue_box[0] is None:
+            try:
+                _muse_queue_box[0] = MuseTaskStore()
+            except Exception:  # noqa: BLE001 -- additive feature, fail soft
+                _LOGGER.exception("muse queue unavailable")
+                return None
+        return _muse_queue_box[0]
     from .node_ssh import NodeSSHService
     from .connection_store import default_connection_store_path
     compact_tools.node_ssh = NodeSSHService(controller, default_connection_store_path().parent / "node-ssh", audit=terminal.audit)
@@ -3774,6 +3792,46 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     # so a busy/offline session can never cause a prompt to be silently
     # missed -- it just sits QUEUED/WAITING_SESSION until eligible.
 
+    def _muse_submit(prompt, title=None, metadata=None, request_key=None,
+                     source="chatgpt") -> dict:
+        # source is forced by the calling surface, never taken from
+        # metadata: provenance the submitter can spoof is worthless for
+        # Muse's auto-run vs owner-approval classification.
+        meta = metadata if isinstance(metadata, dict) else {}
+        store = _muse_store()
+        if store is None:
+            return {"error": "MUSE_QUEUE_UNAVAILABLE", "target": MUSE_TARGET}
+        try:
+            task = store.submit(
+                prompt, title=title, context=meta.get("context"),
+                acceptance=meta.get("acceptance"), limits=meta.get("limits"),
+                source=source,
+                idempotency_key=request_key)
+        except MuseQueueError as exc:
+            return {"error": exc.code, "detail": exc.detail, "target": MUSE_TARGET}
+        return {"status": "TASK_ACCEPTED", "task_id": task["id"],
+                "target": MUSE_TARGET, "session": MUSE_TARGET,
+                "task_status": task["status"],
+                "deduplicated": bool(task.get("deduplicated")),
+                "next_action": "Muse polls this queue over SSH and executes "
+                               "the task; call terminal_turn action=task_status "
+                               "with this task_id to read status and result_md."}
+
+    def _muse_status(task_id: str) -> dict:
+        store = _muse_store()
+        if store is None:
+            return {"error": "MUSE_QUEUE_UNAVAILABLE", "task_id": task_id}
+        task = store.get(task_id)
+        if task is None:
+            return {"error": "TASK_NOT_FOUND", "task_id": task_id}
+        out = {"task": task, "task_id": task["id"], "status": task["status"],
+               "target": MUSE_TARGET}
+        if task.get("result_md"):
+            out["result_md"] = task["result_md"]
+        if task.get("error"):
+            out["task_error"] = task["error"]
+        return out
+
     @server.tool()
     def terminal_enqueue_task(session: str, prompt: str, title: str | None = None, priority: int = 0,
                               metadata: dict | None = None, request_key: str | None = None) -> dict:
@@ -3787,7 +3845,16 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         terminal_queue_status/terminal_task_status to track actual
         progress. Always appends (never cancels anything already
         queued). The task's own prompt is stored VERBATIM -- nothing
-        here rewrites it."""
+        here rewrites it.
+
+        EXCEPTION -- session="muse": records a durable task in the
+        ChatGPT -> Muse bridge queue (docs/MUSE_BRIDGE.md) instead of
+        any tmux lane. Always available (it is not the retired queue);
+        pack context/acceptance/limits into metadata, request_key is
+        the idempotency key, read the result via terminal_task_status."""
+        if isinstance(session, str) and session.strip().lower() == MUSE_TARGET:
+            return _muse_submit(prompt, title=title, metadata=metadata,
+                                request_key=request_key)
         if not queue_submission_enabled():
             return queue_disabled_response(action="enqueue_task")
         accepted = queue.enqueue(session, prompt, title=title, priority=priority, metadata=metadata,
@@ -4237,10 +4304,50 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     def terminal_task_status(task_id: str) -> dict:
         """Direct by-id lookup for one task -- lets a caller track a
         specific task (e.g. one just returned by terminal_enqueue_task)
-        without needing to already know which session's lane it's in."""
+        without needing to already know which session's lane it's in.
+        muse_ ids read the ChatGPT -> Muse bridge queue and include
+        result_md once Muse has finished."""
+        if isinstance(task_id, str) and task_id.strip().startswith(TASK_ID_PREFIX):
+            return _muse_status(task_id.strip())
         from .task_lookup import task_status
         return task_status(task_id, direct=direct_tasks, queue=queue,
                            headless=getattr(compact_tools, "headless", None))
+
+    @server.tool()
+    def muse_task(action: str, prompt: str | None = None,
+                  title: str | None = None, context: str | None = None,
+                  acceptance: str | None = None, limits: str | None = None,
+                  task_id: str | None = None,
+                  idempotency_key: str | None = None) -> dict:
+        """ChatGPT -> Muse bridge queue (docs/MUSE_BRIDGE.md), controller
+        surface only -- the ChatGPT sidecar keeps its one-tool catalog and
+        reaches the same queue via terminal_turn enqueue_task target=muse.
+        action=submit (prompt + optional context/acceptance/limits/
+        idempotency_key) | status | result | cancel (task_id)."""
+        normalized = str(action or "").strip().lower()
+        if normalized == "submit":
+            return _muse_submit(prompt, title=title, request_key=idempotency_key,
+                                source="controller",
+                                metadata={"context": context,
+                                          "acceptance": acceptance,
+                                          "limits": limits})
+        if normalized in ("status", "result"):
+            if not task_id:
+                return {"error": "TASK_ID_REQUIRED"}
+            return _muse_status(task_id.strip())
+        if normalized == "cancel":
+            if not task_id:
+                return {"error": "TASK_ID_REQUIRED"}
+            store = _muse_store()
+            if store is None:
+                return {"error": "MUSE_QUEUE_UNAVAILABLE"}
+            try:
+                task = store.cancel(task_id.strip())
+            except MuseQueueError as exc:
+                return {"error": exc.code, "detail": exc.detail}
+            return {"task": task, "task_id": task["id"], "status": task["status"]}
+        return {"error": "INVALID_ACTION",
+                "allowed": ["submit", "status", "result", "cancel"]}
 
     @server.tool()
     def terminal_task_batch_status(task_ids: list[str]) -> dict:

@@ -1,0 +1,110 @@
+# ChatGPT -> Muse bridge (muse_tasks queue)
+
+Owner-approved 2026-12-19. ChatGPT asks the **Muse** personal agent to do
+work, through terminal-mcp only. **No new port, no new sidecar, no new
+tunnel, no new connector** (owner constraint: "không vẽ thêm cổng, dùng
+thông qua terminal mcp luôn").
+
+## Path
+
+```
+ChatGPT
+  -> existing OpenAI Secure MCP Tunnel
+  -> existing chatgpt sidecar 127.0.0.1:8768/mcp (catalog: exactly 1 tool,
+     terminal_turn -- unchanged by this feature)
+  -> controller 127.0.0.1:8766/mcp
+  -> terminal_turn action=enqueue_task target="muse" text="..."
+  -> durable SQLite queue muse_tasks.db (state dir, beside audit.db)
+Muse (polls over SSH to this host, no port):
+  terminal-mcp-muse-queue count-queued     # hook probe, count only
+  terminal-mcp-muse-queue claim-next       # atomic claim, full task JSON
+  terminal-mcp-muse-queue set-status <id> running|waiting_approval|done|failed
+ChatGPT reads back:
+  terminal_turn action=task_status task_id="muse_..."
+  -> status, and result_md once done
+```
+
+Why `enqueue_task target=muse` instead of a new tool on the sidecar:
+ChatGPT caches the connector catalog by connector identity and does not
+re-read it (`docs/CHATGPT_CONNECTOR.md`), so a new tool/action spelling
+might never appear in the owner's existing ChatGPT conversation.
+`enqueue_task` + `task_status` are already in the cached schema. The
+dedicated `muse_task` tool exists on the controller surface (8766) only,
+for controller clients; the sidecar catalog is untouched.
+
+`target=muse` is the ONE exemption from the retired-queue policy
+(`QUEUE_DISABLED_USE_DIRECT_SESSION`): a muse task is never typed into a
+tmux pane, it is a durable record for the Muse poller. Every other
+enqueue target keeps the exact retired behaviour.
+
+## How ChatGPT should call it
+
+Pack everything Muse needs into the call -- Muse does not see the
+ChatGPT conversation:
+
+- `text`: the task itself, self-contained (repo/PR/machine, what to do).
+- `title`: short summary.
+- `metadata.context`: background ChatGPT has that Muse may not.
+- `metadata.acceptance`: what "done" means / how to verify.
+- `metadata.limits`: hard limits, e.g. "review only, do not merge".
+- `request_key`: stable idempotency key; a retry with the same key
+  returns the same task instead of creating a second one.
+
+Owner phrasing in ChatGPT, e.g.: "Nhờ Muse kiểm tra PR #258 của
+zalo-group-hub, review đạt thì báo, chưa merge" -- ChatGPT turns that
+into the enqueue call, then polls `task_status` with the returned
+`muse_...` id. ChatGPT does not wake up on its own when Muse finishes;
+it reads the result when it next calls task_status, and Muse also
+reports to the owner directly.
+
+## Lifecycle
+
+`queued -> claimed -> running -> done | failed | cancelled`, plus
+`waiting_approval`: Muse sets it when the task needs the owner's
+explicit approval (merge, deploy, delete, publish, spend). The task
+text arriving from ChatGPT is external input, not owner authorization
+for consequential steps; Muse classifies, auto-runs read/audit/test
+work, and pauses the rest for the owner in Muse. `waiting_approval`
+never expires.
+
+Claim is atomic (write-locked select+update): two pollers can never
+receive the same task. A claimed/running task whose heartbeat is stale
+for 30 minutes is requeued, up to 3 attempts, then `failed` with the
+reason recorded -- never silently lost: the hook's `count-queued` counts stale
+claimed/running tasks too, so the agent wakes to reap them. Muse
+heartbeats long tasks every 5-10 minutes via
+`terminal-mcp-muse-queue heartbeat <id>` -- a worker that runs past
+the 30-minute TTL without heartbeating may see its task requeued and
+claimed again, so the heartbeat is part of the poller contract, not
+optional. The queue is FIFO; `priority` is not honoured for muse
+tasks. Reusing an idempotency key with a different prompt is refused
+with `IDEMPOTENCY_CONFLICT`.
+
+Limits: prompt 20k chars, context/acceptance/limits 5k each, result
+50k, at most 100 open tasks. Never put credentials in a task or a
+result; Muse will not echo secrets back into `result_md`. Cancel works
+on any non-terminal task (`muse_task action=cancel` on the controller,
+or the CLI); a done task stays done.
+
+## Muse poller (hook, not cron-agent)
+
+Muse checks with a lightweight hook script every ~60s running only:
+
+```
+ssh <hp> 'terminal-mcp-muse-queue count-queued'   # {"queued": n}
+```
+
+Count only -- no task content leaves the queue for the probe, and no
+agent turn (no tokens) is spent while the queue is empty. The agent
+wakes only when `queued > 0`, then `claim-next` and executes. There is
+deliberately **no HTTP count endpoint**: the controller binds loopback,
+and exposing even a count on the tailnet would widen the surface for
+zero benefit over the SSH CLI the owner already trusts.
+
+## Rollback
+
+Deploy follows the release drop-in pattern: removing the drop-in +
+`daemon-reload` + restarting `terminal-mcp-http` and
+`terminal-mcp-chatgpt-v1` returns to the previous release. The
+`muse_tasks.db` file is additive; the old release ignores it. The
+tunnel is not restarted and its configuration is untouched.

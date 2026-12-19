@@ -306,7 +306,11 @@ def test_the_instructions_carry_a_machine_readable_discovery_signal():
         assert action in text, f"action {action} must be named in the instructions"
 
     public_guidance = text.split("\n\n" + orchestration_policy.server_instructions(), 1)[0]
-    for retired in ("start", "enqueue_task", "route_start", "agent_start",
+    # enqueue_task appears exactly once, as the muse-bridge exception
+    # (docs/MUSE_BRIDGE.md); it must never be taught as a session queue.
+    assert "action=enqueue_task target=muse" in public_guidance
+    assert public_guidance.count("enqueue_task") == 1
+    for retired in ("start", "route_start", "agent_start",
                     "project_start", "queue_resume", "queue_run_once",
                     "long_task"):
         assert retired not in public_guidance, retired
