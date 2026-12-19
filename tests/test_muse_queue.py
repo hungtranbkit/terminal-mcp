@@ -314,3 +314,216 @@ def test_turn_target_muse_reserved_for_enqueue(monkeypatch):
     conflict = tools.turn(action="enqueue_task", target="muse", text="t",
                           request_key="A", idempotency_key="B")
     assert conflict["error"] == "IDEMPOTENCY_CONFLICT"
+
+
+# -- progress milestones -------------------------------------------------
+
+def test_progress_milestones_lifecycle(store):
+    task = store.submit("review PR 9")
+    assert [e["note"] for e in task["progress"]] == [
+        "queued: task received, waiting for Muse"]
+    assert task["progress_latest"]["note"].startswith("queued:")
+    claimed = store.claim_next()
+    assert claimed["progress_latest"]["note"].startswith("claimed:")
+    store.set_status(task["id"], "running")
+    store.add_progress(task["id"], "da doc xong diff, dang chay test")
+    updated = store.add_progress(task["id"], "test xanh, dang viet ket luan")
+    notes = [e["note"] for e in updated["progress"]]
+    assert notes[-3:] == ["running: Muse is working on it",
+                          "da doc xong diff, dang chay test",
+                          "test xanh, dang viet ket luan"]
+    assert all(e["ts"] for e in updated["progress"])
+    done = store.set_status(task["id"], "done", result_md="ok")
+    assert done["progress_latest"]["note"] == "done: result recorded"
+    fetched = store.get(task["id"])
+    assert fetched["progress"] == done["progress"]
+    assert "progress_json" not in fetched
+
+
+def test_progress_refused_when_not_in_flight(store):
+    task = store.submit("x")
+    with pytest.raises(MuseQueueError) as exc:      # still queued
+        store.add_progress(task["id"], "too soon")
+    assert exc.value.code == "INVALID_TRANSITION"
+    store.claim_next()
+    store.set_status(task["id"], "done", result_md="ok")
+    with pytest.raises(MuseQueueError) as exc:      # terminal: log closed
+        store.add_progress(task["id"], "too late")
+    assert exc.value.code == "INVALID_TRANSITION"
+    with pytest.raises(MuseQueueError) as exc:
+        store.add_progress("muse_missing", "hi")
+    assert exc.value.code == "TASK_NOT_FOUND"
+
+
+def test_progress_limits_and_dedupe(store):
+    task = store.submit("x")
+    store.claim_next()
+    with pytest.raises(MuseQueueError):
+        store.add_progress(task["id"], "n" * 501)
+    with pytest.raises(MuseQueueError):
+        store.add_progress(task["id"], "   ")
+    store.add_progress(task["id"], "same note")
+    again = store.add_progress(task["id"], "same note")
+    assert [e["note"] for e in again["progress"]].count("same note") == 1
+    for i in range(60):
+        store.add_progress(task["id"], f"step {i}")
+    capped = store.get(task["id"])
+    assert len(capped["progress"]) == 50
+    assert capped["progress_latest"]["note"] == "step 59"
+
+
+def test_progress_migrates_pre_progress_db(tmp_path):
+    """A DB created by the PR #204 schema (no progress_json) opens in
+    place: tasks survive, progress starts empty, and an old-release
+    writer updating named columns still works on the migrated DB."""
+    db = tmp_path / "muse_tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute("""
+        CREATE TABLE muse_tasks (
+            id TEXT PRIMARY KEY, created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'chatgpt', title TEXT,
+            prompt TEXT NOT NULL, context TEXT, acceptance TEXT,
+            limits TEXT, status TEXT NOT NULL DEFAULT 'queued',
+            claimed_at REAL, heartbeat_at REAL,
+            attempts INTEGER NOT NULL DEFAULT 0, result_md TEXT,
+            error TEXT, approval_note TEXT, idempotency_key TEXT)""")
+    conn.execute(
+        "INSERT INTO muse_tasks (id, created_at, updated_at, prompt, status)"
+        " VALUES ('muse_old1', 1, 1, 'old task', 'running')")
+    conn.commit(); conn.close()
+
+    store = MuseTaskStore(db)
+    task = store.get("muse_old1")
+    assert task["status"] == "running" and task["progress"] == []
+    assert task["progress_latest"] is None
+    store.add_progress("muse_old1", "worker ghi moc tren DB cu")
+    # Old-release CLI shape: UPDATE of named columns only.
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE muse_tasks SET status='done', result_md='x'"
+                 " WHERE id='muse_old1'")
+    conn.commit(); conn.close()
+    final = store.get("muse_old1")
+    assert final["status"] == "done" and final["result_md"] == "x"
+    assert final["progress_latest"]["note"] == "worker ghi moc tren DB cu"
+
+
+def test_cli_progress_and_show(store, capsys):
+    task = store.submit("x")
+    store.claim_next()
+    assert cli_main(["--db", str(store.path), "progress", task["id"],
+                     "--note", "dang doc diff"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["task"]["progress_latest"]["note"] == "dang doc diff"
+    assert cli_main(["--db", str(store.path), "show", task["id"]]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["task"]["progress"][-1]["note"] == "dang doc diff"
+    # Refusals stay JSON, never a traceback.
+    assert cli_main(["--db", str(store.path), "progress", task["id"]]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["error"] == "INVALID_ARGUMENT"
+
+
+def test_progress_concurrent_first_open_migrates_once(tmp_path):
+    """P1 regression: controller + hook poller + worker CLI constructing
+    the store at once on a pre-progress DB must not race the ALTER."""
+    db = tmp_path / "muse_tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("""
+        CREATE TABLE muse_tasks (
+            id TEXT PRIMARY KEY, created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'chatgpt', title TEXT,
+            prompt TEXT NOT NULL, context TEXT, acceptance TEXT,
+            limits TEXT, status TEXT NOT NULL DEFAULT 'queued',
+            claimed_at REAL, heartbeat_at REAL,
+            attempts INTEGER NOT NULL DEFAULT 0, result_md TEXT,
+            error TEXT, approval_note TEXT, idempotency_key TEXT)""")
+    conn.execute(
+        "INSERT INTO muse_tasks (id, created_at, updated_at, prompt, status)"
+        " VALUES ('muse_race1', 1, 1, 'x', 'running')")
+    conn.commit(); conn.close()
+
+    errors: list[BaseException] = []
+    def opener():
+        try:
+            MuseTaskStore(db).get("muse_race1")
+        except BaseException as exc:  # noqa: BLE001 - collected, asserted
+            errors.append(exc)
+    threads = [threading.Thread(target=opener) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert MuseTaskStore(db).get("muse_race1")["status"] == "running"
+
+
+def test_progress_corrupt_json_is_tolerated(store):
+    task = store.submit("x")
+    store.claim_next()
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE muse_tasks SET progress_json=? WHERE id=?",
+                 ('[{"note": "ok", "extra": 1}, 42, {"note": 7}]'
+                  .replace("ok", "y" * 900), task["id"]))
+    conn.commit(); conn.close()
+    fetched = store.get(task["id"])
+    assert len(fetched["progress"]) == 1
+    assert len(fetched["progress"][0]["note"]) == 500
+    assert set(fetched["progress"][0]) == {"ts", "note"}
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE muse_tasks SET progress_json='not json'"
+                 " WHERE id=?", (task["id"],))
+    conn.commit(); conn.close()
+    assert store.get(task["id"])["progress"] == []
+    healed = store.add_progress(task["id"], "ghi lai sau khi hong")
+    assert healed["progress_latest"]["note"] == "ghi lai sau khi hong"
+
+
+def test_progress_heartbeat_and_waiting_approval(store):
+    task = store.submit("x")
+    store.claim_next()
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE muse_tasks SET heartbeat_at=1 WHERE id=?",
+                 (task["id"],))
+    conn.commit(); conn.close()
+    store.set_status(task["id"], "waiting_approval",
+                     approval_note="can chot merge")
+    updated = store.add_progress(task["id"], "dang cho chu chot")
+    assert updated["heartbeat_at"] > "1970"
+    notes = [e["note"] for e in updated["progress"]]
+    assert any(n.startswith("waiting_approval:") for n in notes)
+    assert notes[-1] == "dang cho chu chot"
+
+
+def test_progress_terminal_and_requeue_milestones(store):
+    a = store.submit("a")
+    store.cancel(a["id"])
+    assert store.get(a["id"])["progress_latest"]["note"] == "cancelled"
+    b = store.submit("b")
+    store.claim_next()
+    store.set_status(b["id"], "failed", error="boom")
+    assert store.get(b["id"])["progress_latest"]["note"] == \
+        "failed: see error"
+    c = store.submit("c")
+    store.claim_next()
+    _age_heartbeat(store, c["id"], HEARTBEAT_TTL_SECONDS + 60)
+    store.claim_next()  # reaps + reclaims
+    notes = [e["note"] for e in store.get(c["id"])["progress"]]
+    assert any(n.startswith("requeued:") for n in notes)
+
+
+def test_cli_progress_stdin_and_flag_conflict(store, capsys, monkeypatch):
+    import io
+    task = store.submit("x")
+    store.claim_next()
+    monkeypatch.setattr("sys.stdin", io.StringIO("moc tu stdin\n"))
+    assert cli_main(["--db", str(store.path), "progress", task["id"],
+                     "--note-stdin"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["task"]["progress_latest"]["note"] == "moc tu stdin"
+    assert cli_main(["--db", str(store.path), "progress", task["id"],
+                     "--note", "a", "--note-stdin"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["error"] == "INVALID_ARGUMENT"

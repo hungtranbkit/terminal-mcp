@@ -3825,7 +3825,9 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         if task is None:
             return {"error": "TASK_NOT_FOUND", "task_id": task_id}
         out = {"task": task, "task_id": task["id"], "status": task["status"],
-               "target": MUSE_TARGET}
+               "target": MUSE_TARGET,
+               "progress": task.get("progress", []),
+               "progress_latest": task.get("progress_latest")}
         if task.get("result_md"):
             out["result_md"] = task["result_md"]
         if task.get("error"):
@@ -4306,7 +4308,8 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
         specific task (e.g. one just returned by terminal_enqueue_task)
         without needing to already know which session's lane it's in.
         muse_ ids read the ChatGPT -> Muse bridge queue and include
-        result_md once Muse has finished."""
+        progress milestones (progress / progress_latest) while Muse
+        works and result_md once Muse has finished."""
         if isinstance(task_id, str) and task_id.strip().startswith(TASK_ID_PREFIX):
             return _muse_status(task_id.strip())
         from .task_lookup import task_status

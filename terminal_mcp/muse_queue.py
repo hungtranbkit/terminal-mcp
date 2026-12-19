@@ -21,6 +21,7 @@ as long as they take.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -53,6 +54,19 @@ MAX_FIELD_CHARS = 5_000          # context / acceptance / limits / approval_note
 MAX_RESULT_CHARS = 50_000
 MAX_ERROR_CHARS = 5_000
 MAX_IDEMPOTENCY_KEY_CHARS = 200
+MAX_PROGRESS_NOTE_CHARS = 500
+MAX_PROGRESS_ENTRIES = 50       # oldest milestones drop off
+# System milestones written on lifecycle transitions, so ChatGPT sees
+# movement even when the worker forgets to log its own progress.
+_STATUS_NOTES = {
+    "queued": "queued: task received, waiting for Muse",
+    "claimed": "claimed: Muse picked up the task",
+    "running": "running: Muse is working on it",
+    "waiting_approval": "waiting_approval: paused for the owner's decision in Muse",
+    "done": "done: result recorded",
+    "failed": "failed: see error",
+    "cancelled": "cancelled",
+}
 MAX_OPEN_TASKS = 100             # queued+claimed+running+waiting_approval
 HEARTBEAT_TTL_SECONDS = 1_800    # claimed/running with no heartbeat -> requeue
 MAX_ATTEMPTS = 3
@@ -113,7 +127,15 @@ class MuseTaskStore:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("""
+            # DDL + migration under the write lock: on the first open after
+            # a deploy the controller, the hook poller and a worker CLI can
+            # construct the store concurrently; without BEGIN IMMEDIATE two
+            # of them see the column missing and one ALTER dies with
+            # "duplicate column name". The loser now waits on busy_timeout
+            # and then sees the migrated schema.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("""
                 CREATE TABLE IF NOT EXISTS muse_tasks (
                     id TEXT PRIMARY KEY,
                     created_at REAL NOT NULL,
@@ -131,15 +153,28 @@ class MuseTaskStore:
                     result_md TEXT,
                     error TEXT,
                     approval_note TEXT,
-                    idempotency_key TEXT
+                    idempotency_key TEXT,
+                    progress_json TEXT
                 )""")
-            conn.execute("""
+            # Additive migration: a muse_tasks.db created before progress
+            # notes gains the column in place; existing tasks are kept and
+            # an old-release CLI writing named columns still works.
+                cols = {r[1] for r in conn.execute(
+                    "PRAGMA table_info(muse_tasks)")}
+                if "progress_json" not in cols:
+                    conn.execute("ALTER TABLE muse_tasks "
+                                 "ADD COLUMN progress_json TEXT")
+                conn.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS muse_tasks_idempotency
                 ON muse_tasks(idempotency_key)
                 WHERE idempotency_key IS NOT NULL""")
-            conn.execute("""
+                conn.execute("""
                 CREATE INDEX IF NOT EXISTS muse_tasks_status_created
                 ON muse_tasks(status, created_at)""")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
         # Prompt/result may carry owner-sensitive content; match the
         # codebase convention (audit.db etc.) of 0600 state files.
         for suffix in ("", "-wal", "-shm"):
@@ -156,10 +191,48 @@ class MuseTaskStore:
         return conn
 
     @staticmethod
-    def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
+    def _parse_progress(raw: Any) -> list[dict[str, Any]]:
+        try:
+            entries = json.loads(raw) if raw else []
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(entries, list):
+            return []
+        # Normalize on read too: a progress_json bloated or hand-edited
+        # outside the write path must not echo unbounded into task_status.
+        clean = [{"ts": e.get("ts") if isinstance(e.get("ts"), str) else None,
+                  "note": e["note"][:MAX_PROGRESS_NOTE_CHARS]}
+                 for e in entries
+                 if isinstance(e, dict) and isinstance(e.get("note"), str)]
+        return clean[-MAX_PROGRESS_ENTRIES:]
+
+    @classmethod
+    def _append_progress(cls, conn: sqlite3.Connection, task_id: str,
+                         now: float, note: str) -> None:
+        """Append one milestone inside the caller's write transaction.
+        Consecutive duplicates are skipped; only the newest
+        MAX_PROGRESS_ENTRIES milestones are kept."""
+        row = conn.execute(
+            "SELECT progress_json FROM muse_tasks WHERE id = ?",
+            (task_id,)).fetchone()
+        entries = cls._parse_progress(row[0] if row else None)
+        if entries and entries[-1].get("note") == note:
+            entries[-1]["ts"] = _iso(now)   # still on this step; say when
+        else:
+            entries.append({"ts": _iso(now), "note": note})
+        conn.execute(
+            "UPDATE muse_tasks SET progress_json = ? WHERE id = ?",
+            (json.dumps(entries[-MAX_PROGRESS_ENTRIES:],
+                        ensure_ascii=False), task_id))
+
+    @classmethod
+    def _row_to_task(cls, row: sqlite3.Row) -> dict[str, Any]:
         task = dict(row)
         for key in ("created_at", "updated_at", "claimed_at", "heartbeat_at"):
             task[key] = _iso(task.get(key))
+        progress = cls._parse_progress(task.pop("progress_json", None))
+        task["progress"] = progress
+        task["progress_latest"] = progress[-1] if progress else None
         task["task_id"] = task["id"]
         task["target"] = MUSE_TARGET
         return task
@@ -213,6 +286,8 @@ class MuseTaskStore:
                     " idempotency_key) VALUES (?,?,?,?,?,?,?,?,?,'queued',?)",
                     (task_id, now, now, source, title, prompt, context,
                      acceptance, limits, key))
+                self._append_progress(conn, task_id, now,
+                                      _STATUS_NOTES["queued"])
                 row = conn.execute("SELECT * FROM muse_tasks WHERE id = ?",
                                    (task_id,)).fetchone()
                 conn.execute("COMMIT")
@@ -270,11 +345,17 @@ class MuseTaskStore:
                     (now, "heartbeat expired after "
                      f"{row['attempts']} attempts; Muse poller presumed dead",
                      row["id"]))
+                self._append_progress(
+                    conn, row["id"], now,
+                    "failed: heartbeat expired, Muse presumed dead")
             else:
                 conn.execute(
                     "UPDATE muse_tasks SET status='queued', claimed_at=NULL,"
                     " heartbeat_at=NULL, updated_at=? WHERE id=?",
                     (now, row["id"]))
+                self._append_progress(
+                    conn, row["id"], now,
+                    "requeued: heartbeat expired, waiting for Muse again")
 
     def claim_next(self) -> dict[str, Any] | None:
         """Atomically claim the oldest queued task. BEGIN IMMEDIATE takes
@@ -299,6 +380,8 @@ class MuseTaskStore:
                 if cur.rowcount != 1:  # lost a race despite the lock; be honest
                     conn.execute("COMMIT")
                     return None
+                self._append_progress(conn, row["id"], now,
+                                      _STATUS_NOTES["claimed"])
                 claimed = conn.execute(
                     "SELECT * FROM muse_tasks WHERE id = ?",
                     (row["id"],)).fetchone()
@@ -359,6 +442,48 @@ class MuseTaskStore:
                     " approval_note=COALESCE(?, approval_note)"
                     " WHERE id=?",
                     (status, now, now, result_md, error, approval_note, task_id))
+                self._append_progress(conn, task_id, now,
+                                      _STATUS_NOTES[status])
+                updated = conn.execute(
+                    "SELECT * FROM muse_tasks WHERE id = ?",
+                    (task_id,)).fetchone()
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return self._row_to_task(updated)
+
+    def add_progress(self, task_id: str, note: Any) -> dict[str, Any]:
+        """Record one worker milestone and refresh the heartbeat, so a
+        long task that reports progress never looks dead. Only an
+        in-flight task accepts progress; a terminal task's log is
+        closed. Never put credentials in a note -- it is readable by
+        ChatGPT via task_status, like result_md."""
+        if isinstance(note, str):
+            note = note.strip()
+        note = _check_text("note", note, MAX_PROGRESS_NOTE_CHARS,
+                           required=True)
+        now = _now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status FROM muse_tasks WHERE id = ?",
+                    (task_id,)).fetchone()
+                if row is None:
+                    raise MuseQueueError("TASK_NOT_FOUND",
+                                         f"no muse task {task_id}")
+                if row["status"] not in ("claimed", "running",
+                                         "waiting_approval"):
+                    raise MuseQueueError(
+                        "INVALID_TRANSITION",
+                        f"progress refused: muse task {task_id} is "
+                        f"{row['status']}; only claimed/running/"
+                        "waiting_approval tasks accept progress")
+                conn.execute(
+                    "UPDATE muse_tasks SET heartbeat_at=?, updated_at=?"
+                    " WHERE id=?", (now, now, task_id))
+                self._append_progress(conn, task_id, now, note)
                 updated = conn.execute(
                     "SELECT * FROM muse_tasks WHERE id = ?",
                     (task_id,)).fetchone()
