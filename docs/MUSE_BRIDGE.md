@@ -86,6 +86,31 @@ result; Muse will not echo secrets back into `result_md`. Cancel works
 on any non-terminal task (`muse_task action=cancel` on the controller,
 or the CLI); a done task stays done.
 
+## Progress milestones
+
+So the owner can follow along from ChatGPT, every task carries a
+progress log: a list of `{ts, note}` milestones (newest 50 kept, note
+at most 500 chars). Lifecycle transitions write system milestones
+automatically (`queued` / `claimed` / `running` / `waiting_approval` /
+`done` / `failed` / `cancelled`, plus `requeued` on heartbeat expiry).
+The Muse worker adds its own milestone at each meaningful step -- and
+recording one also refreshes the heartbeat:
+
+```
+terminal-mcp-muse-queue progress <id> --note "da doc xong diff, dang chay test"
+terminal-mcp-muse-queue progress <id> --note-stdin
+```
+
+Only claimed/running/waiting_approval tasks accept progress; a
+terminal task's log is closed. ChatGPT reads the log through the same
+`terminal_turn action=task_status`: the response carries `progress`
+(full list) and `progress_latest` (newest milestone) alongside
+`status` and, once done, `result_md`. Never put credentials in a
+progress note -- ChatGPT can read it, exactly like `result_md`. The
+column is additive (`progress_json`): a pre-progress database migrates
+in place on open, and an old-release CLI still writes status/result
+into the migrated database.
+
 ## Muse poller (hook, not cron-agent)
 
 Muse checks with a lightweight hook script every ~60s running only:

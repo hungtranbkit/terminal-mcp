@@ -62,6 +62,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--error", default=None)
     p.add_argument("--approval-note", default=None)
 
+    p = sub.add_parser("progress",
+                       help="record one progress milestone on a task")
+    p.add_argument("task_id")
+    p.add_argument("--note", default=None)
+    p.add_argument("--note-stdin", action="store_true")
+
     p = sub.add_parser("cancel", help="cancel a non-terminal task")
     p.add_argument("task_id")
 
@@ -97,6 +103,13 @@ def main(argv: list[str] | None = None) -> int:
             out = {"task": store.set_status(
                 args.task_id, args.status, result_md=result,
                 error=args.error, approval_note=args.approval_note)}
+        elif args.command == "progress":
+            if (args.note is None) == (not args.note_stdin):
+                raise MuseQueueError(
+                    "INVALID_ARGUMENT",
+                    "pass exactly one of --note/--note-stdin")
+            note = sys.stdin.read() if args.note_stdin else args.note
+            out = {"task": store.add_progress(args.task_id, note)}
         elif args.command == "cancel":
             out = {"task": store.cancel(args.task_id)}
         else:  # pragma: no cover - argparse enforces the set
