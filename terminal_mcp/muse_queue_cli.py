@@ -118,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": exc.code, "detail": exc.detail},
                          ensure_ascii=False))
         return 1
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, UnicodeDecodeError) as exc:
         # Hook poller parses JSON; a traceback would break it. No path or
         # content in the detail beyond the OS/sqlite message itself.
         print(json.dumps({"error": "MUSE_QUEUE_UNAVAILABLE",

@@ -127,7 +127,15 @@ class MuseTaskStore:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("""
+            # DDL + migration under the write lock: on the first open after
+            # a deploy the controller, the hook poller and a worker CLI can
+            # construct the store concurrently; without BEGIN IMMEDIATE two
+            # of them see the column missing and one ALTER dies with
+            # "duplicate column name". The loser now waits on busy_timeout
+            # and then sees the migrated schema.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("""
                 CREATE TABLE IF NOT EXISTS muse_tasks (
                     id TEXT PRIMARY KEY,
                     created_at REAL NOT NULL,
@@ -151,18 +159,22 @@ class MuseTaskStore:
             # Additive migration: a muse_tasks.db created before progress
             # notes gains the column in place; existing tasks are kept and
             # an old-release CLI writing named columns still works.
-            cols = {r[1] for r in conn.execute(
-                "PRAGMA table_info(muse_tasks)")}
-            if "progress_json" not in cols:
-                conn.execute("ALTER TABLE muse_tasks "
-                             "ADD COLUMN progress_json TEXT")
-            conn.execute("""
+                cols = {r[1] for r in conn.execute(
+                    "PRAGMA table_info(muse_tasks)")}
+                if "progress_json" not in cols:
+                    conn.execute("ALTER TABLE muse_tasks "
+                                 "ADD COLUMN progress_json TEXT")
+                conn.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS muse_tasks_idempotency
                 ON muse_tasks(idempotency_key)
                 WHERE idempotency_key IS NOT NULL""")
-            conn.execute("""
+                conn.execute("""
                 CREATE INDEX IF NOT EXISTS muse_tasks_status_created
                 ON muse_tasks(status, created_at)""")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
         # Prompt/result may carry owner-sensitive content; match the
         # codebase convention (audit.db etc.) of 0600 state files.
         for suffix in ("", "-wal", "-shm"):
@@ -186,8 +198,13 @@ class MuseTaskStore:
             return []
         if not isinstance(entries, list):
             return []
-        return [e for e in entries
-                if isinstance(e, dict) and isinstance(e.get("note"), str)]
+        # Normalize on read too: a progress_json bloated or hand-edited
+        # outside the write path must not echo unbounded into task_status.
+        clean = [{"ts": e.get("ts") if isinstance(e.get("ts"), str) else None,
+                  "note": e["note"][:MAX_PROGRESS_NOTE_CHARS]}
+                 for e in entries
+                 if isinstance(e, dict) and isinstance(e.get("note"), str)]
+        return clean[-MAX_PROGRESS_ENTRIES:]
 
     @classmethod
     def _append_progress(cls, conn: sqlite3.Connection, task_id: str,
@@ -200,8 +217,9 @@ class MuseTaskStore:
             (task_id,)).fetchone()
         entries = cls._parse_progress(row[0] if row else None)
         if entries and entries[-1].get("note") == note:
-            return
-        entries.append({"ts": _iso(now), "note": note})
+            entries[-1]["ts"] = _iso(now)   # still on this step; say when
+        else:
+            entries.append({"ts": _iso(now), "note": note})
         conn.execute(
             "UPDATE muse_tasks SET progress_json = ? WHERE id = ?",
             (json.dumps(entries[-MAX_PROGRESS_ENTRIES:],
@@ -441,6 +459,8 @@ class MuseTaskStore:
         in-flight task accepts progress; a terminal task's log is
         closed. Never put credentials in a note -- it is readable by
         ChatGPT via task_status, like result_md."""
+        if isinstance(note, str):
+            note = note.strip()
         note = _check_text("note", note, MAX_PROGRESS_NOTE_CHARS,
                            required=True)
         now = _now()
@@ -463,7 +483,7 @@ class MuseTaskStore:
                 conn.execute(
                     "UPDATE muse_tasks SET heartbeat_at=?, updated_at=?"
                     " WHERE id=?", (now, now, task_id))
-                self._append_progress(conn, task_id, now, note.strip())
+                self._append_progress(conn, task_id, now, note)
                 updated = conn.execute(
                     "SELECT * FROM muse_tasks WHERE id = ?",
                     (task_id,)).fetchone()

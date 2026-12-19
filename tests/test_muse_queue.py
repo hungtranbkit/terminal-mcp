@@ -422,3 +422,108 @@ def test_cli_progress_and_show(store, capsys):
     assert cli_main(["--db", str(store.path), "progress", task["id"]]) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["error"] == "INVALID_ARGUMENT"
+
+
+def test_progress_concurrent_first_open_migrates_once(tmp_path):
+    """P1 regression: controller + hook poller + worker CLI constructing
+    the store at once on a pre-progress DB must not race the ALTER."""
+    db = tmp_path / "muse_tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("""
+        CREATE TABLE muse_tasks (
+            id TEXT PRIMARY KEY, created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'chatgpt', title TEXT,
+            prompt TEXT NOT NULL, context TEXT, acceptance TEXT,
+            limits TEXT, status TEXT NOT NULL DEFAULT 'queued',
+            claimed_at REAL, heartbeat_at REAL,
+            attempts INTEGER NOT NULL DEFAULT 0, result_md TEXT,
+            error TEXT, approval_note TEXT, idempotency_key TEXT)""")
+    conn.execute(
+        "INSERT INTO muse_tasks (id, created_at, updated_at, prompt, status)"
+        " VALUES ('muse_race1', 1, 1, 'x', 'running')")
+    conn.commit(); conn.close()
+
+    errors: list[BaseException] = []
+    def opener():
+        try:
+            MuseTaskStore(db).get("muse_race1")
+        except BaseException as exc:  # noqa: BLE001 - collected, asserted
+            errors.append(exc)
+    threads = [threading.Thread(target=opener) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert MuseTaskStore(db).get("muse_race1")["status"] == "running"
+
+
+def test_progress_corrupt_json_is_tolerated(store):
+    task = store.submit("x")
+    store.claim_next()
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE muse_tasks SET progress_json=? WHERE id=?",
+                 ('[{"note": "ok", "extra": 1}, 42, {"note": 7}]'
+                  .replace("ok", "y" * 900), task["id"]))
+    conn.commit(); conn.close()
+    fetched = store.get(task["id"])
+    assert len(fetched["progress"]) == 1
+    assert len(fetched["progress"][0]["note"]) == 500
+    assert set(fetched["progress"][0]) == {"ts", "note"}
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE muse_tasks SET progress_json='not json'"
+                 " WHERE id=?", (task["id"],))
+    conn.commit(); conn.close()
+    assert store.get(task["id"])["progress"] == []
+    healed = store.add_progress(task["id"], "ghi lai sau khi hong")
+    assert healed["progress_latest"]["note"] == "ghi lai sau khi hong"
+
+
+def test_progress_heartbeat_and_waiting_approval(store):
+    task = store.submit("x")
+    store.claim_next()
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE muse_tasks SET heartbeat_at=1 WHERE id=?",
+                 (task["id"],))
+    conn.commit(); conn.close()
+    store.set_status(task["id"], "waiting_approval",
+                     approval_note="can chot merge")
+    updated = store.add_progress(task["id"], "dang cho chu chot")
+    assert updated["heartbeat_at"] > "1970"
+    notes = [e["note"] for e in updated["progress"]]
+    assert any(n.startswith("waiting_approval:") for n in notes)
+    assert notes[-1] == "dang cho chu chot"
+
+
+def test_progress_terminal_and_requeue_milestones(store):
+    a = store.submit("a")
+    store.cancel(a["id"])
+    assert store.get(a["id"])["progress_latest"]["note"] == "cancelled"
+    b = store.submit("b")
+    store.claim_next()
+    store.set_status(b["id"], "failed", error="boom")
+    assert store.get(b["id"])["progress_latest"]["note"] == \
+        "failed: see error"
+    c = store.submit("c")
+    store.claim_next()
+    _age_heartbeat(store, c["id"], HEARTBEAT_TTL_SECONDS + 60)
+    store.claim_next()  # reaps + reclaims
+    notes = [e["note"] for e in store.get(c["id"])["progress"]]
+    assert any(n.startswith("requeued:") for n in notes)
+
+
+def test_cli_progress_stdin_and_flag_conflict(store, capsys, monkeypatch):
+    import io
+    task = store.submit("x")
+    store.claim_next()
+    monkeypatch.setattr("sys.stdin", io.StringIO("moc tu stdin\n"))
+    assert cli_main(["--db", str(store.path), "progress", task["id"],
+                     "--note-stdin"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["task"]["progress_latest"]["note"] == "moc tu stdin"
+    assert cli_main(["--db", str(store.path), "progress", task["id"],
+                     "--note", "a", "--note-stdin"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["error"] == "INVALID_ARGUMENT"
