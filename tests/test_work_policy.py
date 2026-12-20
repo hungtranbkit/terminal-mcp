@@ -144,7 +144,7 @@ def test_work_sessions_auto_load_without_being_told_the_rules(project):
     assert "FAST_FIX" in result["text"] and "NEEDS_REDEFINE" in result["text"]
     assert "AUTONOMY_FIRST v1" in result["text"]
     assert result["binding"]["policy_version"] == wp.WORK_POLICY_VERSION
-    assert result["binding"]["sections_loaded"] == ["modes", "needs_redefine", "autonomy_first"]
+    assert result["binding"]["sections_loaded"] == ["modes", "needs_redefine", "autonomy_first", "engineering_rules"]
 
 
 def test_legacy_policy_composes_mandatory_autonomy_without_rewriting_file(project):
@@ -161,7 +161,7 @@ def test_legacy_policy_composes_mandatory_autonomy_without_rewriting_file(projec
 
     assert result["version"] == "1.0.0"
     assert result["binding"]["policy_version"] == "1.0.0"
-    assert result["binding"]["sections_loaded"] == ["modes", "release", "autonomy_first"]
+    assert result["binding"]["sections_loaded"] == ["modes", "release", "autonomy_first", "engineering_rules"]
     assert "Legacy project modes remain authoritative." in result["text"]
     assert "Require a separate data-owner sign-off." in result["text"]
     assert "AUTONOMY_FIRST v1" in result["text"]
@@ -222,7 +222,7 @@ def test_legacy_and_override_autonomy_constraints_are_both_preserved(project):
     assert "Require data owner signoff before release." in result["text"]
     assert wp.AUTONOMY_FIRST_POLICY in result["text"]
     assert result["binding"]["policy_version"] == "1.0.0"
-    assert result["binding"]["sections_loaded"] == ["modes", "autonomy_first"]
+    assert result["binding"]["sections_loaded"] == ["modes", "autonomy_first", "engineering_rules"]
     assert wp.binding_is_stale(old_binding, effective)["stale"] is True
     assert policy_path.read_text() == legacy
     assert override_path.read_text() == override

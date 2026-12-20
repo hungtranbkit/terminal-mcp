@@ -69,7 +69,7 @@ def test_scope_preserves_governance_and_does_not_block_read_only_work():
     # Negative case for the owner's constraint: the text must say it does
     # not replace gates nor block read-only tasks -- on every surface.
     for surface in (er.rules_text(), er.compact_text(), er.payload()["scope"]):
-        assert "existing approval, review/CI, release or production-deploy gates" in surface
+        assert "existing owner sign-off, review/CI, release or production-deploy gates" in surface
         assert "read-only inspection and audit tasks are not blocked" in surface
     assert "never bypass existing owner sign-off, review, release or deploy gates" in er.executor_reminder()
 
@@ -161,8 +161,11 @@ def test_echoed_rules_do_not_mask_the_codex_rate_limit_menu():
     gate_words = ("permission", "approval", "approve", "allow", "trust", "login",
                   "password", "credential", "authenticate", "do you want to",
                   "run this command")
-    lowered = er.executor_reminder().lower()
-    assert not [w for w in gate_words if w in lowered]
+    # Every surface whose text can be echoed into a pane: the reminder
+    # directly, the compact/full text via ChatGPT-written contracts.
+    for surface in (er.executor_reminder(), er.compact_text(), er.rules_text()):
+        lowered = surface.lower()
+        assert not [w for w in gate_words if w in lowered], surface[:60]
 
 
 class _Pane:
@@ -260,3 +263,18 @@ def test_project_defined_rules_section_is_kept(project):
     policy = wp.load_policy(project)
     assert policy.section("engineering_rules") == "## Senior Engineering Rules\n\nproject wording, stricter"
     assert not any("Senior Engineering Rules section added" in d for d in policy.drift)
+    # Review P3: replacing the shared rules is allowed but never silent.
+    assert any("defines its own Senior Engineering Rules" in d for d in policy.drift)
+
+
+def test_subset_load_still_carries_the_rules(project):
+    """Review P3: a -work task asking only for "modes" still loads the rules."""
+    wp.ensure_policy_file(project)
+    loaded = wp.policy_for_task(project, sections=["modes"])
+    assert "engineering_rules" in loaded["binding"]["sections_loaded"]
+    assert er.rules_text() in loaded["text"]
+
+
+def test_canonical_file_reports_no_rules_drift(project):
+    wp.ensure_policy_file(project)
+    assert not any("Senior Engineering" in d for d in wp.load_policy(project).drift)

@@ -540,7 +540,8 @@ def load_policy(cwd: str) -> EffectivePolicy:
         elif file_version != WORK_POLICY_VERSION:
             drift.append(f"project policy is v{file_version}, built-in is "
                          f"v{WORK_POLICY_VERSION}; project sections remain authoritative "
-                         "except the mandatory AUTONOMY_FIRST v1 composition")
+                         "except the mandatory AUTONOMY_FIRST v1 composition and a missing "
+                         "Senior Engineering Rules section")
     else:
         text = CANONICAL_POLICY
         source = "built-in"
@@ -598,6 +599,13 @@ def load_policy(cwd: str) -> EffectivePolicy:
     # canonical section in memory so every -work task still loads the rules.
     # A project that defines the section itself (file or PROJECT_POLICY)
     # keeps its own text -- that is a deliberate project decision.
+    if "engineering_rules" in override_sections or "engineering_rules" in sections:
+        # Visible, not silent: an owner reviewing drift sees that this project
+        # replaced the shared rules text with its own.
+        if policy.sections.get("engineering_rules", "").strip() != _CANONICAL_ENGINEERING_SECTION.strip():
+            policy.drift = policy.drift + (
+                "project defines its own Senior Engineering Rules section; "
+                f"canonical v{engineering_rules.ENGINEERING_RULES_VERSION} text is not loaded",)
     if "engineering_rules" not in policy.sections:
         policy.sections["engineering_rules"] = _CANONICAL_ENGINEERING_SECTION
         policy.text += ("\n\n<!-- canonical Senior Engineering Rules composition -->\n\n"
@@ -648,8 +656,11 @@ def policy_for_task(cwd: str, *, session: str | None = None,
                 "note": "ordinary terminal session; Work policy does not apply"}
     policy = load_policy(cwd)
     keys = list(sections) or list(SECTION_KEYS)
-    if "autonomy_first" not in keys:
-        keys.append("autonomy_first")
+    # Mandatory on every load, like AUTONOMY_FIRST: a subset load (e.g. only
+    # "modes") must still carry the owner-approved Senior Engineering Rules.
+    for mandatory in ("autonomy_first", "engineering_rules"):
+        if mandatory not in keys:
+            keys.append(mandatory)
     return {
         "applies": True,
         "binding": policy.binding(sections_loaded=keys).as_dict(),

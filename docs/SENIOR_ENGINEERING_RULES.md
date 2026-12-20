@@ -19,10 +19,10 @@
 9. Never report PASS or DONE without evidence: exact commit, commands and test counts; say what was not verified.
 10. Non-trivial changes get an independent review; the author does not self-certify.
 11. No duplicate work (Build Once): check the task registry, leases, open PRs and existing modules first, and reuse them.
-12. Resolve blockers yourself within the approved scope; escalate only what needs new authority, as one concrete owner action.
+12. Resolve blockers yourself within the authorized scope; escalate only what needs new authority, as one concrete owner action.
 13. Explain every diff in product terms: what changes for users or operators, the risk and the rollback.
 
-Apply them in proportion to risk. They never widen authority and never replace existing approval, review/CI, release or production-deploy gates; read-only inspection and audit tasks are not blocked by them. When an executor runs out of its own quota, hand off only through an authorized executor with the same task identity, never as a duplicate task.
+Apply them in proportion to risk. They never widen authority and never replace existing owner sign-off, review/CI, release or production-deploy gates; read-only inspection and audit tasks are not blocked by them. When an executor runs out of its own quota, hand off only through an authorized executor with the same task identity, never as a duplicate task.
 
 ## How each agent receives them
 
@@ -43,4 +43,4 @@ They are text. They block nothing, approve nothing and dispatch nothing; every e
 
 Edit `terminal_mcp/engineering_rules.py`, bump `ENGINEERING_RULES_VERSION`, regenerate this file and run `tests/test_engineering_rules.py`.
 
-SHA-256 of the rule text: `eab7801984d9401640bf1f359f926d63b576242f3ce73093d598b99645633b60`
+SHA-256 of the rule text: `cd92bfe96b026cf6e2708c9e5fe28de055985e6c69d4695c6c182b0a92b1c546`

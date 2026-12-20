@@ -107,4 +107,7 @@ def test_policy_survives_a_restart_because_it_lives_on_disk(project, tmp_path):
     assert payload["version"] == wp.WORK_POLICY_VERSION
     assert payload["knows_fast_fix"] and payload["knows_redefine"]
     # And it learned them without pulling the whole policy into context.
-    assert payload["chars"] < len(wp.CANONICAL_POLICY) / 3
+    # The mandatory Senior Engineering Rules section (policy 1.2.0) rides on
+    # every subset load by design, so it is budgeted on top of the third.
+    mandatory_rules = len(wp.split_sections(wp.CANONICAL_POLICY)["engineering_rules"])
+    assert payload["chars"] < len(wp.CANONICAL_POLICY) / 3 + mandatory_rules
