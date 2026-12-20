@@ -49,6 +49,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import engineering_rules
 from .adapters import codex_folder_trust_prompt
 from .redaction import redact_text
 from .status import codex_rate_limit_model_switch_menu
@@ -162,7 +163,11 @@ def completion_instruction(task_id: str) -> str:
         "continue. Only when every completion criterion is met and verified, print a "
         "final line made of the word TMCP-DONE, then a colon, then the task id "
         f"{task_id}. If you truly cannot proceed without a human, print TMCP-BLOCKED, a "
-        "colon, the task id, a space and the reason instead."
+        "colon, the task id, a space and the reason instead. "
+        # Senior Engineering Rules V1.0 reach every supervised Claude/Codex
+        # task here, once per task (not on continuations). Echo-safe by test:
+        # tests/test_engineering_rules.py runs it through the status classifier.
+        + engineering_rules.executor_reminder()
     )
 
 

@@ -111,6 +111,16 @@ column is additive (`progress_json`): a pre-progress database migrates
 in place on open, and an old-release CLI still writes status/result
 into the migrated database.
 
+## Senior Engineering Rules on every claim
+
+`claim-next` adds an `engineering_rules` object to the claimed task:
+`version`, `sha256`, `doc`, `rules` (a list of `{key, text}`) and `scope`.
+Muse follows the same Senior Engineering Rules as ChatGPT, Claude and Codex
+(`docs/SENIOR_ENGINEERING_RULES.md`); the claim is the one channel Muse is
+guaranteed to read. The key is additive: a poller that ignores it behaves as
+before, and it is not stored in `muse_tasks.db`, so a rollback leaves nothing
+behind. The rules never replace the `waiting_approval` owner gate above.
+
 ## Muse poller (hook, not cron-agent)
 
 Muse checks with a lightweight hook script every ~60s running only:

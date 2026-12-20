@@ -29,6 +29,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from . import engineering_rules
+
 MUSE_TARGET = "muse"
 TASK_ID_PREFIX = "muse_"
 
@@ -389,7 +391,13 @@ class MuseTaskStore:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
-        return self._row_to_task(claimed)
+        task = self._row_to_task(claimed)
+        # Senior Engineering Rules V1.0 travel with the work itself: Muse
+        # never sees the MCP instructions or a supervised suffix, so the
+        # claim is the one place it is guaranteed to read them. Additive key;
+        # a poller that ignores it behaves exactly as before.
+        task["engineering_rules"] = engineering_rules.payload()
+        return task
 
     def heartbeat(self, task_id: str) -> dict[str, Any]:
         now = _now()

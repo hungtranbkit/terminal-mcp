@@ -36,10 +36,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from . import engineering_rules
 from .orchestration_policy import AUTONOMY_FIRST_POLICY
 from .project_knowledge import canonical_root, scrub_knowledge
 
-WORK_POLICY_VERSION = "1.1.0"
+WORK_POLICY_VERSION = "1.2.0"
 POLICIES_DIRNAME = ".projectflow/policies"
 POLICY_FILENAME = "WORK_POLICY.md"
 PROJECT_POLICY_FILENAME = "PROJECT_POLICY.md"
@@ -67,6 +68,7 @@ SAFETY_CAVEAT = (
 SECTIONS: tuple[tuple[str, str], ...] = (
     ("precedence", "Policy Precedence"),
     ("autonomy_first", "AUTONOMY_FIRST v1"),
+    ("engineering_rules", "Senior Engineering Rules"),
     ("planner_contract", "Bug Planner to Executor Contract"),
     ("difficulty", "Difficulty Triage"),
     ("spec_levels", "Bug Spec Levels"),
@@ -116,6 +118,13 @@ Highest first:
 ## AUTONOMY_FIRST v1
 
 {AUTONOMY_FIRST_POLICY}
+
+## Senior Engineering Rules
+
+Version {engineering_rules.ENGINEERING_RULES_VERSION}, shared with ChatGPT,
+Claude, Codex and Muse (`{engineering_rules.DOC_PATH}`).
+
+{engineering_rules.rules_text()}
 
 ## Bug Planner to Executor Contract
 
@@ -279,6 +288,8 @@ nodes.
   file/search budgets, knowledge map usage, context packs, similar-bug
   retrieval, runbook registry, verification discipline, release levels,
   developer assist, human hints, telemetry, compatibility and secrets.
+- **1.2.0** -- adds the Senior Engineering Rules section (owner-approved
+  V1.0, 2026-12-20), rendered from `terminal_mcp/engineering_rules.py`.
 """
 
 # Accepts a semver pre-release/build suffix so a project override marked
@@ -341,6 +352,7 @@ def split_sections(text: str) -> dict[str, str]:
 
 _CANONICAL_AUTONOMY_SECTION = split_sections(CANONICAL_POLICY)["autonomy_first"]
 _CANONICAL_AUTONOMY_BODY = _CANONICAL_AUTONOMY_SECTION.split("\n", 1)[1].strip()
+_CANONICAL_ENGINEERING_SECTION = split_sections(CANONICAL_POLICY)["engineering_rules"]
 
 
 def _compose_autonomy_section(
@@ -580,6 +592,19 @@ def load_policy(cwd: str) -> EffectivePolicy:
         policy.text += "\n\n<!-- mandatory AUTONOMY_FIRST v1 composition -->\n\n" + composed_autonomy
         policy.drift = policy.drift + (
             "mandatory AUTONOMY_FIRST v1 composed in memory; project policy file was not rewritten",)
+
+    # Senior Engineering Rules: a policy file written before 1.2.0 has no
+    # such section, and project files are never silently rewritten. Fill the
+    # canonical section in memory so every -work task still loads the rules.
+    # A project that defines the section itself (file or PROJECT_POLICY)
+    # keeps its own text -- that is a deliberate project decision.
+    if "engineering_rules" not in policy.sections:
+        policy.sections["engineering_rules"] = _CANONICAL_ENGINEERING_SECTION
+        policy.text += ("\n\n<!-- canonical Senior Engineering Rules composition -->\n\n"
+                        + _CANONICAL_ENGINEERING_SECTION)
+        policy.drift = policy.drift + (
+            "canonical Senior Engineering Rules section added in memory; "
+            "project policy file was not rewritten",)
     return policy
 
 

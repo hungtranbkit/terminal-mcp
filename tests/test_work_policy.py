@@ -80,10 +80,10 @@ def test_new_task_binds_the_new_version_after_a_bump(project):
     first = wp.load_policy(project).binding()
     path = wp.policy_dir(project) / wp.POLICY_FILENAME
     path.write_text(path.read_text().replace(
-        f"WORK_POLICY_VERSION: {wp.WORK_POLICY_VERSION}", "WORK_POLICY_VERSION: 1.2.0", 1))
+        f"WORK_POLICY_VERSION: {wp.WORK_POLICY_VERSION}", "WORK_POLICY_VERSION: 1.9.0", 1))
     second = wp.load_policy(project).binding()
     assert first.policy_version == wp.WORK_POLICY_VERSION
-    assert second.policy_version == "1.2.0"
+    assert second.policy_version == "1.9.0"
     assert first.policy_hash != second.policy_hash
 
 

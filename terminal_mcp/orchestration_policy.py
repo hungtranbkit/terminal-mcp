@@ -23,7 +23,7 @@ Design commitments:
   so the doc cannot disagree with what a client actually receives. The doc
   adds rationale around it; it never paraphrases it.
 * **Concise on purpose.** These instructions occupy client context on every
-  connection. The budget is roughly 500-1300 words -- enough to state the
+  connection. The budget is roughly 500-1500 words -- enough to state the
   workflow and its invariants, not enough to become a manual. The manual is
   `docs/CHATGPT_ORCHESTRATION_POLICY.md`, which the instructions point at.
 * **Tool descriptions stay short.** The policy lives at server level exactly
@@ -37,7 +37,9 @@ Design commitments:
 
 from __future__ import annotations
 
-ORCHESTRATION_POLICY_VERSION = "1.7.0"
+from . import engineering_rules
+
+ORCHESTRATION_POLICY_VERSION = "1.8.0"
 AUTONOMY_FIRST_VERSION = "1"
 
 #: Where the expanded, human-readable form lives, relative to the repo root.
@@ -106,6 +108,11 @@ AUTONOMY_FIRST_POLICY = (
     "Never fake dispatch/RUNNING/PASS/DONE or auto-approve. Preserve independent review/CI; production deployment/release requires explicit production release authority."
 )
 
+#: Senior Engineering Rules (owner-approved V1.0, 2026-12-20). Rendered from
+#: `engineering_rules.py`, the one source every agent surface shares, so the
+#: orchestrator and the executors cannot be told two different things.
+ENGINEERING_RULES = engineering_rules.compact_text()
+
 PARALLELISM = (
     "PARALLELISM. Default to one primary Claude executor. Allow limited parallel work only for "
     "tasks that are demonstrably independent and low-coupling. Do not spawn many workers for "
@@ -142,7 +149,7 @@ _REFERENCE = (
 #: The exact string handed to `MCPServer(instructions=...)`, and therefore the
 #: exact string a ChatGPT client receives in its `initialize` response.
 SERVER_INSTRUCTIONS = "\n\n".join(
-    (TOOL_EFFICIENCY, ROLES, SESSION_PRECREATE_AUDIT, EXECUTION_FLOW, AUTONOMY_FIRST_POLICY, PARALLELISM, FAILURE_RECOVERY, EFFICIENCY, _REFERENCE)
+    (TOOL_EFFICIENCY, ROLES, SESSION_PRECREATE_AUDIT, EXECUTION_FLOW, AUTONOMY_FIRST_POLICY, ENGINEERING_RULES, PARALLELISM, FAILURE_RECOVERY, EFFICIENCY, _REFERENCE)
 )
 
 
@@ -189,6 +196,10 @@ CRITICAL_INVARIANTS: tuple[str, ...] = (
     "ADMIN_BLOCKED is only a demonstrated human decision outside agent authority and always states what, where and how",
     "re-admits it once as a deduped successor task through the same admission gates",
     "pass BOTH title=\"<short summary>\" and metadata.task_summary=\"<same summary>\" on send/send_wait",
+    # Senior Engineering Rules V1.0: the rules themselves are asserted in
+    # tests/test_engineering_rules.py; here only that they reach the wire.
+    "SENIOR ENGINEERING RULES v",
+    "Hold executors to these rules in every contract you send",
 )
 
 
@@ -220,7 +231,7 @@ Two consequences worth stating plainly:
   received at connect time; it picks up a changed policy when the connector
   reconnects (or in a new chat), not the moment the server restarts.
 * **It costs client context on every connection**, which is why the text is
-  deliberately held to roughly 500-1300 words. Detail belongs in this
+  deliberately held to roughly 500-1500 words. Detail belongs in this
   document, in `docs/CHATGPT_USAGE.md` (operational how-to) and in
   `docs/ORCHESTRATION_ARCHITECTURE.md` (what the runtime itself decides).
 
@@ -252,6 +263,7 @@ configuration:
 | --- | --- | --- |
 | This policy | ChatGPT, the orchestrator | `terminal_mcp/orchestration_policy.py` (MCP `instructions`) |
 | Work Policy | a `-work` executor session | `terminal_mcp/work_policy.py` -> `.projectflow/policies/WORK_POLICY.md` |
+| Senior Engineering Rules | ChatGPT, Claude, Codex, Muse | `terminal_mcp/engineering_rules.py` -> `docs/SENIOR_ENGINEERING_RULES.md` |
 | Orchestration architecture | humans reasoning about the runtime | `docs/ORCHESTRATION_ARCHITECTURE.md` |
 | Operational guide | any agent driving the tools | `docs/CHATGPT_USAGE.md` |
 
