@@ -78,7 +78,7 @@ def test_fault_injection_prose_bullets_never_wait(bullet, prose):
     "Authentication required — run /login to log in",
     # Provider-prefixed notices (independent review P2).
     "  ⎿  Claude usage limit reached · resets 5pm",
-    "Claude AI usage limit reached, try again at 17:00",
+    "⚠ Claude AI usage limit reached, try again at 17:00",
     "■ Codex usage limit reached. Try again in 2 hours.",
 ])
 def test_cli_notice_rows_are_still_waiting_input(row):
@@ -103,3 +103,26 @@ def test_browser_code_dialog_unchanged():
 def test_bullet_led_notice_wording_is_prose_not_a_dialog(row):
     waiting, why = detect_waiting_input(f"{row}\n› ", command="codex")
     assert not waiting, why
+
+
+def test_wrapped_prose_continuation_with_provider_word_is_not_a_dialog():
+    """Independent re-review P2: the wrapped second row of agent prose loses
+    its bullet; a provider name at its start must not make it a notice."""
+    pane = ("• I updated the troubleshooting guide to explain what happens when the\n"
+            "  Codex weekly usage limit resets on Monday.\n"
+            "› ")
+    waiting, why = detect_waiting_input(pane, command="codex")
+    assert not waiting, why
+    waiting, why = detect_waiting_input(
+        "• Docs now say what happens when\n  Claude usage limit reached, try again later.\n› ",
+        command="claude")
+    assert not waiting, why
+
+
+def test_documented_residual_bare_notice_wording_on_a_wrapped_row():
+    """Known, accepted residual (narrower than #201): a wrapped prose row
+    that BEGINS with the bare notice wording is indistinguishable from the
+    CLI's own unglyphed notice row. Pinned so a future change is deliberate."""
+    waiting, _ = detect_waiting_input(
+        "• The client backs off when\n  usage limit reached and will try again.\n› ", command="codex")
+    assert waiting
