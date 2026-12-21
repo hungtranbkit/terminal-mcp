@@ -76,6 +76,10 @@ def test_fault_injection_prose_bullets_never_wait(bullet, prose):
     "⚠ Weekly usage limit reached, resets Mon 09:00",
     "│ Authentication required. Please sign in to continue.",
     "Authentication required — run /login to log in",
+    # Provider-prefixed notices (independent review P2).
+    "  ⎿  Claude usage limit reached · resets 5pm",
+    "Claude AI usage limit reached, try again at 17:00",
+    "■ Codex usage limit reached. Try again in 2 hours.",
 ])
 def test_cli_notice_rows_are_still_waiting_input(row):
     waiting, why = detect_waiting_input(f"{row}\n› ", command="claude")
@@ -86,3 +90,16 @@ def test_browser_code_dialog_unchanged():
     waiting, _ = detect_waiting_input(
         "Open https://example.test\nEnter the code from your browser to sign in", command="codex")
     assert waiting
+
+
+@pytest.mark.parametrize("row", [
+    # Independent review P3: a bullet DIRECTLY in front of the exact notice
+    # wording is still agent prose (quoting or paraphrasing), never a dialog.
+    "• Authentication required. Please sign in.",
+    "⏺ Weekly usage limit reached, resets Monday.",
+    "● Usage limit reached. Try again tomorrow.",
+    "• Claude usage limit reached · resets 5pm",
+])
+def test_bullet_led_notice_wording_is_prose_not_a_dialog(row):
+    waiting, why = detect_waiting_input(f"{row}\n› ", command="codex")
+    assert not waiting, why
