@@ -133,3 +133,26 @@ Deploy follows the release drop-in pattern: removing the drop-in +
 `terminal-mcp-chatgpt-v1` returns to the previous release. The
 `muse_tasks.db` file is additive; the old release ignores it. The
 tunnel is not restarted and its configuration is untouched.
+
+## Claim latency and runtime-offline behaviour
+
+Muse polls the queue every 15 seconds **while the Muse runtime is
+running**. The runtime is not guaranteed to be up continuously: if it is
+offline/suspended when a task is enqueued, the task stays `queued`
+(durably, on this host) and is claimed automatically once the runtime
+returns and its next poll succeeds. Claim latency therefore has no hard
+15-second guarantee; the floor is the runtime restart time. Measured
+2026-12-22: a task queued during a ~24-minute runtime-offline window was
+claimed ~30 seconds after the runtime came back; a ping task with the
+runtime up was claimed in 37 seconds.
+
+Sender guidance: poll `task_status` every 30-60 seconds. A task still
+`queued` after several minutes most likely means the Muse runtime is
+offline, not that the task was lost -- do not resubmit with a new
+request_key; keep polling the same task id.
+
+A host-side watchdog (systemd user timer `muse-queue-watchdog.timer`,
+every 2 minutes) appends a throttled `watchdog:` progress note to any
+task queued longer than 5 minutes, so the wait is visible through
+`task_status`. The watchdog cannot wake Muse while its runtime is
+offline; it only makes the wait observable.
