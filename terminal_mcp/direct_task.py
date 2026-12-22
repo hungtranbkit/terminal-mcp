@@ -113,6 +113,7 @@ _MARKER_META = "autonomy_marker:"
 MARKER_STABLE_OBSERVATIONS = 3
 MARKER_STABLE_SECONDS = 60.0          # pane RUNNING only by tmux activity age
 MARKER_STABLE_SECONDS_STRONG = 300.0  # the CLI's own busy signal
+MARKER_CHECK_INTERVAL_SECONDS = 15.0
 MARKER_ATTENTION_SECONDS = 1_800.0    # unconfirmable marker -> surfaced, never silent
 MARKER_RECONCILE_TAIL_LINES = 400     # long output must not evict the dispatch echo
 # Spinner/timer rows only: real progress ("Processed 120 tokens", "[ 42%]")
@@ -816,6 +817,7 @@ class DirectTaskSupervisor:
         #: autonomy_engine.AutonomyEngine, or None (the default): no task can
         #: enroll and every task takes the pre-VNext path.
         self.autonomy = autonomy
+        self._marker_checked: dict[str, float] = {}
         if autonomy is not None and getattr(autonomy, "progress_probe", None) is None:
             # Read-only: a dependency's recent output, hashed, for stall detection.
             def _probe(target: str) -> str | None:
@@ -1539,7 +1541,14 @@ class DirectTaskSupervisor:
 
         if (turn_state == "RUNNING" and task.get("receipt") == RECEIPT_EXECUTION_ACCEPTED
                 and task.get("accepted_at") and self._autonomy_on(task)):
-            reconciled = self._reconcile_marker(task, base, observed, now)
+            # Throttled: a 400-row tail is a node read; one per
+            # MARKER_CHECK_INTERVAL_SECONDS per task is enough for 3
+            # observations inside the 60 s window.
+            last = self._marker_checked.get(task["task_id"], float("-inf"))
+            reconciled = None
+            if now - last >= MARKER_CHECK_INTERVAL_SECONDS:
+                self._marker_checked[task["task_id"]] = now
+                reconciled = self._reconcile_marker(task, base, observed, now)
             if reconciled is not None:
                 return reconciled
         output = None

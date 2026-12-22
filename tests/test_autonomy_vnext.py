@@ -1206,3 +1206,18 @@ def test_r8_standalone_cycle_hint_below_the_composer_is_a_footer():
     assert D._FOOTER_ROW.match("shift+tab to cycle")
     assert D._FOOTER_ROW.match("  ⏵⏵ accept edits on (shift+tab to cycle)")
     assert not D._FOOTER_ROW.match("FAILED: shift+tab to cycle")
+
+
+def test_marker_reconciliation_reads_are_throttled(tmp_path):
+    w, tid = _stuck_world(tmp_path)
+    w.pane.output.append("still working on it")          # keeps it unconfirmable
+    calls = {"n": 0}
+    real = w.sup._tail
+
+    def counting(target, lines):
+        if lines == 400:
+            calls["n"] += 1
+        return real(target, lines)
+    w.sup._tail = counting
+    w.run_for(5 * 60, step=3)                               # 100 ticks in 5 min
+    assert calls["n"] <= 5 * 60 / 15 + 1
