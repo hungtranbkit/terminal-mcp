@@ -378,9 +378,14 @@ def build_mcp(service: TerminalService | None = None,
     from .direct_task import DirectTaskStore
     from .direct_task_admission import make_recovery_admitter
     try:
-        from .compact_tools import make_direct_task_supervisor
+        from .compact_tools import make_autonomy_engine, make_direct_task_supervisor
+        direct_store = DirectTaskStore()
+        try:  # Autonomy VNext: dark unless TERMINAL_MCP_AUTONOMY=1 (rollout gate)
+            autonomy_engine = make_autonomy_engine(direct_store)
+        except Exception:  # noqa: BLE001 -- never block startup; tasks run pre-VNext
+            autonomy_engine = None
         direct_tasks = make_direct_task_supervisor(
-            compact_tools, DirectTaskStore(),
+            compact_tools, direct_store, autonomy=autonomy_engine,
             # Policy 1.6.0 re-admission of a FAILED never-sent task: only the
             # controller's own guarded create-session admission, grant_mode
             # none, identity from the controller's ownership registry, and the

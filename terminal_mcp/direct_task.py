@@ -37,6 +37,7 @@ run journal.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -58,6 +59,9 @@ _log = logging.getLogger(__name__)
 #: Not finished. DISPATCHING = persisted and (being) sent, but no independent
 #: observation yet proves the agent received it; RUNNING only after one does.
 ACTIVE_STATES = ("DISPATCHING", "EXECUTION_ACCEPTED", "RUNNING", "WAITING_INPUT", "STUCK_COMPOSER",
+                 # Autonomy VNext (opt-in tasks only): non-terminal waits that
+                 # need no human. True owner blockers stay terminal BLOCKED.
+                 "RECOVERING", "WAITING_DEPENDENCY",
                  "DISPATCH_UNCERTAIN")
 TERMINAL_STATES = ("DONE", "BLOCKED", "CANCELLED", "FAILED")
 #: Dispatch receipt ladder (issue #52). Each rung is separate evidence;
@@ -79,6 +83,27 @@ MAX_REASON_CHARS = 500
 #: the agent's first redraw, and brief idle frames between tool calls.
 DEFAULT_SETTLE_SECONDS = 8.0
 MAX_SEND_FAILURES = 3
+#: A node idle-guard refusal of a CONTINUATION (the supervisor's own send,
+#: not the caller's first "only if idle now" dispatch) means "not now":
+#: nothing was typed, wait for a fresh settled IDLE. Bounded.
+MAX_GUARD_REFUSALS = 10
+GUARD_BACKOFF_SECONDS = 30.0          # doubles per refusal ...
+GUARD_BACKOFF_MAX_SECONDS = 600.0     # ... capped: ~65 min before the bound
+#: Background agents (Claude's footer list) keep a pane busy although its
+#: composer is back; their live timers prove it. A list frozen this long is
+#: stale display, not work. Live workers past the attention window are
+#: surfaced (still nothing sent).
+WORKERS_FROZEN_SECONDS = 60.0
+WORKERS_ATTENTION_SECONDS = 7_200.0
+_WORKER_ROW = re.compile(
+    r"^\s*[◯◐◑◒◓○]\s+[\w.-]+\s+\S.*?\b\d+[smh](?:\s+\d+[sm])?\s+·\s+[↓↑]\s*[\d.,]+[kKmM]?\s+tokens\s*$")
+_WORKERS_META = "background_workers:"
+#: Every field claim_dispatch overwrites; a send the node guard refused
+#: typed nothing, so all of them are restored (independent review 16).
+_CLAIM_FIELDS = ("receipt", "dispatch_key", "dispatch_needle", "input_sent_at",
+                 "submit_confirmed_at", "accepted_at", "recovery_attempts",
+                 "last_recovery_at", "state", "wait_reason")
+_REFUSALS_META = "guard_refusals:"
 MAX_OBSERVE_FAILURES = 20
 #: A node/tunnel outage is not the task failing: keep observing (with
 #: backoff) this long before giving up. A missing session fails faster.
@@ -103,6 +128,31 @@ MODE_RESOLVE_TIMEOUT_SECONDS = 60.0
 MAX_SEND_SECONDS = 90.0
 #: Bottom rows searched for a boot dialog title (not prose higher up).
 DIALOG_TAIL_LINES = 12
+#: Autonomy marker reconciliation (enrolled tasks): a marker printed while
+#: the pane still reads RUNNING is accepted only when stable this long.
+_MARKER_META = "autonomy_marker:"
+MARKER_STABLE_OBSERVATIONS = 3
+MARKER_STABLE_SECONDS = 60.0          # pane RUNNING only by tmux activity age
+MARKER_STABLE_SECONDS_STRONG = 300.0  # the CLI's own busy signal
+MARKER_CHECK_INTERVAL_SECONDS = 15.0
+MARKER_ATTENTION_SECONDS = 1_800.0    # unconfirmable marker -> surfaced, never silent
+MARKER_RECONCILE_TAIL_LINES = 400     # long output must not evict the dispatch echo
+# Spinner/timer rows only: real progress ("Processed 120 tokens", "[ 42%]")
+# must still count (independent review 6).
+# A row that IS a spinner (glyph + verb + ellipsis, or the interrupt hint).
+# Inline timings inside real output ("Processed 120 tokens (3s · 40/s)") are
+# progress. Residual, bounded by max=: a frozen run printing a live elapsed
+# counter reads as progress.
+_PROGRESS_NOISE = re.compile(r"^\s*[✻✶✳✢✽·*]\s*\w+…|esc to interrupt\)?\s*$")
+# The CLI's own footer hints: the row must START with one (after its glyphs),
+# and only rows BELOW the empty composer may be footers (review 7).
+_FOOTER_ROW = re.compile(
+    r"^\s*[⏵⏸⧉]*\s*(?:\? for shortcuts|shift\+tab to cycle|accept edits on|auto-accept edits on|"
+    r"bypass permissions on|plan mode on|\d{1,3}% context left|"
+    r"context left until auto-compact: \d{1,3}%)(?:\s*\(shift\+tab to cycle\))?"
+    r"(?:\s*·\s*(?:\? for shortcuts|shift\+tab to cycle|\d{1,3}% context left))*\s*$",
+    re.IGNORECASE)
+_BOX_ROW = re.compile(r"^\s*[╭╰╮╯─━═┌└┐┘│┃║ ]+$")
 LOOP_INTERVAL_SECONDS = 3.0
 TASK_ID_PLACEHOLDER = "{TMCP_TASK_ID}"
 _TASK_ID = re.compile(r"^dt_[0-9a-f]{16}$")
@@ -531,20 +581,63 @@ class DirectTaskStore:
         return [self._row(row) for row in rows]
 
     def claim_dispatch(self, task_id: str, expected_dispatches: int, expected_receipt: str | None,
+                       expected_state: str | None = None,
+                       refusal_gate: tuple[str, int, float] | None = None,
                        **fields: Any) -> dict[str, Any] | None:
         """Compare-and-swap the pre-send INPUT_SENT write. Returns None when
         another writer (a second process on the same store) already moved the
-        task, so exactly one process ever sends a given dispatch."""
+        task, so exactly one process ever sends a given dispatch.
+
+        ``refusal_gate`` (meta key, expected refusal count, now): inside the
+        same transaction, refuse the claim when another supervisor recorded
+        a guard refusal since this one decided, or the back-off is still
+        running (review 17)."""
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if refusal_gate is not None:
+                meta_key, expected_n, now = refusal_gate
+                row = connection.execute("SELECT value FROM direct_task_meta WHERE key = ?",
+                                         (meta_key,)).fetchone()
+                try:
+                    gate = json.loads(row["value"]) if row is not None and row["value"] else {}
+                except ValueError:
+                    gate = {}
+                gate = gate if isinstance(gate, dict) else {}
+                if (int(gate.get("n") or 0) != expected_n
+                        or now < float(gate.get("next_at") or 0)):
+                    return None
+            cursor = connection.execute(
+                f"UPDATE direct_tasks SET {assignments} WHERE task_id = ? AND completed_at IS NULL "
+                "AND dispatches = ? AND receipt IS ? AND receipt IS NOT 'INPUT_SENT'"
+                + (" AND state = ?" if expected_state is not None else ""),
+                (*fields.values(), task_id, expected_dispatches, expected_receipt,
+                 *((expected_state,) if expected_state is not None else ())))
+            if cursor.rowcount != 1:
+                return None
+            return self._row(connection.execute(
+                "SELECT * FROM direct_tasks WHERE task_id = ?", (task_id,)).fetchone())
+
+    def restore_refused_claim(self, task_id: str, claimed_key: str, meta_key: str,
+                              meta_value: str, /, **fields: Any) -> dict[str, Any] | None:
+        """Atomically undo THIS process's INPUT_SENT claim after the node
+        guard refused (nothing typed) and record the refusal: no crash can
+        leave one without the other (review 17). None when the row is no
+        longer this claim."""
         fields["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in fields)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 f"UPDATE direct_tasks SET {assignments} WHERE task_id = ? AND completed_at IS NULL "
-                "AND dispatches = ? AND receipt IS ? AND receipt IS NOT 'INPUT_SENT'",
-                (*fields.values(), task_id, expected_dispatches, expected_receipt))
+                "AND receipt = 'INPUT_SENT' AND dispatch_key = ?",
+                (*fields.values(), task_id, claimed_key))
             if cursor.rowcount != 1:
                 return None
+            connection.execute("INSERT INTO direct_task_meta (key, value) VALUES (?, ?) "
+                               "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                               (meta_key, meta_value))
             return self._row(connection.execute(
                 "SELECT * FROM direct_tasks WHERE task_id = ?", (task_id,)).fetchone())
 
@@ -552,6 +645,18 @@ class DirectTaskStore:
         with self._connection() as connection:
             connection.execute("INSERT INTO direct_task_meta (key, value) VALUES (?, ?) "
                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+    def finish_if_active(self, task_id: str, **fields: Any) -> bool:
+        """Terminal write as a CAS: True only for the single caller that moved
+        the task out of the active set (a repeat or a racing peer gets False)."""
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                f"UPDATE direct_tasks SET {assignments} WHERE task_id = ? AND completed_at IS NULL",
+                (*fields.values(), task_id))
+            return cursor.rowcount == 1
 
     def claim_meta(self, key: str, value: str) -> bool:
         """Insert only if absent; True for the single caller that inserted."""
@@ -582,6 +687,12 @@ _NEXT_ACTIONS = {
     "DISPATCH_UNCERTAIN": ("no independent evidence the agent received the prompt. Inspect the "
                            "target; if it really was not received, supervise_cancel and "
                            "supervise again with a NEW idempotency_key. Do not resend blindly."),
+    "RECOVERING": ("none -- an infra condition (node, SSH, disk, registry) is being cleared "
+                   "within the task's recovery scope and budget; nothing is resent. Read "
+                   "`autonomy.episodes` for attempts; supervise_cancel to stop."),
+    "WAITING_DEPENDENCY": ("none -- the task waits for a usage reset, CI, another task or a Muse "
+                           "job; the server polls and resumes the agent once. No prompts are sent "
+                           "meanwhile. supervise_cancel to stop."),
     "DONE": "none -- explicitly completed",
     "BLOCKED": "read `reason`; a human decision is needed",
     "CANCELLED": "none",
@@ -709,6 +820,9 @@ def classify_recovery(task: dict[str, Any], readmission: str | None = None) -> d
         return {"class": RECOVERY_ADMIN_BLOCKED, "action": "OWNER_DECISION", "replay_allowed": False,
                 "admin": _admin("bounded Enter-only recovery exhausted; prompt still unsent",
                                 target, "press Enter in the session, or supervise_cancel")}
+    if state in ("RECOVERING", "WAITING_DEPENDENCY"):
+        return {"class": RECOVERY_AI_RESOLVABLE, "action": "AUTONOMY_POLICY", "replay_allowed": False,
+                "admin": None, "wait_reason": task.get("wait_reason")}
     if state == "FAILED":  # nothing sent (uncertain handled above)
         return {"class": RECOVERY_AI_RESOLVABLE, "action": "READMIT", "replay_allowed": True,
                 "admin": None, "readmission": readmission or "NOT_ATTEMPTED"}
@@ -746,7 +860,8 @@ class DirectTaskSupervisor:
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 autonomy: Any = None) -> None:
         self.store = store
         self._send = send
         self._status = status
@@ -761,6 +876,24 @@ class DirectTaskSupervisor:
         self.accept_wait_seconds = float(accept_wait_seconds)
         self._sleep = sleep
         self._lock = threading.Lock()
+        #: autonomy_engine.AutonomyEngine, or None (the default): no task can
+        #: enroll and every task takes the pre-VNext path.
+        self.autonomy = autonomy
+        self._marker_checked: dict[str, float] = {}
+        if autonomy is not None and getattr(autonomy, "progress_probe", None) is None:
+            # Read-only: a dependency's recent output, hashed, for stall detection.
+            def _probe(target: str) -> str | None:
+                tail = self._tail(target, 20)
+                if not isinstance(tail, dict) or "error" in tail:
+                    return None
+                # Transcript only: the composer, spinners and elapsed timers
+                # change on their own and must not count as progress.
+                rows = str(tail.get("output") or "").splitlines()
+                region = _composer_region(rows) or []
+                rows = rows[:len(rows) - len(region)] if region else rows
+                rows = [r for r in rows if r.strip() and not _PROGRESS_NOISE.search(r)]
+                return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+            autonomy.progress_probe = _probe
 
     # -- public API ----------------------------------------------------------
 
@@ -768,7 +901,20 @@ class DirectTaskSupervisor:
               max_continuations: int | None = None, continue_text: str | None = None,
               mode: str = "auto", idempotency_key: str | None = None,
               require_idle: bool = False,
-              expect_agent: str | None = None) -> dict[str, Any]:
+              expect_agent: str | None = None,
+              autonomy: bool | list[str] | None = None,
+              autonomy_by: str = "caller") -> dict[str, Any]:
+        if autonomy:
+            if self.autonomy is None:
+                return {"status": "FAILED", "error": "AUTONOMY_NOT_ENABLED",
+                        "next_action": "this controller has no autonomy engine wired; start "
+                                       "without autonomy, or use a controller past its rollout gate"}
+            from .autonomy import RecoveryScope, ScopeError
+            try:  # validate BEFORE persisting: a bad scope creates nothing
+                RecoveryScope.create(None if autonomy is True else autonomy, now=self.clock(),
+                                     granted_by=autonomy_by or "caller")
+            except ScopeError as exc:
+                return {"status": "FAILED", "error": "INVALID_AUTONOMY_SCOPE", "detail": str(exc)}
         items = [item for item in ([text] if text else []) + list(steps or [])]
         if not items:
             return {"status": "FAILED", "error": "TEXT_OR_STEPS_REQUIRED"}
@@ -804,6 +950,12 @@ class DirectTaskSupervisor:
                     "task": self._view(active[0]),
                     "next_action": "complete or cancel that task first (supervise_complete / supervise_cancel)"}
         task_id = f"dt_{uuid.uuid4().hex[:16]}"
+        if autonomy:
+            # Enrolled BEFORE the row exists, so no supervisor (another
+            # process sharing the store) can ever observe the task unenrolled.
+            # A row that is then deduplicated leaves only an unused scope.
+            self.autonomy.enroll(task_id, None if autonomy is True else list(autonomy),
+                                 granted_by=autonomy_by or "caller", meta_claim=self.store.claim_meta)
         # Lets a step reference its own task, e.g. a final shell step
         # `printf 'TMCP-%s:%s\n' DONE {TMCP_TASK_ID}` completes explicitly.
         items = [item.replace(TASK_ID_PLACEHOLDER, task_id) for item in items]
@@ -894,12 +1046,49 @@ class DirectTaskSupervisor:
                 _log.exception("direct task tick failed for %s", task.get("task_id"))
                 continue
             counts[task["state"]] = counts.get(task["state"], 0) + 1
+            try:  # event-driven: a finished task wakes its dependents now
+                self._wake_dependents(task)
+            except Exception:  # noqa: BLE001
+                _log.exception("dependency wake failed for %s", task.get("task_id"))
             if task["state"] == "FAILED":
                 try:  # outside the lock: re-admission persists through start()
                     self.readmit(task)
                 except Exception:  # noqa: BLE001
                     _log.exception("direct task re-admission failed for %s", task.get("task_id"))
         return counts
+
+    def _autonomy_on(self, task: dict[str, Any]) -> bool:
+        return self.autonomy is not None and self.autonomy.enrolled(task, self.store.get_meta)
+
+    def notify_event(self, event_id: str, ref: str) -> list[str]:
+        """External event (CI finished, Muse job done): wake tasks waiting on
+        ``ref`` now instead of at their next poll. Duplicate ids are no-ops."""
+        if self.autonomy is None or not self.autonomy.store.accept_event(event_id, "external", ref):
+            return []
+        woken = []
+        for task in self.store.active():
+            if task["state"] == "WAITING_DEPENDENCY" and ref and ref in str(task.get("wait_reason") or ""):
+                self.store.update(task["task_id"], next_observe_at=None)
+                with self._lock:
+                    self._tick_task(task)
+                woken.append(task["task_id"])
+        return woken
+
+    def _wake_dependents(self, task: dict[str, Any]) -> None:
+        """Read-only for the finished task: it may be unenrolled (any task can
+        be depended on), but only ENROLLED tasks already waiting on it are
+        touched; its own row and outcome are never changed here."""
+        if self.autonomy is None or task.get("completed_at") is None:
+            return
+        waiting = [t for t in self.store.active() if t["state"] == "WAITING_DEPENDENCY"]
+        if not waiting:
+            return
+        for task_id in self.autonomy.dependents(task["task_id"], waiting):
+            self.store.update(task_id, next_observe_at=None)
+            dependent = self.store.get(task_id)
+            if dependent is not None:
+                with self._lock:
+                    self._tick_task(dependent)
 
     def _record_context(self, task: dict[str, Any], observed: dict[str, Any]) -> None:
         """Pin the original target's execution context at first observation.
@@ -1048,6 +1237,15 @@ class DirectTaskSupervisor:
     # -- internals -------------------------------------------------------------
 
     def _view(self, task: dict[str, Any]) -> dict[str, Any]:
+        view = self._view_base(task)
+        if self._autonomy_on(task):
+            try:
+                view["autonomy"] = self.autonomy.view(task)
+            except Exception:  # noqa: BLE001 -- a view must never fail the status read
+                view["autonomy"] = {"error": "AUTONOMY_VIEW_UNAVAILABLE"}
+        return view
+
+    def _view_base(self, task: dict[str, Any]) -> dict[str, Any]:
         state = task["state"]
         next_action = _NEXT_ACTIONS.get(state, "inspect")
         recovery = self._recovery_view(task)
@@ -1151,6 +1349,10 @@ class DirectTaskSupervisor:
                 return {"status": "OK", "already_finished": True, "task": self._view(task)}
             task = self.store.update(task_id, state=state, reason=_clip(reason),
                                      completed_at=self.clock())
+        try:  # outside the lock: a dependent's tick takes it itself
+            self._wake_dependents(task)
+        except Exception:  # noqa: BLE001
+            _log.exception("dependency wake failed for %s", task_id)
         return {"status": "OK", "task": self._view(task)}
 
     def _await_acceptance(self, task: dict[str, Any]) -> dict[str, Any]:
@@ -1219,25 +1421,42 @@ class DirectTaskSupervisor:
             "reason": ("all steps dispatched; awaiting explicit completion (a TMCP-DONE marker "
                        "line or supervise_complete)")}
 
-    def _dispatch(self, task: dict[str, Any], now: float) -> dict[str, Any]:
-        """Send the next step or continuation; stop at an explicit limit."""
+    def _dispatch(self, task: dict[str, Any], now: float,
+                  override: tuple[str, str] | None = None,
+                  expected_state: str | None = None) -> dict[str, Any]:
+        """Send the next step or continuation; stop at an explicit limit.
+
+        ``override`` is an autonomy resume (text, needle): one bounded send
+        that does not spend the continuation budget (its own episode budget
+        bounds it), through the same CAS claim and guarded sender.
+        """
         task_id = task["task_id"]
-        text, advance, terminal = self._next_text(task, now)
+        if override is not None:
+            text, advance, terminal = override[0], {}, None
+        else:
+            text, advance, terminal = self._next_text(task, now)
         if terminal is not None:
             return self.store.update(task["task_id"], **terminal)
         key = f"direct-task:{task['task_id']}:{task['dispatches'] + 1}:{task['send_failures']}"
+        refusals = int(self._refusals(task_id).get("n") or 0)
+        if refusals:
+            # A refused send typed nothing; a fresh key makes the node guard
+            # re-check instead of replaying its stored refusal.
+            key += f":g{refusals}"
         guarded = bool(task.get("require_idle"))
+        prior = {name: task.get(name) for name in _CLAIM_FIELDS}
         if guarded and self._send_guarded is None:
             # Fail closed: an idle-guarded task is never typed through the
             # unguarded send. Nothing was sent.
             return self.store.update(
                 task["task_id"], state="BLOCKED", completed_at=now, receipt=RECEIPT_NOT_SENT,
                 reason="IDLE_GUARD_UNAVAILABLE: no idle-guarded sender is wired; nothing was sent")
-        needle = self._needle(task, text, advance)
+        needle = override[1] if override is not None else self._needle(task, text, advance)
         # Persist the intent BEFORE the send: after a crash between here and
         # the result, the task is verified by observation, never re-typed.
         task = self.store.claim_dispatch(
-            task["task_id"], task["dispatches"], task.get("receipt"),
+            task["task_id"], task["dispatches"], task.get("receipt"), expected_state,
+            refusal_gate=(_REFUSALS_META + task_id, refusals, now),
             receipt=RECEIPT_INPUT_SENT, dispatch_key=key, dispatch_needle=needle,
             pending_advance=json.dumps(advance), input_sent_at=now, submit_confirmed_at=None,
             accepted_at=None,
@@ -1250,9 +1469,10 @@ class DirectTaskSupervisor:
             sent = (self._send_guarded if guarded else self._send)(task["target"], text, key)
         except Exception as exc:  # noqa: BLE001 -- outcome unknown, verified below
             sent = {"status": "FAILED", "reason": type(exc).__name__, "evidence": {"delivery_state": "UNKNOWN"}}
-        return self._record_send(task, sent, now)
+        return self._record_send(task, sent, now, prior=prior)
 
-    def _record_send(self, task: dict[str, Any], sent: dict[str, Any], now: float) -> dict[str, Any]:
+    def _record_send(self, task: dict[str, Any], sent: dict[str, Any], now: float,
+                     prior: dict[str, Any] | None = None) -> dict[str, Any]:
         status = sent.get("status")
         evidence = sent.get("evidence") if isinstance(sent.get("evidence"), dict) else {}
         delivery = evidence.get("delivery_state") or evidence.get("submit_status")
@@ -1263,6 +1483,8 @@ class DirectTaskSupervisor:
         if status == "SUBMIT_CONFIRMED":
             # Transport accepted the submission. Keep execution unconfirmed
             # until the independent pane evidence below proves it ran.
+            if self.store.get_meta(_REFUSALS_META + task["task_id"]):
+                self.store.set_meta(_REFUSALS_META + task["task_id"], "")
             return self.store.update(
                 task["task_id"], **common, dispatches=task["dispatches"] + 1, send_failures=0,
                 last_dispatch_at=now, receipt=RECEIPT_SUBMIT_CONFIRMED, submit_confirmed_at=now,
@@ -1271,8 +1493,42 @@ class DirectTaskSupervisor:
                 status == "BLOCKED" or delivery == "BLOCKED"
                 or "IDLE_GUARD_UNSUPPORTED" in str(sent.get("reason") or sent.get("error") or "")):
             # The node's atomic idle guard refused before typing anything.
-            # Terminal: a later automatic send would bypass the caller's
-            # "only if idle now" intent (issue #118). Never resent.
+            if task["dispatches"] > 0:
+                # A CONTINUATION the supervisor chose to send (live pilot
+                # 2026-12-22: Claude waiting for background agents read IDLE
+                # to one probe, busy to the guard). "Not now", not "never":
+                # nothing was typed, the step is not consumed, the previous
+                # dispatch needle is restored, and only a fresh settled IDLE
+                # (no live background workers) may send again -- through the
+                # same CAS claim and the same atomic guard. Bounded.
+                refusals = int(self._refusals(task["task_id"]).get("n") or 0) + 1
+                backoff = min(GUARD_BACKOFF_SECONDS * 2 ** (refusals - 1), GUARD_BACKOFF_MAX_SECONDS)
+                gate = json.dumps({"n": refusals, "next_at": now + backoff})
+                # Nothing was typed: put back EVERYTHING the claim overwrote
+                # (acceptance, receipt, needle, state), so a marker from the
+                # previous turn is still honoured and a waiting episode stays
+                # open with its pending resume -- in ONE transaction with the
+                # refusal record.
+                restore = {k: v for k, v in (prior or {}).items() if k != "state"}
+                prior_state = (prior or {}).get("state") or "RUNNING"
+                if prior_state == "DISPATCHING":
+                    prior_state = "RUNNING"
+                if refusals >= MAX_GUARD_REFUSALS:
+                    fields = {**restore, "state": "BLOCKED", "completed_at": now,
+                              "reason": _clip(f"IDLE_GUARD_REFUSED {refusals}x on continuations: the "
+                                              f"target never became truly idle; nothing was typed: {reason}")}
+                else:
+                    if prior_state not in ("WAITING_DEPENDENCY", "RECOVERING"):
+                        restore["wait_reason"] = "TARGET_NOT_IDLE"
+                    fields = {**restore, "state": prior_state,
+                              "reason": _clip(f"send held: node guard says not idle ({refusals}/"
+                                              f"{MAX_GUARD_REFUSALS}); nothing was typed")}
+                restored = self.store.restore_refused_claim(
+                    task["task_id"], task.get("dispatch_key") or "", _REFUSALS_META + task["task_id"],
+                    gate, **fields, pending_advance=None, idle_since=None)
+                return restored if restored is not None else self.store.get(task["task_id"])
+            # First dispatch: terminal -- a later automatic send would bypass
+            # the caller's "only if idle now" intent (issue #118). Never resent.
             return self.store.update(
                 task["task_id"], state="BLOCKED", completed_at=now, receipt=RECEIPT_NOT_SENT,
                 pending_advance=None, idle_since=None,
@@ -1337,6 +1593,12 @@ class DirectTaskSupervisor:
             return self.store.update(task["task_id"], **fields)
         since = task.get("unreachable_since") or now
         fields["unreachable_since"] = since
+        if self._autonomy_on(task):
+            # Bounded by the episode budget (time, attempts, no-progress) and
+            # the per-node circuit breaker instead of the fixed 30-minute FAIL.
+            decision = self.autonomy.on_unreachable(task, observed, hop, fields)
+            if decision is not None:
+                return self.store.update(task["task_id"], **decision)
         if now - since >= NODE_UNREACHABLE_FAIL_SECONDS and failures >= MAX_OBSERVE_FAILURES:
             return self.store.update(task["task_id"], **fields, state="FAILED", completed_at=now)
         return self.store.update(task["task_id"], **fields)
@@ -1358,6 +1620,16 @@ class DirectTaskSupervisor:
                 "next_observe_at": None}
         if task.get("last_error_hop"):
             base.update(last_error=None, last_error_hop=None)
+        if task["state"] in ("RECOVERING", "WAITING_DEPENDENCY") and self._autonomy_on(task):
+            if (task["state"] == "RECOVERING"
+                    and not str(task.get("wait_reason") or "").endswith(":DISK_LOW")):
+                prior = self.autonomy.on_observable(task, observed)
+                if prior is None:
+                    return self.store.update(task["task_id"], **base)
+                task = self.store.update(task["task_id"], **base, state=prior, wait_reason=None,
+                                         reason=None)
+            else:
+                return self._tick_waiting(task, base, turn_state, observed, now)
         if task["mode"] == "auto":
             agent = agent_of(observed)
             if agent is None:
@@ -1373,6 +1645,26 @@ class DirectTaskSupervisor:
         elif not task.get("agent") and (agent := agent_of(observed)) in _AGENT_HINTS:
             task = self.store.update(task["task_id"], agent=agent)
 
+        if (turn_state == "RUNNING" and task.get("receipt") == RECEIPT_EXECUTION_ACCEPTED
+                and task.get("accepted_at") and self._autonomy_on(task)):
+            # Throttled: a 400-row tail is a node read; one per
+            # MARKER_CHECK_INTERVAL_SECONDS per task is enough for 3
+            # observations inside the 60 s window.
+            last = self._marker_checked.get(task["task_id"], float("-inf"))
+            reconciled = None
+            if now - last >= MARKER_CHECK_INTERVAL_SECONDS:
+                # Sampling residual (review 10): a change that appears and
+                # disappears entirely between two samples is not seen; the
+                # same is true of the 3 s tick itself. Bounded: >= 3 identical
+                # samples over >= 60 s (300 s on the CLI's busy signal).
+                if len(self._marker_checked) > 512:
+                    cutoff = now - 3_600.0
+                    self._marker_checked = {k: v for k, v in self._marker_checked.items()
+                                            if v >= cutoff}
+                self._marker_checked[task["task_id"]] = now
+                reconciled = self._reconcile_marker(task, base, observed, now)
+            if reconciled is not None:
+                return reconciled
         output = None
         if turn_state != "RUNNING" or task.get("receipt") != RECEIPT_EXECUTION_ACCEPTED:
             tail = self._tail(task["target"], MARKER_TAIL_LINES)
@@ -1429,6 +1721,270 @@ class DirectTaskSupervisor:
             return self._verify_acceptance(task, base, turn_state, observed, output, now)
         return self._supervise_running(task, base, turn_state, observed, now)
 
+    def _refusals(self, task_id: str) -> dict:
+        try:
+            value = json.loads(self.store.get_meta(_REFUSALS_META + task_id) or "{}")
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def _live_workers(self, task_id: str, output: str, now: float):
+        """(rows, first_seen) while background-agent rows are live, else None.
+
+        Live means the rows changed within WORKERS_FROZEN_SECONDS (their
+        timers and token counters move); a frozen list is stale display."""
+        key = _WORKERS_META + task_id
+        rows = [row.strip() for row in output.splitlines()[-40:] if _WORKER_ROW.match(row)]
+        if not rows:
+            if self.store.get_meta(key):
+                self.store.set_meta(key, "")
+            return None
+        fp = hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+        try:
+            seen = json.loads(self.store.get_meta(key) or "{}")
+        except ValueError:
+            seen = {}
+        since = float(seen.get("since") or now)
+        if seen.get("fp") != fp:
+            self.store.set_meta(key, json.dumps({"fp": fp, "changed_at": now, "since": since}))
+        elif now - float(seen.get("changed_at") or now) >= WORKERS_FROZEN_SECONDS:
+            return None
+        return rows, since
+
+    def _hold_for_background_workers(self, task, output, base, now):
+        """Live background agents => not idle: hold, send nothing.
+
+        Live means the worker rows changed (their timers/token counters move)
+        within WORKERS_FROZEN_SECONDS; a frozen list is stale display and
+        does not hold the task. Workers alive past WORKERS_ATTENTION_SECONDS
+        are surfaced as BACKGROUND_WORKERS_STALLED -- still nothing is sent,
+        never a blind Enter."""
+        live = self._live_workers(task["task_id"], output, now)
+        if not live:
+            return None
+        rows, since = live
+        stalled = now - since >= WORKERS_ATTENTION_SECONDS
+        return self.store.update(
+            task["task_id"], **base, idle_since=None,
+            wait_reason="BACKGROUND_WORKERS_STALLED" if stalled else "BACKGROUND_WORKERS",
+            reason=_clip(f"{len(rows)} background agent(s) still running"
+                         + (f" for {int((now - since) // 60)} min; inspect the target" if stalled else "")
+                         + "; nothing sent"))
+
+    def _reconcile_marker(self, task, base, observed, now):
+        """A TMCP-DONE/BLOCKED the agent printed while the pane still reads
+        RUNNING (a redraw, a hung spinner) would otherwise leave the registry
+        RUNNING forever: the normal path honours markers only at IDLE.
+
+        Enrolled tasks only, and only on strict evidence (owner acceptance
+        case 3; tightened after independent review 5):
+        * the SAME line-anchored match find_marker uses (never a substring in
+          prose or a quoted example), located AFTER the current dispatch's
+          echo -- an older marker is stale and rejected with a receipt;
+        * it is the LAST transcript row: below it only blank rows, box
+          borders and the live composer (no tool output, no FAILED line, no
+          prose, no spinner);
+        * observed identically MARKER_STABLE_OBSERVATIONS times over
+          MARKER_STABLE_SECONDS (300 s when the CLI's own busy signal says
+          RUNNING); ANY invalid observation resets the evidence.
+        The write is a CAS on completed_at IS NULL: exactly one supervisor
+        wins and writes the receipt. A marker that cannot be confirmed for
+        MARKER_ATTENTION_SECONDS is surfaced (wait_reason MARKER_UNCONFIRMED)
+        instead of staying silent; nothing is ever typed.
+        """
+        key = _MARKER_META + task["task_id"]
+        verdict, evidence = self._marker_evidence(task)
+        seen = json.loads(self.store.get_meta(key) or "{}")
+        # Persistent across observations: the attention clock (any marker on
+        # screen that is not yet reconciled) and the per-dispatch stale
+        # receipt. Only the stability evidence (fp/first/count) resets.
+        if verdict == "NONE":
+            seen.pop("attention_since", None)
+        elif verdict in ("OK", "UNCONFIRMED"):
+            seen.setdefault("attention_since", now)
+        if verdict != "OK":
+            seen.pop("fp", None); seen.pop("first", None); seen.pop("count", None)
+            if verdict == "STALE":
+                event = f"stale:{task['dispatches']}"
+                if seen.get("stale_receipt") != event:
+                    self._autonomy_receipt(task, "marker_rejected", "STALE",
+                                           {"why": "marker precedes the current dispatch echo"})
+                    seen["stale_receipt"] = event
+            self.store.set_meta(key, json.dumps(seen))
+            if (verdict == "UNCONFIRMED"
+                    and now - float(seen["attention_since"]) >= MARKER_ATTENTION_SECONDS
+                    and task.get("wait_reason") != "MARKER_UNCONFIRMED"):
+                return self.store.update(
+                    task["task_id"], **base, wait_reason="MARKER_UNCONFIRMED",
+                    reason=_clip("a completion marker is on screen but cannot be confirmed "
+                                 "(output or a busy signal follows it); inspect the target"))
+            return None
+        outcome, detail, fp = evidence
+        if seen.get("fp") != fp:
+            seen.update(fp=fp, first=now, count=1)
+            self.store.set_meta(key, json.dumps(seen))
+            return None
+        seen["count"] = int(seen.get("count") or 0) + 1
+        self.store.set_meta(key, json.dumps(seen))
+        weak = bool(_WEAK_RUNNING.search(str(observed.get("reason") or "")))
+        window = MARKER_STABLE_SECONDS if weak else MARKER_STABLE_SECONDS_STRONG
+        if seen["count"] < MARKER_STABLE_OBSERVATIONS or now - float(seen["first"]) < window:
+            return None
+        won = self.store.finish_if_active(
+            task["task_id"], **{**base, "state": outcome, "completed_at": now,
+                                "wait_reason": "MARKER_RECONCILED",
+                                "reason": _clip(f"{detail or 'target printed TMCP-' + outcome} "
+                                                f"(reconciled: marker stable "
+                                                f"{int(now - float(seen['first']))}s while the "
+                                                "pane read RUNNING)")})
+        if won:
+            self._autonomy_receipt(task, "marker_reconciled", outcome,
+                                   {"stable_seconds": int(now - float(seen["first"])),
+                                    "observations": seen["count"], "weak_running": weak})
+        return self.store.get(task["task_id"])
+
+    def _marker_evidence(self, task):
+        """("OK", (outcome, detail, fingerprint)) | ("STALE"|"UNCONFIRMED"|"NONE", None)."""
+        tail = self._tail(task["target"], MARKER_RECONCILE_TAIL_LINES)
+        if not isinstance(tail, dict) or "error" in tail:
+            return "NONE", None
+        lines = str(tail.get("output") or "").splitlines()
+        anchored = re.compile(_MARKER_PREFIX + r"TMCP-(DONE|BLOCKED):[ \t]*"
+                              + re.escape(task["task_id"]) + r"(?![0-9A-Za-z_])")
+        hits = [i for i, row in enumerate(lines) if anchored.match(row)]
+        if not hits:
+            return "NONE", None
+        at = hits[-1]
+        needle = _collapse(task.get("dispatch_needle") or "")
+        echo = max((i for i, row in enumerate(lines) if needle and needle in _collapse(row)),
+                   default=None)
+        if echo is not None and at < echo:
+            return "STALE", None
+        if echo is None:
+            return "UNCONFIRMED", None   # cannot prove it belongs to this dispatch
+        marker = find_marker("\n".join(lines[at:]), task["task_id"])
+        if marker is None:
+            return "NONE", None
+        sent_texts = list(task.get("steps") or []) + [task.get("continue_text") or ""]
+        in_prompt = re.compile(r"TMCP-(?:DONE|BLOCKED)\s*:\s*" + re.escape(task["task_id"]))
+        if any(in_prompt.search(_collapse(x)) for x in sent_texts):
+            # The dispatched text itself contains this marker: a wrapped echo
+            # row could look like one. Only the IDLE path may decide then.
+            return "UNCONFIRMED", None
+        # No folded rows here: a row under the marker could be a wrapped
+        # reason OR tool output/prose, and only the IDLE path may assume the
+        # former. A long wrapped reason is surfaced as UNCONFIRMED instead.
+        below = lines[at + 1:]
+        detail = _collapse(lines[at][anchored.match(lines[at]).end():]).strip("*`:-–— ")
+        marker = (marker[0], detail)
+        # Below the marker: blank rows, box borders, at most ONE composer row
+        # that is EMPTY (a "> npm test" row is tool output or a draft, not a
+        # composer), and the CLI's own footer hints. Anything else -> not final.
+        composers = 0
+        for row in below:
+            if not row.strip() or _BOX_ROW.match(row):
+                continue
+            if composers and _FOOTER_ROW.match(row):
+                continue
+            m = _COMPOSER_MARKER.match(row)
+            if m and not row[m.end():].strip(" │┃║") and composers == 0:
+                composers += 1
+                continue
+            return "UNCONFIRMED", None   # tool output, prose, a draft or a spinner follows it
+        fp = hashlib.sha256("\n".join([marker[0], marker[1], str(at - echo)]).encode()).hexdigest()[:16]
+        return "OK", (marker[0], marker[1], fp)
+
+    def _autonomy_receipt(self, task, action, decision, detail):
+        with contextlib.suppress(Exception):
+            self.autonomy.store.receipt(task["task_id"], None, action, decision, detail)
+
+    def _tick_waiting(self, task, base, turn_state, observed, now):
+        """A RECOVERING(disk) or WAITING_DEPENDENCY task: the engine decides."""
+        if observed.get("input_required"):
+            turn_state = "WAITING_INPUT"
+
+        def disk_reason():
+            if self._admit_first_dispatch is None:
+                return None
+            try:
+                return self._admit_first_dispatch(task["target"], observed)
+            except Exception:  # noqa: BLE001 -- unknown capacity never clears
+                return "capacity admission unavailable"
+
+        if task.get("accepted_at") and turn_state == "IDLE":
+            # The agent may have finished on its own while we waited: an
+            # explicit marker always wins over a resume (review P1-2).
+            tail = self._tail(task["target"], MARKER_TAIL_LINES)
+            marker = find_marker(str(tail.get("output") or ""), task["task_id"]) \
+                if "error" not in tail else None
+            if marker is not None:
+                outcome, detail = marker
+                return self.store.update(task["task_id"], **base, state=outcome, completed_at=now,
+                                         wait_reason=None,
+                                         reason=_clip(detail or f"target printed TMCP-{outcome}"))
+        # What the decision is based on: a resume may only be claimed if NO
+        # dispatch happened since (review 3, P1).
+        snapshot = (task["dispatches"], task.get("receipt"), task["state"])
+        decision = self.autonomy.on_waiting(task, turn_state=turn_state, disk_reason=disk_reason)
+        if decision.get("handback"):
+            # RUNNING, not EXECUTION_ACCEPTED: the turn was already accepted
+            # long ago; the acceptance timeout must not fire on a handback
+            # (review 2, P2). The running path waits for idle as usual.
+            return self.store.update(task["task_id"], **base, state="RUNNING",
+                                     wait_reason=None, reason=None, idle_since=None)
+        if "terminal" in decision:
+            return self.store.update(task["task_id"], **{**base, **decision["terminal"]})
+        if "hold" in decision:
+            return self.store.update(task["task_id"], **{**base, **decision["hold"]})
+        if decision.get("resume_first_dispatch"):
+            # Capacity is back: the normal first-dispatch path (dialog checks,
+            # admission re-check) sends the original first step next tick.
+            return self.store.update(task["task_id"], **base, state="DISPATCHING", wait_reason=None,
+                                     reason=None)
+        return self._send_resume(task["task_id"], base, decision, now, snapshot)
+
+    def _send_resume(self, task_id: str, base: dict[str, Any], decision: dict[str, Any],
+                     now: float, snapshot: tuple[int, str | None, str]) -> dict[str, Any]:
+        """Claim and send one resume, bound to the row the decision was made on.
+
+        The CAS compares the DECISION's snapshot (dispatch count, receipt,
+        waiting state), never a re-read row: if any supervisor dispatched in
+        between -- the same resume, or a resume that then hit a new usage
+        limit and went back to waiting -- the claim fails and nothing is sent
+        (reviews 2 and 3, P1). A crash before the claim leaves the pending
+        resume for a scope-checked re-issue.
+        """
+        dispatches, receipt, state = snapshot
+        task = self.store.get(task_id)
+        if (task is None or task["completed_at"] is not None
+                or (task["dispatches"], task.get("receipt"), task["state"]) != snapshot):
+            return task
+        next_at = self._refusals(task_id).get("next_at")
+        if next_at is not None and now < float(next_at):
+            return self.store.update(task_id, **base)     # paced after a guard refusal
+        if task["mode"] == "agent":
+            tail = self._tail(task["target"], MARKER_TAIL_LINES)
+            if "error" in tail:
+                # Fail closed: an unreadable pane is no evidence of idle. The
+                # pending resume stays; the read failure is surfaced (not only
+                # a later scope expiry -- review 20).
+                return self.store.update(task_id, **base, reason=_clip(
+                    f"resume held: pane tail unreadable ({tail.get('error')}); nothing sent"))
+            if self._live_workers(task_id, str(tail.get("output") or ""), now):
+                # Background agents still running: not idle. The pending
+                # resume (and the wait state/reason) stay as they are.
+                return self.store.update(task_id, **base, reason="resume held: background agents "
+                                         "still running; nothing sent")
+        task = self.store.update(task_id, **base)
+        task = self._dispatch({**task, "dispatches": dispatches, "receipt": receipt}, now,
+                              override=(decision["resume"], decision["needle"]),
+                              expected_state=state)
+        if task is not None and task["dispatches"] > dispatches:
+            # Only a send that went out settles the resume; a refused one
+            # typed nothing and keeps the pending resume (review 16).
+            self.autonomy.after_resume(task, decision["episode"])
+        return task
+
     def _first_dispatch(self, task, base, turn_state, observed, output, now):
         bottom = "\n".join([line for line in (output or "").splitlines()
                              if line.strip()][-DIALOG_TAIL_LINES:])
@@ -1479,6 +2035,10 @@ class DirectTaskSupervisor:
                 disk_reason = self._admit_first_dispatch(task["target"], observed)
             except Exception:  # noqa: BLE001 -- unknown capacity never admits
                 disk_reason = "capacity admission unavailable"
+            if disk_reason is not None and self._autonomy_on(task):
+                decision = self.autonomy.on_admission_refused(task, disk_reason)
+                if decision is not None:
+                    return self.store.update(task["task_id"], **{**base, **decision, "idle_since": None})
             if disk_reason is not None:
                 return self.store.update(task["task_id"], **base, state="BLOCKED",
                                          completed_at=now,
@@ -1625,10 +2185,23 @@ class DirectTaskSupervisor:
             return self.store.update(task["task_id"], **base, idle_since=now)
         if now - task["idle_since"] < self.settle_seconds:
             return self.store.update(task["task_id"], **base)
+        # The dispatch below is bound to the row this decision was made on:
+        # if another supervisor sent the next step meanwhile, the claim's CAS
+        # fails instead of chaining a second step without fresh evidence
+        # (review 18, pre-existing race).
+        decided = (task["dispatches"], task.get("receipt"))
         task = self.store.update(task["task_id"], **base)
         tail = self._tail(task["target"], MARKER_TAIL_LINES)
         notice = (usage_limit_notice(str(tail.get("output") or ""), task.get("dispatch_needle") or "")
                   if task["mode"] == "agent" and "error" not in tail else None)
+        if self._autonomy_on(task) and task["mode"] == "agent" and "error" not in tail:
+            if notice:
+                # Wait for the reset without sending anything, then resume once.
+                return self.store.update(task["task_id"], **self.autonomy.on_usage_limit(task, notice))
+            self.autonomy.on_turn_settled(task, notice_present=False)
+            waiting = self.autonomy.on_wait_marker(task, str(tail.get("output") or ""))
+            if waiting is not None:
+                return self.store.update(task["task_id"], **waiting)
         if notice:
             # Every further prompt would bounce off the same limit and burn
             # the continuation budget into a misleading FAILED; a human must
@@ -1636,7 +2209,22 @@ class DirectTaskSupervisor:
             return self.store.update(
                 task["task_id"], state="BLOCKED", completed_at=now, wait_reason=None,
                 reason=_clip(f"AGENT_USAGE_LIMIT: {notice}"))
-        return self._dispatch(task, now)
+        # Last, after every waiting/limit detector (review 16): live background
+        # agents mean "not idle"; a recent guard refusal means "not yet".
+        if task["mode"] == "agent" and "error" not in tail:
+            held = self._hold_for_background_workers(task, str(tail.get("output") or ""), base, now)
+            if held is not None:
+                return held
+        next_at = self._refusals(task["task_id"]).get("next_at")
+        if next_at is not None and now < float(next_at):
+            return self.store.update(task["task_id"], **base, idle_since=None,
+                                     wait_reason="TARGET_NOT_IDLE")
+        if (task["dispatches"], task.get("receipt")) != decided:
+            # Another supervisor dispatched since this decision: neither send
+            # nor decide a terminal outcome (budget, steps) from its counters
+            # (review 19). The next tick observes its dispatch.
+            return task
+        return self._dispatch({**task, "dispatches": decided[0], "receipt": decided[1]}, now)
 
 
 class DirectTaskLoop:

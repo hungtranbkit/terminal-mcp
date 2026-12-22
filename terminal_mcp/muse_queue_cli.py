@@ -12,7 +12,7 @@ import json
 import sqlite3
 import sys
 
-from .muse_queue import MuseQueueError, MuseTaskStore
+from .muse_queue import TERMINAL_STATUSES, MuseQueueError, MuseTaskStore
 
 
 def _read_text_arg(value: str | None, file_value: str | None,
@@ -23,6 +23,36 @@ def _read_text_arg(value: str | None, file_value: str | None,
         with open(file_value, encoding="utf-8") as fh:
             return fh.read()
     return value
+
+
+def _delegation_use(store: MuseTaskStore, args: argparse.Namespace) -> dict:
+    """An owner delegation is the owner's explicit approval for exactly one
+    action on exactly this Muse task -- issued through the dashboard's verified
+    Cloudflare Access identity, not task text. VALID records a progress
+    milestone with the delegation id and issuer; it never changes status and
+    never answers anything else. Idempotent per (task, action)."""
+    from .delegation import DelegationError, DelegationStore
+    task = store.get(args.task_id)
+    if task is None:
+        raise MuseQueueError("TASK_NOT_FOUND", f"no muse task {args.task_id}")
+    if task.get("status") in TERMINAL_STATUSES:
+        raise MuseQueueError("TASK_FINISHED", f"{args.task_id} is {task.get('status')}")
+    token = sys.stdin.readline().strip()
+    try:
+        answer = DelegationStore().use(          # the controller's fixed store only
+            token, audience="muse", action=args.action, resource=f"muse:{args.task_id}",
+            use_key=f"muse:{args.task_id}:{args.action}", used_by="muse")
+    except DelegationError as exc:
+        answer = {"valid": False, "reason": exc.code}
+    if not answer.get("valid"):
+        raise MuseQueueError("DELEGATION_" + str(answer.get("reason")), "not authorized; ask the owner in Muse")
+    if not answer.get("replayed"):
+        d = answer.get("delegation") or {}
+        store.add_progress(args.task_id, (
+            f"owner delegation {d.get('id')} (issuer {d.get('issuer')}, verified via "
+            f"{d.get('issuer_source')}) authorizes '{args.action}' on this task; "
+            f"expires {int(d.get('expires_at') or 0)}"))
+    return {"delegation": answer, "task": store.get(args.task_id)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -71,6 +101,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("cancel", help="cancel a non-terminal task")
     p.add_argument("task_id")
 
+    p = sub.add_parser(
+        "delegation-use",
+        help="consume an owner delegation (token on stdin) for one action on this task")
+    p.add_argument("task_id")
+    p.add_argument("--action", required=True)
+
     args = parser.parse_args(argv)
     try:
         store = MuseTaskStore(args.db)
@@ -112,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
             out = {"task": store.add_progress(args.task_id, note)}
         elif args.command == "cancel":
             out = {"task": store.cancel(args.task_id)}
+        elif args.command == "delegation-use":
+            out = _delegation_use(store, args)
         else:  # pragma: no cover - argparse enforces the set
             raise MuseQueueError("INVALID_ARGUMENT", args.command)
     except MuseQueueError as exc:
