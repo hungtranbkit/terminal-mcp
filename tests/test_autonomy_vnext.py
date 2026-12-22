@@ -701,15 +701,42 @@ def _usage_world(tmp_path):
 
 def test_stalled_supervisor_cannot_send_a_second_resume_after_another_did(tmp_path):
     w, tid = _usage_world(tmp_path)
-    decision_a = w.engine.on_waiting(w.task(tid), turn_state="IDLE")      # A decides, stalls
+    seen = w.task(tid)
+    snapshot_a = (seen["dispatches"], seen.get("receipt"), seen["state"])
+    decision_a = w.engine.on_waiting(seen, turn_state="IDLE")             # A decides, stalls
     w.clock.now += 300                                                    # A's fence lapses
     engine_b = AutonomyEngine(w.astore, task_lookup=w.store.get, clock=w.clock, holder="sup-b")
     sup_b = DirectTaskSupervisor(w.store, send=w.pane.send, status=w.pane.status, tail=w.pane.tail,
                                  clock=w.clock, settle_seconds=5, autonomy=engine_b)
     sup_b.tick()                                                          # B re-issues and sends
     assert len([x for x, _ in w.pane.sent if ", resume " in x]) == 1
-    w.sup._send_resume(tid, {}, decision_a, w.clock.now)                  # A wakes up
+    w.sup._send_resume(tid, {}, decision_a, w.clock.now, snapshot_a)      # A wakes up
     assert len([x for x, _ in w.pane.sent if ", resume " in x]) == 1
+
+
+def test_stale_resume_cannot_bypass_a_new_usage_limit(tmp_path):
+    """Review 3: B sends resume 1, the limit comes back, the task waits again
+    with a future reset; A's stale resume 1 must not be claimed."""
+    w = World(tmp_path)
+    w.pane.script = lambda n, text: "■ You've hit your limit · resets in 2 hours"
+    tid = _start(w)
+    w.run(8)
+    w.clock.now += 3 * 3600
+    seen = w.task(tid)
+    snapshot_a = (seen["dispatches"], seen.get("receipt"), seen["state"])
+    decision_a = w.engine.on_waiting(seen, turn_state="IDLE")
+    w.clock.now += 300
+    engine_b = AutonomyEngine(w.astore, task_lookup=w.store.get, clock=w.clock, holder="sup-b")
+    sup_b = DirectTaskSupervisor(w.store, send=w.pane.send, status=w.pane.status, tail=w.pane.tail,
+                                 clock=w.clock, settle_seconds=5, autonomy=engine_b)
+    for _ in range(10):
+        w.clock.now += 3
+        sup_b.tick()
+    t = w.task(tid)
+    assert t["state"] == "WAITING_DEPENDENCY" and t["next_observe_at"] > w.clock.now, t
+    sent = len(w.pane.sent)
+    w.sup._send_resume(tid, {}, decision_a, w.clock.now, snapshot_a)
+    assert len(w.pane.sent) == sent
 
 
 def test_reissued_resume_rechecks_an_expired_or_revoked_scope(tmp_path):

@@ -1566,6 +1566,9 @@ class DirectTaskSupervisor:
                 return self.store.update(task["task_id"], **base, state=outcome, completed_at=now,
                                          wait_reason=None,
                                          reason=_clip(detail or f"target printed TMCP-{outcome}"))
+        # What the decision is based on: a resume may only be claimed if NO
+        # dispatch happened since (review 3, P1).
+        snapshot = (task["dispatches"], task.get("receipt"), task["state"])
         decision = self.autonomy.on_waiting(task, turn_state=turn_state, disk_reason=disk_reason)
         if decision.get("handback"):
             # RUNNING, not EXECUTION_ACCEPTED: the turn was already accepted
@@ -1582,20 +1585,28 @@ class DirectTaskSupervisor:
             # admission re-check) sends the original first step next tick.
             return self.store.update(task["task_id"], **base, state="DISPATCHING", wait_reason=None,
                                      reason=None)
-        return self._send_resume(task["task_id"], base, decision, now)
+        return self._send_resume(task["task_id"], base, decision, now, snapshot)
 
     def _send_resume(self, task_id: str, base: dict[str, Any], decision: dict[str, Any],
-                     now: float) -> dict[str, Any]:
-        """Claim and send one resume. The CAS requires the task to STILL be
-        waiting, so a supervisor that decided, stalled and lost its fence can
-        never send a second resume after another one already did (review 2,
-        P1). A crash before the claim leaves the pending resume for re-issue."""
+                     now: float, snapshot: tuple[int, str | None, str]) -> dict[str, Any]:
+        """Claim and send one resume, bound to the row the decision was made on.
+
+        The CAS compares the DECISION's snapshot (dispatch count, receipt,
+        waiting state), never a re-read row: if any supervisor dispatched in
+        between -- the same resume, or a resume that then hit a new usage
+        limit and went back to waiting -- the claim fails and nothing is sent
+        (reviews 2 and 3, P1). A crash before the claim leaves the pending
+        resume for a scope-checked re-issue.
+        """
+        dispatches, receipt, state = snapshot
         task = self.store.get(task_id)
-        if task is None or task["state"] not in ("WAITING_DEPENDENCY", "RECOVERING"):
+        if (task is None or task["completed_at"] is not None
+                or (task["dispatches"], task.get("receipt"), task["state"]) != snapshot):
             return task
         task = self.store.update(task_id, **base)
-        task = self._dispatch(task, now, override=(decision["resume"], decision["needle"]),
-                              expected_state=task["state"])
+        task = self._dispatch({**task, "dispatches": dispatches, "receipt": receipt}, now,
+                              override=(decision["resume"], decision["needle"]),
+                              expected_state=state)
         self.autonomy.after_resume(task, decision["episode"])
         return task
 
