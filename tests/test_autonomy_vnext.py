@@ -584,3 +584,102 @@ def test_engine_is_off_unless_explicitly_switched_on(tmp_path, monkeypatch):
     assert _valid_autonomy_arg(True) and _valid_autonomy_arg(["probe", "wait"])
     for bad in ("yes", ["x"] * 13, [1], [""], {"probe": 1}):
         assert not _valid_autonomy_arg(bad)
+
+
+# -- independent review (Codex, 4ff0921) regressions --------------------------------
+
+def test_cleared_wait_with_a_busy_pane_hands_back_instead_of_holding_forever(tmp_path):
+    w = World(tmp_path)
+    dep = _two_tasks(w)
+    holder = {}
+    w.pane.script = lambda n, text: (f"TMCP-WAITING:{holder['tid']} task:{dep} max=5" if n == 1 else "working")
+    holder["tid"] = tid = _start(w)
+    w.run(10)
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    w.pane.busy = 10 ** 9                  # a human resumed the agent; it stays busy
+    w.run_for(20 * 60, step=60)
+    t = w.task(tid)
+    assert t["state"] not in ("WAITING_DEPENDENCY", "RECOVERING"), t
+    assert [e["state"] for e in w.astore.episodes(tid)] == ["HANDED_BACK"]
+    assert not [x for x, _ in w.pane.sent if ", resume " in x]
+
+
+def test_done_printed_during_a_wait_wins_over_the_resume(tmp_path):
+    w = World(tmp_path)
+    dep = _two_tasks(w)
+    holder = {}
+    w.pane.script = lambda n, text: f"TMCP-WAITING:{holder['tid']} task:{dep}"
+    holder["tid"] = tid = _start(w)
+    w.run(10)
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    w.pane.output.append(f"TMCP-DONE:{tid}")   # finished on its own
+    w.sup.complete(dep, outcome="DONE", reason="x")
+    w.run(3)
+    assert w.task(tid)["state"] == "DONE"
+    assert not [x for x, _ in w.pane.sent if ", resume " in x]
+
+
+def test_resume_decided_but_not_claimed_is_reissued_once_after_a_crash(tmp_path):
+    w = World(tmp_path)
+    script = _usage_pane({1})
+    w.pane.script = script
+    tid = _start(w)
+    script.tid = tid
+    w.run(8)
+    w.clock.now += 3 * 3600
+    # "crash": the engine decided a resume, the process died before dispatch
+    decision = w.engine.on_waiting(w.task(tid), turn_state="IDLE")
+    assert "resume" in decision
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    store2 = DirectTaskStore(tmp_path / "direct.db")
+    engine2 = AutonomyEngine(A.AutonomyStore(tmp_path / "autonomy.db", clock=w.clock),
+                             task_lookup=store2.get, clock=w.clock, holder="sup-b")
+    sup2 = DirectTaskSupervisor(store2, send=w.pane.send, status=w.pane.status, tail=w.pane.tail,
+                                clock=w.clock, settle_seconds=5, autonomy=engine2)
+    for _ in range(20):
+        w.clock.now += 60
+        sup2.tick()
+    resumes = [x for x, _ in w.pane.sent if ", resume " in x]
+    assert resumes == [decision["resume"]]               # the SAME text, exactly once
+    assert store2.get(tid)["state"] == "DONE"
+
+
+def test_two_supervisors_send_exactly_one_resume(tmp_path):
+    w = World(tmp_path)
+    script = _usage_pane({1})
+    w.pane.script = script
+    tid = _start(w)
+    script.tid = tid
+    w.run(8)
+    engine_b = AutonomyEngine(w.astore, task_lookup=w.store.get, clock=w.clock, holder="sup-b")
+    sup_b = DirectTaskSupervisor(w.store, send=w.pane.send, status=w.pane.status, tail=w.pane.tail,
+                                 clock=w.clock, settle_seconds=5, autonomy=engine_b)
+    for i in range(200):
+        w.clock.now += 60
+        (w.sup if i % 2 else sup_b).tick()
+        if i % 7 == 0:                                   # let either one's fence lapse sometimes
+            w.clock.now += 130
+    assert len([x for x, _ in w.pane.sent if ", resume " in x]) == 1
+    assert w.task(tid)["state"] == "DONE"
+
+
+def test_enrollment_is_visible_to_another_supervisor_and_never_cached_negative(tmp_path):
+    w = World(tmp_path)
+    other = AutonomyEngine(w.astore, task_lookup=w.store.get, clock=w.clock, holder="sup-b")
+    fake = {"task_id": "dt_0123456789abcdef"}
+    assert other.enrolled(fake, w.store.get_meta) is False
+    w.store.claim_meta("autonomy:dt_0123456789abcdef", "x")
+    assert other.enrolled(fake, w.store.get_meta) is True
+    tid = _start(w)
+    assert other.enrolled(w.task(tid), w.store.get_meta) is True
+
+
+def test_unenrolled_completion_writes_nothing_when_nobody_waits(tmp_path):
+    w = World(tmp_path)
+    tid = w.sup.start("hp-linux/work", text="do", mode="agent")["task"]["task_id"]
+    before = len(w.astore.receipts())
+    r = w.sup.complete(tid, outcome="DONE", reason="r")
+    assert r["task"]["state"] == "DONE" and "autonomy" not in r["task"]
+    with sqlite3.connect(w.astore.path) as c:
+        assert c.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+    assert len(w.astore.receipts()) == before

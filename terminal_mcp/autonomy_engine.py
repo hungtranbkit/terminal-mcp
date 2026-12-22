@@ -79,10 +79,16 @@ class AutonomyEngine:
                 "expires_at": stored.expires_at, "digest": stored.digest[:16]}
 
     def enrolled(self, task: dict[str, Any], get_meta: Callable[[str], str | None]) -> bool:
+        # Only a positive answer is cached: enrollment is written before the
+        # task row exists, but a negative cache could still outlive a race
+        # (independent review P1-3).
         tid = task["task_id"]
-        if tid not in self._enrolled_cache:
-            self._enrolled_cache[tid] = get_meta(ENROLL_META + tid) is not None
-        return self._enrolled_cache[tid]
+        if self._enrolled_cache.get(tid):
+            return True
+        found = get_meta(ENROLL_META + tid) is not None
+        if found:
+            self._enrolled_cache[tid] = True
+        return found
 
     # -- helpers ----------------------------------------------------------------
 
@@ -325,19 +331,20 @@ class AutonomyEngine:
         needle = task.get("dispatch_needle") or ""
         if needle and output.rfind(needle) > marker["offset"]:
             return None  # an older marker, before the current dispatch
-        event_id = f"wait:{task['task_id']}:{task['dispatches']}:{marker['raw']}"
-        if not self.store.accept_event(event_id, "wait_marker", marker["raw"]):
-            return None  # this exact marker was already handled
         epoch = self._fence(task["task_id"])
         if epoch is None:
             return None
         why = self._reject_dependency(task, marker)
+        if not why:
+            ok, scope_why = self._allowed(task["task_id"], "wait")
+            why = None if ok else scope_why
         if why:
-            self.store.receipt(task["task_id"], None, "wait_marker_rejected", why, marker)
-            return None  # fall back to the unchanged continuation path
-        ok, scope_why = self._allowed(task["task_id"], "wait")
-        if not ok:
-            self.store.receipt(task["task_id"], None, "wait_marker_rejected", scope_why, marker)
+            # Receipt once per (dispatch, marker); then the unchanged
+            # continuation path. Accepting a marker needs no dedupe: opening
+            # its episode is itself idempotent (independent review P2-6).
+            event_id = f"wait-rejected:{task['task_id']}:{task['dispatches']}:{marker['raw']}"
+            if self.store.accept_event(event_id, "wait_marker", marker["raw"]):
+                self.store.receipt(task["task_id"], None, "wait_marker_rejected", why, marker)
             return None
         blocker = A.classify_blocker({"source": "dependency", "code": "PENDING",
                                       "text": marker["raw"]}, now=self.clock())
@@ -455,8 +462,18 @@ class AutonomyEngine:
         if verdict != A.CLEARED:
             return {"hold": {"next_observe_at": now + DEPENDENCY_POLL_SECONDS}}
         if turn_state != "IDLE":
-            # Never type into a busy pane or a dialog; check again shortly.
-            return {"hold": {"next_observe_at": now + 10.0}}
+            # Someone or something is driving the pane (a human resumed it, a
+            # dialog is up). Never type into it and never hold forever: hand
+            # the task back to normal supervision, which waits for idle and
+            # parks dialogs as WAITING_INPUT (independent review P1-1).
+            self._close(episode, epoch, "HANDED_BACK", f"{why}; pane {turn_state}", "handback")
+            return {"handback": True}
+        pending = dep.get("pending_resume")
+        if pending:
+            # A resume was decided but never claimed (crash in between):
+            # re-issue the SAME text; the dispatch CAS prevents a double send.
+            return {"resume": pending["text"], "needle": pending["needle"],
+                    "episode": episode["episode_id"]}
         ok, scope_why = self._allowed(task["task_id"], "resume")
         if not ok:
             blocker = A.Blocker(kind, A.OWNER_BLOCKED, episode["rule"])
@@ -472,17 +489,47 @@ class AutonomyEngine:
         number = episode["cost_units"] + 1
         limit = self._budget(episode).max_cost_units
         text = A.resume_text(task["task_id"], label, why, number, limit)
+        needle = f"{task['task_id']}, resume {number}/"
         episode = self.store.advance(episode["episode_id"], epoch=epoch,
                                      expect_version=episode["version"], action="resume",
                                      cost=1, progress_fp=A.progress_fingerprint(why, number))
-        if kind != A.AGENT_USAGE_LIMIT:
-            # A dependency resume is the outcome; the wait is over.
-            self._close(episode, epoch, "CLEARED", why, "resume")
-        return {"resume": text, "needle": f"{task['task_id']}, resume {number}/",
-                "episode": episode["episode_id"]}
+        # Kept OPEN with the pending resume until the supervisor has claimed
+        # the dispatch (after_resume): a crash in between re-issues it
+        # instead of orphaning the wait (independent review P1-4).
+        self._set_dep(episode["episode_id"], {**dep, "pending_resume": {
+            "text": text, "needle": needle, "why": why}})
+        return {"resume": text, "needle": needle, "episode": episode["episode_id"]}
+
+    def _set_dep(self, episode_id: str, dep: dict[str, Any]) -> None:
+        with self.store._tx() as c:  # noqa: SLF001 -- same module family
+            c.execute("UPDATE episodes SET dependency = ? WHERE episode_id = ?",
+                      (json.dumps(dep, sort_keys=True), episode_id))
+
+    def after_resume(self, task: dict[str, Any], episode_id: str) -> None:
+        """The resume dispatch was claimed (task left the waiting state)."""
+        if task.get("state") in AUTONOMY_STATES:
+            return  # not claimed: keep the pending resume for the next tick
+        episode = self.store.episode(episode_id)
+        if episode is None or episode["state"] != "OPEN":
+            return
+        dep = self._dep(episode)
+        pending = dep.pop("pending_resume", None)
+        self._set_dep(episode_id, dep)
+        if episode["kind"] != A.AGENT_USAGE_LIMIT:
+            # A dependency resume delivers the outcome: the wait is over. A
+            # usage episode stays open until a turn settles without the notice.
+            epoch = self._fence(task["task_id"])
+            if epoch is not None:
+                fresh = self.store.episode(episode_id)
+                self._close(fresh, epoch, "CLEARED", (pending or {}).get("why", "resumed"), "resume")
 
     def on_turn_settled(self, task: dict[str, Any], notice_present: bool) -> None:
         """After a resume, a settled turn with no limit notice closes the episode."""
+        for episode in self.store.open_episodes(task["task_id"]):
+            pending = self._dep(episode).get("pending_resume")
+            if pending and task.get("dispatch_needle") == pending["needle"]:
+                # Claimed before a crash cut after_resume short.
+                self.after_resume(task, episode["episode_id"])
         if notice_present:
             return
         for episode in self.store.open_episodes(task["task_id"]):

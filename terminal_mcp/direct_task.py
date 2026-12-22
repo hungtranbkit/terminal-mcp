@@ -833,6 +833,12 @@ class DirectTaskSupervisor:
                     "task": self._view(active[0]),
                     "next_action": "complete or cancel that task first (supervise_complete / supervise_cancel)"}
         task_id = f"dt_{uuid.uuid4().hex[:16]}"
+        if autonomy:
+            # Enrolled BEFORE the row exists, so no supervisor (another
+            # process sharing the store) can ever observe the task unenrolled.
+            # A row that is then deduplicated leaves only an unused scope.
+            self.autonomy.enroll(task_id, None if autonomy is True else list(autonomy),
+                                 granted_by=autonomy_by or "caller", meta_claim=self.store.claim_meta)
         # Lets a step reference its own task, e.g. a final shell step
         # `printf 'TMCP-%s:%s\n' DONE {TMCP_TASK_ID}` completes explicitly.
         items = [item.replace(TASK_ID_PLACEHOLDER, task_id) for item in items]
@@ -856,10 +862,6 @@ class DirectTaskSupervisor:
             status = "BLOCKED" if (task["state"] == "DISPATCH_UNCERTAIN"
                                     or task.get("receipt") == RECEIPT_UNCERTAIN) else "OK"
             return {"status": status, "deduplicated": True, "task": self._view(task)}
-        if autonomy:
-            # Enrolled before the first tick, so every hook sees the scope.
-            self.autonomy.enroll(task_id, None if autonomy is True else list(autonomy),
-                                 granted_by=autonomy_by or "caller", meta_claim=self.store.claim_meta)
         with self._lock:
             task = self._tick_task(task)
         task = self._await_acceptance(task)
@@ -956,6 +958,9 @@ class DirectTaskSupervisor:
         return woken
 
     def _wake_dependents(self, task: dict[str, Any]) -> None:
+        """Read-only for the finished task: it may be unenrolled (any task can
+        be depended on), but only ENROLLED tasks already waiting on it are
+        touched; its own row and outcome are never changed here."""
         if self.autonomy is None or task.get("completed_at") is None:
             return
         waiting = [t for t in self.store.active() if t["state"] == "WAITING_DEPENDENCY"]
@@ -1547,7 +1552,21 @@ class DirectTaskSupervisor:
             except Exception:  # noqa: BLE001 -- unknown capacity never clears
                 return "capacity admission unavailable"
 
+        if task.get("accepted_at") and turn_state == "IDLE":
+            # The agent may have finished on its own while we waited: an
+            # explicit marker always wins over a resume (review P1-2).
+            tail = self._tail(task["target"], MARKER_TAIL_LINES)
+            marker = find_marker(str(tail.get("output") or ""), task["task_id"]) \
+                if "error" not in tail else None
+            if marker is not None:
+                outcome, detail = marker
+                return self.store.update(task["task_id"], **base, state=outcome, completed_at=now,
+                                         wait_reason=None,
+                                         reason=_clip(detail or f"target printed TMCP-{outcome}"))
         decision = self.autonomy.on_waiting(task, turn_state=turn_state, disk_reason=disk_reason)
+        if decision.get("handback"):
+            return self.store.update(task["task_id"], **base, state="EXECUTION_ACCEPTED",
+                                     wait_reason=None, reason=None)
         if "terminal" in decision:
             return self.store.update(task["task_id"], **{**base, **decision["terminal"]})
         if "hold" in decision:
@@ -1557,8 +1576,12 @@ class DirectTaskSupervisor:
             # admission re-check) sends the original first step next tick.
             return self.store.update(task["task_id"], **base, state="DISPATCHING", wait_reason=None,
                                      reason=None)
-        task = self.store.update(task["task_id"], **base, state="RUNNING", wait_reason=None)
-        return self._dispatch(task, now, override=(decision["resume"], decision["needle"]))
+        # The dispatch CAS claims from the waiting state itself, so a crash
+        # before the claim leaves the task waiting with its pending resume.
+        task = self.store.update(task["task_id"], **base)
+        task = self._dispatch(task, now, override=(decision["resume"], decision["needle"]))
+        self.autonomy.after_resume(task, decision["episode"])
+        return task
 
     def _first_dispatch(self, task, base, turn_state, observed, output, now):
         bottom = "\n".join([line for line in (output or "").splitlines()
