@@ -191,9 +191,10 @@ def _rollback(agent_type: str, home: Path, target: Path) -> bool:
                         expected["projects"][str(target)] != {"trust_level": "trusted"}:
                     return False                 # someone added settings to it: not ours alone
                 del expected["projects"][str(target)]
-                if not expected["projects"]:
-                    del expected["projects"]
-                if tomllib.loads(candidate) != expected:
+
+                def norm(doc: dict) -> dict:     # an empty [projects] == no [projects]
+                    return {k: v for k, v in doc.items() if not (k == "projects" and v == {})}
+                if norm(tomllib.loads(candidate)) != norm(expected):
                     return False                 # removal would change anything else: refuse
                 _atomic_replace(path, candidate, before, hashlib.sha256(raw).hexdigest())
             entry = _toml_projects(path.read_text(encoding="utf-8")).get(str(target))

@@ -443,3 +443,13 @@ def test_r13_rollback_never_moves_keys_into_another_project(world):
     assert path.read_bytes() == before
     import tomllib
     assert "custom_setting" not in tomllib.loads(path.read_text())["projects"]["/elsewhere"]
+
+
+def test_r14_rollback_with_a_preexisting_empty_projects_table(world):
+    path = world.home / ".codex" / "config.toml"
+    path.write_text('model = "m"\n[projects]\n')
+    target = world.repo.resolve()
+    path.write_text(path.read_text() + f'\n[projects."{target}"]\ntrust_level = "trusted"\n')
+    assert W._rollback("codex", world.home, target) is True
+    import tomllib
+    assert str(target) not in tomllib.loads(path.read_text()).get("projects", {})
