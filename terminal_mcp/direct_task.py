@@ -125,7 +125,7 @@ _PROGRESS_NOISE = re.compile(r"^\s*[✻✶✳✢✽·*]\s*\w+…|esc to interrup
 # The CLI's own footer hints: the row must START with one (after its glyphs),
 # and only rows BELOW the empty composer may be footers (review 7).
 _FOOTER_ROW = re.compile(
-    r"^\s*[⏵⏸⧉]*\s*(?:\? for shortcuts|accept edits on|auto-accept edits on|"
+    r"^\s*[⏵⏸⧉]*\s*(?:\? for shortcuts|shift\+tab to cycle|accept edits on|auto-accept edits on|"
     r"bypass permissions on|plan mode on|\d{1,3}% context left|"
     r"context left until auto-compact: \d{1,3}%)(?:\s*\(shift\+tab to cycle\))?"
     r"(?:\s*·\s*(?:\? for shortcuts|shift\+tab to cycle|\d{1,3}% context left))*\s*$",

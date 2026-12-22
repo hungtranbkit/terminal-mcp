@@ -1198,3 +1198,11 @@ def test_r7_inline_timings_in_real_output_are_progress():
     import terminal_mcp.direct_task as D
     assert not D._PROGRESS_NOISE.search("Processed 120 tokens (3s · 40/s)")
     assert D._PROGRESS_NOISE.search("✻ Working… (12s · esc to interrupt)")
+
+
+
+def test_r8_standalone_cycle_hint_below_the_composer_is_a_footer():
+    import terminal_mcp.direct_task as D
+    assert D._FOOTER_ROW.match("shift+tab to cycle")
+    assert D._FOOTER_ROW.match("  ⏵⏵ accept edits on (shift+tab to cycle)")
+    assert not D._FOOTER_ROW.match("FAILED: shift+tab to cycle")
