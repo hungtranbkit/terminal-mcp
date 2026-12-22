@@ -581,14 +581,33 @@ class DirectTaskStore:
         return [self._row(row) for row in rows]
 
     def claim_dispatch(self, task_id: str, expected_dispatches: int, expected_receipt: str | None,
-                       expected_state: str | None = None, **fields: Any) -> dict[str, Any] | None:
+                       expected_state: str | None = None,
+                       refusal_gate: tuple[str, int, float] | None = None,
+                       **fields: Any) -> dict[str, Any] | None:
         """Compare-and-swap the pre-send INPUT_SENT write. Returns None when
         another writer (a second process on the same store) already moved the
-        task, so exactly one process ever sends a given dispatch."""
+        task, so exactly one process ever sends a given dispatch.
+
+        ``refusal_gate`` (meta key, expected refusal count, now): inside the
+        same transaction, refuse the claim when another supervisor recorded
+        a guard refusal since this one decided, or the back-off is still
+        running (review 17)."""
         fields["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in fields)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if refusal_gate is not None:
+                meta_key, expected_n, now = refusal_gate
+                row = connection.execute("SELECT value FROM direct_task_meta WHERE key = ?",
+                                         (meta_key,)).fetchone()
+                try:
+                    gate = json.loads(row["value"]) if row is not None and row["value"] else {}
+                except ValueError:
+                    gate = {}
+                gate = gate if isinstance(gate, dict) else {}
+                if (int(gate.get("n") or 0) != expected_n
+                        or now < float(gate.get("next_at") or 0)):
+                    return None
             cursor = connection.execute(
                 f"UPDATE direct_tasks SET {assignments} WHERE task_id = ? AND completed_at IS NULL "
                 "AND dispatches = ? AND receipt IS ? AND receipt IS NOT 'INPUT_SENT'"
@@ -597,6 +616,28 @@ class DirectTaskStore:
                  *((expected_state,) if expected_state is not None else ())))
             if cursor.rowcount != 1:
                 return None
+            return self._row(connection.execute(
+                "SELECT * FROM direct_tasks WHERE task_id = ?", (task_id,)).fetchone())
+
+    def restore_refused_claim(self, task_id: str, claimed_key: str, meta_key: str,
+                              meta_value: str, /, **fields: Any) -> dict[str, Any] | None:
+        """Atomically undo THIS process's INPUT_SENT claim after the node
+        guard refused (nothing typed) and record the refusal: no crash can
+        leave one without the other (review 17). None when the row is no
+        longer this claim."""
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                f"UPDATE direct_tasks SET {assignments} WHERE task_id = ? AND completed_at IS NULL "
+                "AND receipt = 'INPUT_SENT' AND dispatch_key = ?",
+                (*fields.values(), task_id, claimed_key))
+            if cursor.rowcount != 1:
+                return None
+            connection.execute("INSERT INTO direct_task_meta (key, value) VALUES (?, ?) "
+                               "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                               (meta_key, meta_value))
             return self._row(connection.execute(
                 "SELECT * FROM direct_tasks WHERE task_id = ?", (task_id,)).fetchone())
 
@@ -1415,6 +1456,7 @@ class DirectTaskSupervisor:
         # the result, the task is verified by observation, never re-typed.
         task = self.store.claim_dispatch(
             task["task_id"], task["dispatches"], task.get("receipt"), expected_state,
+            refusal_gate=(_REFUSALS_META + task_id, refusals, now),
             receipt=RECEIPT_INPUT_SENT, dispatch_key=key, dispatch_needle=needle,
             pending_advance=json.dumps(advance), input_sent_at=now, submit_confirmed_at=None,
             accepted_at=None,
@@ -1461,30 +1503,30 @@ class DirectTaskSupervisor:
                 # same CAS claim and the same atomic guard. Bounded.
                 refusals = int(self._refusals(task["task_id"]).get("n") or 0) + 1
                 backoff = min(GUARD_BACKOFF_SECONDS * 2 ** (refusals - 1), GUARD_BACKOFF_MAX_SECONDS)
-                self.store.set_meta(_REFUSALS_META + task["task_id"],
-                                    json.dumps({"n": refusals, "next_at": now + backoff}))
+                gate = json.dumps({"n": refusals, "next_at": now + backoff})
                 # Nothing was typed: put back EVERYTHING the claim overwrote
                 # (acceptance, receipt, needle, state), so a marker from the
                 # previous turn is still honoured and a waiting episode stays
-                # open with its pending resume.
-                restore = dict(prior or {})
-                restore = {k: v for k, v in restore.items() if k != "state"}
+                # open with its pending resume -- in ONE transaction with the
+                # refusal record.
+                restore = {k: v for k, v in (prior or {}).items() if k != "state"}
                 prior_state = (prior or {}).get("state") or "RUNNING"
-                if prior_state in ("DISPATCHING",):
+                if prior_state == "DISPATCHING":
                     prior_state = "RUNNING"
                 if refusals >= MAX_GUARD_REFUSALS:
-                    return self.store.update(
-                        task["task_id"], **restore, state="BLOCKED", completed_at=now,
-                        pending_advance=None, idle_since=None,
-                        reason=_clip(f"IDLE_GUARD_REFUSED {refusals}x on continuations: the target "
-                                     f"never became truly idle; nothing was typed: {reason}"))
-                if prior_state not in ("WAITING_DEPENDENCY", "RECOVERING"):
-                    restore["wait_reason"] = "TARGET_NOT_IDLE"
-                return self.store.update(
-                    task["task_id"], **restore, state=prior_state, pending_advance=None,
-                    idle_since=None,
-                    reason=_clip(f"send held: node guard says not idle ({refusals}/"
-                                 f"{MAX_GUARD_REFUSALS}); nothing was typed"))
+                    fields = {**restore, "state": "BLOCKED", "completed_at": now,
+                              "reason": _clip(f"IDLE_GUARD_REFUSED {refusals}x on continuations: the "
+                                              f"target never became truly idle; nothing was typed: {reason}")}
+                else:
+                    if prior_state not in ("WAITING_DEPENDENCY", "RECOVERING"):
+                        restore["wait_reason"] = "TARGET_NOT_IDLE"
+                    fields = {**restore, "state": prior_state,
+                              "reason": _clip(f"send held: node guard says not idle ({refusals}/"
+                                              f"{MAX_GUARD_REFUSALS}); nothing was typed")}
+                restored = self.store.restore_refused_claim(
+                    task["task_id"], task.get("dispatch_key") or "", _REFUSALS_META + task["task_id"],
+                    gate, **fields, pending_advance=None, idle_since=None)
+                return restored if restored is not None else self.store.get(task["task_id"])
             # First dispatch: terminal -- a later automatic send would bypass
             # the caller's "only if idle now" intent (issue #118). Never resent.
             return self.store.update(

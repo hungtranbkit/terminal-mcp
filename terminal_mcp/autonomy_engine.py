@@ -577,6 +577,11 @@ class AutonomyEngine:
         """A pending resume whose needle is the task's current dispatch was
         claimed (and sent) before a crash cut after_resume short: settle it,
         so it is never sent again (review 2, P1)."""
+        if task.get("receipt") == "INPUT_SENT":
+            # A claim whose send is still in flight (possibly in another
+            # supervisor) is no evidence yet: a guard refusal restores the
+            # wait and the pending resume must survive it (review 17).
+            return
         for episode in self.store.open_episodes(task["task_id"]):
             pending = self._dep(episode).get("pending_resume")
             if pending and task.get("dispatch_needle") == pending["needle"]:

@@ -276,3 +276,58 @@ def test_usage_limit_notice_wins_over_live_workers(tmp_path):
     task = sup.store.get(tid)
     assert task["state"] == "BLOCKED" and "AGENT_USAGE_LIMIT" in task["reason"], task
     assert len(pane.sent) == 1 and pane.enters == 0
+
+
+# --- independent review 17 regressions ----------------------------------------
+
+def test_claim_rejects_a_stale_refusal_count_or_a_running_backoff(tmp_path):
+    sup, pane, clock, tid = world(tmp_path)
+    first_turn(sup, pane, clock)
+    gate = {"refuse": True}
+    sup._send_guarded = refusing(pane, gate)
+    _run(sup, clock, 6)
+    task = sup.store.get(tid)
+    meta = "guard_refusals:" + tid
+    assert sup._refusals(tid)["n"] == 1
+    # a second supervisor that decided before the refusal (n=0) cannot claim
+    assert sup.store.claim_dispatch(tid, task["dispatches"], task["receipt"], None,
+                                    refusal_gate=(meta, 0, clock.now + 10_000),
+                                    receipt="INPUT_SENT") is None
+    # one that read n=1 cannot claim while the back-off runs
+    assert sup.store.claim_dispatch(tid, task["dispatches"], task["receipt"], None,
+                                    refusal_gate=(meta, 1, clock.now),
+                                    receipt="INPUT_SENT") is None
+    assert sup.store.get(tid)["receipt"] == task["receipt"]
+
+
+def test_a_second_supervisor_cannot_skip_the_backoff(tmp_path):
+    sup, pane, clock, tid = world(tmp_path)
+    first_turn(sup, pane, clock)
+    gate = {"refuse": True}
+    sup._send_guarded = refusing(pane, gate)
+    other = DirectTaskSupervisor(sup.store, send=pane.send, send_guarded=refusing(pane, gate),
+                                 status=pane.status, tail=pane.tail, clock=clock, settle_seconds=5)
+    _run(sup, clock, 6)
+    calls = len(pane.guard_calls)
+    gate["refuse"] = False
+    for _ in range(3):                               # well inside the 30 s back-off
+        clock.now += 3
+        other.tick()
+    assert len(pane.guard_calls) == calls and len(pane.sent) == 1
+
+
+def test_restore_only_undoes_this_claim(tmp_path):
+    sup, pane, clock, tid = world(tmp_path)
+    first_turn(sup, pane, clock)
+    assert sup.store.restore_refused_claim(tid, "direct-task:not-this-claim", "guard_refusals:" + tid,
+                                           '{"n": 5}', state="BLOCKED") is None
+    assert sup.store.get(tid)["state"] != "BLOCKED" and not sup._refusals(tid)
+
+
+def test_in_flight_resume_claim_is_not_settled_by_a_sweep(tmp_path):
+    from tests.test_autonomy_vnext import World
+    w = World(tmp_path)
+    calls = []
+    w.engine._settle_resume = lambda task, episode: calls.append(task["task_id"])
+    w.engine._sweep_claimed({"task_id": "dt_x", "receipt": "INPUT_SENT", "dispatch_needle": "n"})
+    assert calls == []
