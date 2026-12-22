@@ -103,7 +103,9 @@ def validate_project_directory(requested: str | os.PathLike[str], *,
     repo_root = Path(top_text).resolve()
     common_dir = Path(common_text)
     if not common_dir.is_absolute():
-        common_dir = (repo_root / common_dir).resolve()
+        # git prints a relative common dir relative to the cwd it ran in
+        # (``../.git`` from a subdirectory), not to the toplevel.
+        common_dir = (path / common_dir).resolve()
     else:
         common_dir = common_dir.resolve()
     # A normal non-bare repository stores its shared common dir in `<root>/.git`.

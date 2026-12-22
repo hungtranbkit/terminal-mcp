@@ -208,6 +208,28 @@ class SessionLifecycleService:
     def create(self, name: str, agent_type: str, cwd: str | None, *,
               show_on_desktop: bool = False, extra_args: tuple[str, ...] = (),
               prepared_fleet=None) -> dict[str, Any]:
+        """Workspace-trust READY preflight (opt-in, TERMINAL_MCP_WORKSPACE_TRUST=1),
+        then the launch. Runs on the node that spawns the agent, so a new
+        session, a resume (same create path with --resume), a worktree cwd
+        and a node transfer (create on the destination) all get it. The
+        receipt is attached as `workspace_trust`; it never blocks a launch
+        by itself -- an undesignated path keeps the ordinary behaviour."""
+        trust = None
+        if agent_type in ("claude", "codex") and prepared_fleet is None:
+            from . import workspace_trust
+            if workspace_trust.enabled():
+                resolved, error = resolve_cwd(cwd, self.config)
+                if error is None and resolved is not None:
+                    trust = workspace_trust.preflight(agent_type, resolved, self.config)
+        result = self._create(name, agent_type, cwd, show_on_desktop=show_on_desktop,
+                              extra_args=extra_args, prepared_fleet=prepared_fleet)
+        if trust is not None and isinstance(result, dict):
+            result = {**result, "workspace_trust": trust}
+        return result
+
+    def _create(self, name: str, agent_type: str, cwd: str | None, *,
+                show_on_desktop: bool = False, extra_args: tuple[str, ...] = (),
+                prepared_fleet=None) -> dict[str, Any]:
         """Create one new detached session, then poll (bounded by
         config.session_lifecycle.create_ready_timeout_seconds) for
         evidence the launched process actually started. Returns a receipt
