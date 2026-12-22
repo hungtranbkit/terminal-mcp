@@ -328,6 +328,10 @@ def test_in_flight_resume_claim_is_not_settled_by_a_sweep(tmp_path):
     from tests.test_autonomy_vnext import World
     w = World(tmp_path)
     calls = []
-    w.engine._settle_resume = lambda task, episode: calls.append(task["task_id"])
+    w.engine._settle_resume = lambda task, episode: calls.append(task["receipt"])
+    w.engine.store.open_episodes = lambda task_id: [{"episode_id": "ep1"}]
+    w.engine._dep = lambda episode: {"pending_resume": {"needle": "n", "text": "t", "why": "w"}}
     w.engine._sweep_claimed({"task_id": "dt_x", "receipt": "INPUT_SENT", "dispatch_needle": "n"})
-    assert calls == []
+    assert calls == []                               # claim in flight: not evidence
+    w.engine._sweep_claimed({"task_id": "dt_x", "receipt": "DISPATCH_UNCERTAIN", "dispatch_needle": "n"})
+    assert calls == ["DISPATCH_UNCERTAIN"]           # crash-recovered claim still settles (review 2)
