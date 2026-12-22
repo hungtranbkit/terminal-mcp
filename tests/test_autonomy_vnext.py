@@ -1099,3 +1099,81 @@ def test_r5_terminal_cas_has_exactly_one_winner(tmp_path):
     assert store.finish_if_active(tid, state="BLOCKED", completed_at=5.0) is True
     assert store.finish_if_active(tid, state="DONE", completed_at=6.0) is False
     assert store.get(tid)["state"] == "BLOCKED"
+
+
+# -- independent review 6 (Codex, be632db) regressions -------------------------------
+
+def test_r6_whitespace_variant_of_the_marker_in_the_prompt_is_excluded(tmp_path):
+    w = World(tmp_path, pane=StuckRunningPane())
+    w.pane.script = lambda n, text: "working"
+    tid = w.sup.start("hp-linux/work", steps=["finish then print TMCP-DONE: {TMCP_TASK_ID}"],
+                      mode="agent", autonomy=True)["task"]["task_id"]
+    _accept(w, tid)
+    w.pane.output.append(f"TMCP-DONE: {tid}")
+    w.pane.stuck = True
+    w.run_for(10 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+
+
+@pytest.mark.parametrize("rows", [["> npm test", "FAILED tests/test_build.py"], ["› git push"],
+                                  ["❯ "]])        # + the live composer = two composers
+def test_r6_tool_rows_never_pass_as_the_composer(tmp_path, rows):
+    w, tid = _stuck_world(tmp_path)
+    w.pane.output.extend(rows)
+    w.run_for(10 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+
+
+def test_r6_footer_hints_under_an_empty_composer_are_allowed(tmp_path):
+    w, tid = _stuck_world(tmp_path)
+    # the fake pane's tail adds the live empty composer row itself
+    w.pane.output.extend(["", "╭──────────╮", "╰──────────╯", "  ? for shortcuts · shift+tab to cycle"])
+    w.run_for(5 * 60, step=30)
+    assert w.task(tid)["state"] == "BLOCKED"
+
+
+def test_r6_flapping_marker_still_reaches_attention(tmp_path):
+    w, tid = _stuck_world(tmp_path)
+    spinner = "✻ Working… (12s · esc to interrupt)"
+    for i in range(140):                                    # 35 min, alternating every 15 s
+        if i % 2:
+            w.pane.output.append(spinner)
+        elif w.pane.output[-1] == spinner:
+            w.pane.output.pop()
+        w.clock.now += 15
+        w.sup.tick()
+        if w.task(tid)["completed_at"]:
+            break
+    t = w.task(tid)
+    assert t["state"] == "RUNNING" and t["wait_reason"] == "MARKER_UNCONFIRMED", t
+
+
+def test_r6_token_counters_are_progress_not_noise(tmp_path):
+    w, tid, dep = _regression_world(tmp_path, marker_extra=" stall=10")
+    w.other.frozen = True
+    counter = {"n": 0}
+    real_status = w.other.status
+
+    def counting(target):
+        counter["n"] += 1
+        w.other.output[-1:] = [f"Processed {counter['n'] * 100} tokens"]
+        return real_status(target)
+    w.other.status = counting
+    w.sup._status = (lambda m, a: (lambda t, *x: (a if t.endswith("regress") else m)(t, *x)))(w.pane.status, counting)
+    w.run_for(30 * 60, step=60)
+    assert not [x for x, _ in w.pane.sent if ", resume " in x]
+
+
+def test_r6_stale_receipt_once_per_dispatch_across_ok_observations(tmp_path):
+    w, tid = _stuck_world(tmp_path)
+    marker = w.pane.output.pop()
+    stale = f"TMCP-BLOCKED:{tid} stale"
+    w.pane.output.insert(0, stale)
+    for i in range(6):
+        if i % 2:
+            w.pane.output.append(marker)
+        elif w.pane.output[-1] == marker:
+            w.pane.output.pop()
+        w.clock.now += 5
+        w.sup.tick()
+    assert sum(r["decision"] == "STALE" for r in w.astore.receipts(tid)) <= 1

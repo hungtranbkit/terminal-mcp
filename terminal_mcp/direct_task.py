@@ -115,7 +115,11 @@ MARKER_STABLE_SECONDS = 60.0          # pane RUNNING only by tmux activity age
 MARKER_STABLE_SECONDS_STRONG = 300.0  # the CLI's own busy signal
 MARKER_ATTENTION_SECONDS = 1_800.0    # unconfirmable marker -> surfaced, never silent
 MARKER_RECONCILE_TAIL_LINES = 400     # long output must not evict the dispatch echo
-_PROGRESS_NOISE = re.compile(r"esc to interrupt|\(\d+[smh]|\b\d+s\b|tokens|[✻✶✳✢·●⏺]\s*\w+…")
+# Spinner/timer rows only: real progress ("Processed 120 tokens", "[ 42%]")
+# must still count (independent review 6).
+_PROGRESS_NOISE = re.compile(r"esc to interrupt|^\s*[✻✶✳✢✽·*]\s*\w+…|\(\d+[smh]\s*·")
+_FOOTER_ROW = re.compile(r"\? for shortcuts|accept edits|bypass permissions|context left|"
+                         r"auto-compact|shift\+tab|ctrl\+[a-z]")
 _BOX_ROW = re.compile(r"^\s*[╭╰╮╯─━═┌└┐┘│┃║ ]+$")
 LOOP_INTERVAL_SECONDS = 3.0
 TASK_ID_PLACEHOLDER = "{TMCP_TASK_ID}"
@@ -1608,29 +1612,34 @@ class DirectTaskSupervisor:
         key = _MARKER_META + task["task_id"]
         verdict, evidence = self._marker_evidence(task)
         seen = json.loads(self.store.get_meta(key) or "{}")
+        # Persistent across observations: the attention clock (any marker on
+        # screen that is not yet reconciled) and the per-dispatch stale
+        # receipt. Only the stability evidence (fp/first/count) resets.
+        if verdict == "NONE":
+            seen.pop("attention_since", None)
+        elif verdict in ("OK", "UNCONFIRMED"):
+            seen.setdefault("attention_since", now)
         if verdict != "OK":
+            seen.pop("fp", None); seen.pop("first", None); seen.pop("count", None)
             if verdict == "STALE":
                 event = f"stale:{task['dispatches']}"
                 if seen.get("stale_receipt") != event:
                     self._autonomy_receipt(task, "marker_rejected", "STALE",
                                            {"why": "marker precedes the current dispatch echo"})
-                    seen = {"stale_receipt": event}
-                    self.store.set_meta(key, json.dumps(seen))
-            elif verdict == "UNCONFIRMED":
-                first = float(seen.get("unconfirmed_since") or now)
-                seen = {"unconfirmed_since": first, "stale_receipt": seen.get("stale_receipt")}
-                self.store.set_meta(key, json.dumps(seen))
-                if now - first >= MARKER_ATTENTION_SECONDS and task.get("wait_reason") != "MARKER_UNCONFIRMED":
-                    return self.store.update(
-                        task["task_id"], **base, wait_reason="MARKER_UNCONFIRMED",
-                        reason=_clip("a completion marker is on screen but cannot be confirmed "
-                                     "(output or a busy signal follows it); inspect the target"))
-            elif seen.get("fp"):
-                self.store.set_meta(key, json.dumps({"stale_receipt": seen.get("stale_receipt")}))
+                    seen["stale_receipt"] = event
+            self.store.set_meta(key, json.dumps(seen))
+            if (verdict == "UNCONFIRMED"
+                    and now - float(seen["attention_since"]) >= MARKER_ATTENTION_SECONDS
+                    and task.get("wait_reason") != "MARKER_UNCONFIRMED"):
+                return self.store.update(
+                    task["task_id"], **base, wait_reason="MARKER_UNCONFIRMED",
+                    reason=_clip("a completion marker is on screen but cannot be confirmed "
+                                 "(output or a busy signal follows it); inspect the target"))
             return None
         outcome, detail, fp = evidence
         if seen.get("fp") != fp:
-            self.store.set_meta(key, json.dumps({"fp": fp, "first": now, "count": 1}))
+            seen.update(fp=fp, first=now, count=1)
+            self.store.set_meta(key, json.dumps(seen))
             return None
         seen["count"] = int(seen.get("count") or 0) + 1
         self.store.set_meta(key, json.dumps(seen))
@@ -1674,7 +1683,8 @@ class DirectTaskSupervisor:
         if marker is None:
             return "NONE", None
         sent_texts = list(task.get("steps") or []) + [task.get("continue_text") or ""]
-        if any(f"TMCP-{marker[0]}:{task['task_id']}" in _collapse(x) for x in sent_texts):
+        in_prompt = re.compile(r"TMCP-(?:DONE|BLOCKED)\s*:\s*" + re.escape(task["task_id"]))
+        if any(in_prompt.search(_collapse(x)) for x in sent_texts):
             # The dispatched text itself contains this marker: a wrapped echo
             # row could look like one. Only the IDLE path may decide then.
             return "UNCONFIRMED", None
@@ -1684,10 +1694,18 @@ class DirectTaskSupervisor:
         below = lines[at + 1:]
         detail = _collapse(lines[at][anchored.match(lines[at]).end():]).strip("*`:-–— ")
         marker = (marker[0], detail)
-        region = _composer_region(below) or []
-        transcript = below[:len(below) - len(region)] if region else below
-        if any(row.strip() and not _BOX_ROW.match(row) for row in transcript):
-            return "UNCONFIRMED", None   # tool output, prose or a spinner follows it
+        # Below the marker: blank rows, box borders, at most ONE composer row
+        # that is EMPTY (a "> npm test" row is tool output or a draft, not a
+        # composer), and the CLI's own footer hints. Anything else -> not final.
+        composers = 0
+        for row in below:
+            if not row.strip() or _BOX_ROW.match(row) or _FOOTER_ROW.search(row):
+                continue
+            m = _COMPOSER_MARKER.match(row)
+            if m and not row[m.end():].strip(" │┃║") and composers == 0:
+                composers += 1
+                continue
+            return "UNCONFIRMED", None   # tool output, prose, a draft or a spinner follows it
         fp = hashlib.sha256("\n".join([marker[0], marker[1], str(at - echo)]).encode()).hexdigest()[:16]
         return "OK", (marker[0], marker[1], fp)
 
