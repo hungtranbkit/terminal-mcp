@@ -58,6 +58,9 @@ _log = logging.getLogger(__name__)
 #: Not finished. DISPATCHING = persisted and (being) sent, but no independent
 #: observation yet proves the agent received it; RUNNING only after one does.
 ACTIVE_STATES = ("DISPATCHING", "EXECUTION_ACCEPTED", "RUNNING", "WAITING_INPUT", "STUCK_COMPOSER",
+                 # Autonomy VNext (opt-in tasks only): non-terminal waits that
+                 # need no human. True owner blockers stay terminal BLOCKED.
+                 "RECOVERING", "WAITING_DEPENDENCY",
                  "DISPATCH_UNCERTAIN")
 TERMINAL_STATES = ("DONE", "BLOCKED", "CANCELLED", "FAILED")
 #: Dispatch receipt ladder (issue #52). Each rung is separate evidence;
@@ -582,6 +585,12 @@ _NEXT_ACTIONS = {
     "DISPATCH_UNCERTAIN": ("no independent evidence the agent received the prompt. Inspect the "
                            "target; if it really was not received, supervise_cancel and "
                            "supervise again with a NEW idempotency_key. Do not resend blindly."),
+    "RECOVERING": ("none -- an infra condition (node, SSH, disk, registry) is being cleared "
+                   "within the task's recovery scope and budget; nothing is resent. Read "
+                   "`autonomy.episodes` for attempts; supervise_cancel to stop."),
+    "WAITING_DEPENDENCY": ("none -- the task waits for a usage reset, CI, another task or a Muse "
+                           "job; the server polls and resumes the agent once. No prompts are sent "
+                           "meanwhile. supervise_cancel to stop."),
     "DONE": "none -- explicitly completed",
     "BLOCKED": "read `reason`; a human decision is needed",
     "CANCELLED": "none",
@@ -709,6 +718,9 @@ def classify_recovery(task: dict[str, Any], readmission: str | None = None) -> d
         return {"class": RECOVERY_ADMIN_BLOCKED, "action": "OWNER_DECISION", "replay_allowed": False,
                 "admin": _admin("bounded Enter-only recovery exhausted; prompt still unsent",
                                 target, "press Enter in the session, or supervise_cancel")}
+    if state in ("RECOVERING", "WAITING_DEPENDENCY"):
+        return {"class": RECOVERY_AI_RESOLVABLE, "action": "AUTONOMY_POLICY", "replay_allowed": False,
+                "admin": None, "wait_reason": task.get("wait_reason")}
     if state == "FAILED":  # nothing sent (uncertain handled above)
         return {"class": RECOVERY_AI_RESOLVABLE, "action": "READMIT", "replay_allowed": True,
                 "admin": None, "readmission": readmission or "NOT_ATTEMPTED"}
@@ -746,7 +758,8 @@ class DirectTaskSupervisor:
                  clock: Callable[[], float] = _now,
                  settle_seconds: float = DEFAULT_SETTLE_SECONDS,
                  accept_wait_seconds: float = 0.0,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 autonomy: Any = None) -> None:
         self.store = store
         self._send = send
         self._status = status
@@ -761,6 +774,9 @@ class DirectTaskSupervisor:
         self.accept_wait_seconds = float(accept_wait_seconds)
         self._sleep = sleep
         self._lock = threading.Lock()
+        #: autonomy_engine.AutonomyEngine, or None (the default): no task can
+        #: enroll and every task takes the pre-VNext path.
+        self.autonomy = autonomy
 
     # -- public API ----------------------------------------------------------
 
@@ -768,7 +784,20 @@ class DirectTaskSupervisor:
               max_continuations: int | None = None, continue_text: str | None = None,
               mode: str = "auto", idempotency_key: str | None = None,
               require_idle: bool = False,
-              expect_agent: str | None = None) -> dict[str, Any]:
+              expect_agent: str | None = None,
+              autonomy: bool | list[str] | None = None,
+              autonomy_by: str = "caller") -> dict[str, Any]:
+        if autonomy:
+            if self.autonomy is None:
+                return {"status": "FAILED", "error": "AUTONOMY_NOT_ENABLED",
+                        "next_action": "this controller has no autonomy engine wired; start "
+                                       "without autonomy, or use a controller past its rollout gate"}
+            from .autonomy import RecoveryScope, ScopeError
+            try:  # validate BEFORE persisting: a bad scope creates nothing
+                RecoveryScope.create(None if autonomy is True else autonomy, now=self.clock(),
+                                     granted_by=autonomy_by or "caller")
+            except ScopeError as exc:
+                return {"status": "FAILED", "error": "INVALID_AUTONOMY_SCOPE", "detail": str(exc)}
         items = [item for item in ([text] if text else []) + list(steps or [])]
         if not items:
             return {"status": "FAILED", "error": "TEXT_OR_STEPS_REQUIRED"}
@@ -827,6 +856,10 @@ class DirectTaskSupervisor:
             status = "BLOCKED" if (task["state"] == "DISPATCH_UNCERTAIN"
                                     or task.get("receipt") == RECEIPT_UNCERTAIN) else "OK"
             return {"status": status, "deduplicated": True, "task": self._view(task)}
+        if autonomy:
+            # Enrolled before the first tick, so every hook sees the scope.
+            self.autonomy.enroll(task_id, None if autonomy is True else list(autonomy),
+                                 granted_by=autonomy_by or "caller", meta_claim=self.store.claim_meta)
         with self._lock:
             task = self._tick_task(task)
         task = self._await_acceptance(task)
@@ -894,12 +927,46 @@ class DirectTaskSupervisor:
                 _log.exception("direct task tick failed for %s", task.get("task_id"))
                 continue
             counts[task["state"]] = counts.get(task["state"], 0) + 1
+            try:  # event-driven: a finished task wakes its dependents now
+                self._wake_dependents(task)
+            except Exception:  # noqa: BLE001
+                _log.exception("dependency wake failed for %s", task.get("task_id"))
             if task["state"] == "FAILED":
                 try:  # outside the lock: re-admission persists through start()
                     self.readmit(task)
                 except Exception:  # noqa: BLE001
                     _log.exception("direct task re-admission failed for %s", task.get("task_id"))
         return counts
+
+    def _autonomy_on(self, task: dict[str, Any]) -> bool:
+        return self.autonomy is not None and self.autonomy.enrolled(task, self.store.get_meta)
+
+    def notify_event(self, event_id: str, ref: str) -> list[str]:
+        """External event (CI finished, Muse job done): wake tasks waiting on
+        ``ref`` now instead of at their next poll. Duplicate ids are no-ops."""
+        if self.autonomy is None or not self.autonomy.store.accept_event(event_id, "external", ref):
+            return []
+        woken = []
+        for task in self.store.active():
+            if task["state"] == "WAITING_DEPENDENCY" and ref and ref in str(task.get("wait_reason") or ""):
+                self.store.update(task["task_id"], next_observe_at=None)
+                with self._lock:
+                    self._tick_task(task)
+                woken.append(task["task_id"])
+        return woken
+
+    def _wake_dependents(self, task: dict[str, Any]) -> None:
+        if self.autonomy is None or task.get("completed_at") is None:
+            return
+        waiting = [t for t in self.store.active() if t["state"] == "WAITING_DEPENDENCY"]
+        if not waiting:
+            return
+        for task_id in self.autonomy.dependents(task["task_id"], waiting):
+            self.store.update(task_id, next_observe_at=None)
+            dependent = self.store.get(task_id)
+            if dependent is not None:
+                with self._lock:
+                    self._tick_task(dependent)
 
     def _record_context(self, task: dict[str, Any], observed: dict[str, Any]) -> None:
         """Pin the original target's execution context at first observation.
@@ -1048,6 +1115,15 @@ class DirectTaskSupervisor:
     # -- internals -------------------------------------------------------------
 
     def _view(self, task: dict[str, Any]) -> dict[str, Any]:
+        view = self._view_base(task)
+        if self._autonomy_on(task):
+            try:
+                view["autonomy"] = self.autonomy.view(task)
+            except Exception:  # noqa: BLE001 -- a view must never fail the status read
+                view["autonomy"] = {"error": "AUTONOMY_VIEW_UNAVAILABLE"}
+        return view
+
+    def _view_base(self, task: dict[str, Any]) -> dict[str, Any]:
         state = task["state"]
         next_action = _NEXT_ACTIONS.get(state, "inspect")
         recovery = self._recovery_view(task)
@@ -1151,6 +1227,10 @@ class DirectTaskSupervisor:
                 return {"status": "OK", "already_finished": True, "task": self._view(task)}
             task = self.store.update(task_id, state=state, reason=_clip(reason),
                                      completed_at=self.clock())
+        try:  # outside the lock: a dependent's tick takes it itself
+            self._wake_dependents(task)
+        except Exception:  # noqa: BLE001
+            _log.exception("dependency wake failed for %s", task_id)
         return {"status": "OK", "task": self._view(task)}
 
     def _await_acceptance(self, task: dict[str, Any]) -> dict[str, Any]:
@@ -1219,10 +1299,19 @@ class DirectTaskSupervisor:
             "reason": ("all steps dispatched; awaiting explicit completion (a TMCP-DONE marker "
                        "line or supervise_complete)")}
 
-    def _dispatch(self, task: dict[str, Any], now: float) -> dict[str, Any]:
-        """Send the next step or continuation; stop at an explicit limit."""
+    def _dispatch(self, task: dict[str, Any], now: float,
+                  override: tuple[str, str] | None = None) -> dict[str, Any]:
+        """Send the next step or continuation; stop at an explicit limit.
+
+        ``override`` is an autonomy resume (text, needle): one bounded send
+        that does not spend the continuation budget (its own episode budget
+        bounds it), through the same CAS claim and guarded sender.
+        """
         task_id = task["task_id"]
-        text, advance, terminal = self._next_text(task, now)
+        if override is not None:
+            text, advance, terminal = override[0], {}, None
+        else:
+            text, advance, terminal = self._next_text(task, now)
         if terminal is not None:
             return self.store.update(task["task_id"], **terminal)
         key = f"direct-task:{task['task_id']}:{task['dispatches'] + 1}:{task['send_failures']}"
@@ -1233,7 +1322,7 @@ class DirectTaskSupervisor:
             return self.store.update(
                 task["task_id"], state="BLOCKED", completed_at=now, receipt=RECEIPT_NOT_SENT,
                 reason="IDLE_GUARD_UNAVAILABLE: no idle-guarded sender is wired; nothing was sent")
-        needle = self._needle(task, text, advance)
+        needle = override[1] if override is not None else self._needle(task, text, advance)
         # Persist the intent BEFORE the send: after a crash between here and
         # the result, the task is verified by observation, never re-typed.
         task = self.store.claim_dispatch(
@@ -1337,6 +1426,12 @@ class DirectTaskSupervisor:
             return self.store.update(task["task_id"], **fields)
         since = task.get("unreachable_since") or now
         fields["unreachable_since"] = since
+        if self._autonomy_on(task):
+            # Bounded by the episode budget (time, attempts, no-progress) and
+            # the per-node circuit breaker instead of the fixed 30-minute FAIL.
+            decision = self.autonomy.on_unreachable(task, observed, hop, fields)
+            if decision is not None:
+                return self.store.update(task["task_id"], **decision)
         if now - since >= NODE_UNREACHABLE_FAIL_SECONDS and failures >= MAX_OBSERVE_FAILURES:
             return self.store.update(task["task_id"], **fields, state="FAILED", completed_at=now)
         return self.store.update(task["task_id"], **fields)
@@ -1358,6 +1453,16 @@ class DirectTaskSupervisor:
                 "next_observe_at": None}
         if task.get("last_error_hop"):
             base.update(last_error=None, last_error_hop=None)
+        if task["state"] in ("RECOVERING", "WAITING_DEPENDENCY") and self._autonomy_on(task):
+            if (task["state"] == "RECOVERING"
+                    and not str(task.get("wait_reason") or "").endswith(":DISK_LOW")):
+                prior = self.autonomy.on_observable(task, observed)
+                if prior is None:
+                    return self.store.update(task["task_id"], **base)
+                task = self.store.update(task["task_id"], **base, state=prior, wait_reason=None,
+                                         reason=None)
+            else:
+                return self._tick_waiting(task, base, turn_state, observed, now)
         if task["mode"] == "auto":
             agent = agent_of(observed)
             if agent is None:
@@ -1429,6 +1534,32 @@ class DirectTaskSupervisor:
             return self._verify_acceptance(task, base, turn_state, observed, output, now)
         return self._supervise_running(task, base, turn_state, observed, now)
 
+    def _tick_waiting(self, task, base, turn_state, observed, now):
+        """A RECOVERING(disk) or WAITING_DEPENDENCY task: the engine decides."""
+        if observed.get("input_required"):
+            turn_state = "WAITING_INPUT"
+
+        def disk_reason():
+            if self._admit_first_dispatch is None:
+                return None
+            try:
+                return self._admit_first_dispatch(task["target"], observed)
+            except Exception:  # noqa: BLE001 -- unknown capacity never clears
+                return "capacity admission unavailable"
+
+        decision = self.autonomy.on_waiting(task, turn_state=turn_state, disk_reason=disk_reason)
+        if "terminal" in decision:
+            return self.store.update(task["task_id"], **{**base, **decision["terminal"]})
+        if "hold" in decision:
+            return self.store.update(task["task_id"], **{**base, **decision["hold"]})
+        if decision.get("resume_first_dispatch"):
+            # Capacity is back: the normal first-dispatch path (dialog checks,
+            # admission re-check) sends the original first step next tick.
+            return self.store.update(task["task_id"], **base, state="DISPATCHING", wait_reason=None,
+                                     reason=None)
+        task = self.store.update(task["task_id"], **base, state="RUNNING", wait_reason=None)
+        return self._dispatch(task, now, override=(decision["resume"], decision["needle"]))
+
     def _first_dispatch(self, task, base, turn_state, observed, output, now):
         bottom = "\n".join([line for line in (output or "").splitlines()
                              if line.strip()][-DIALOG_TAIL_LINES:])
@@ -1479,6 +1610,10 @@ class DirectTaskSupervisor:
                 disk_reason = self._admit_first_dispatch(task["target"], observed)
             except Exception:  # noqa: BLE001 -- unknown capacity never admits
                 disk_reason = "capacity admission unavailable"
+            if disk_reason is not None and self._autonomy_on(task):
+                decision = self.autonomy.on_admission_refused(task, disk_reason)
+                if decision is not None:
+                    return self.store.update(task["task_id"], **{**base, **decision, "idle_since": None})
             if disk_reason is not None:
                 return self.store.update(task["task_id"], **base, state="BLOCKED",
                                          completed_at=now,
@@ -1629,6 +1764,14 @@ class DirectTaskSupervisor:
         tail = self._tail(task["target"], MARKER_TAIL_LINES)
         notice = (usage_limit_notice(str(tail.get("output") or ""), task.get("dispatch_needle") or "")
                   if task["mode"] == "agent" and "error" not in tail else None)
+        if self._autonomy_on(task) and task["mode"] == "agent" and "error" not in tail:
+            if notice:
+                # Wait for the reset without sending anything, then resume once.
+                return self.store.update(task["task_id"], **self.autonomy.on_usage_limit(task, notice))
+            self.autonomy.on_turn_settled(task, notice_present=False)
+            waiting = self.autonomy.on_wait_marker(task, str(tail.get("output") or ""))
+            if waiting is not None:
+                return self.store.update(task["task_id"], **waiting)
         if notice:
             # Every further prompt would bounce off the same limit and burn
             # the continuation budget into a misleading FAILED; a human must
