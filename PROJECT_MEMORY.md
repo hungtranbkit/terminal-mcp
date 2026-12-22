@@ -5,7 +5,7 @@
 main = de8de18 (chỉ thêm docs sau 8926946). Bản đang chạy trên controller là 8926946. Kiểm toán hậu merge 2026-12-19 kết luận **HOLD**: nhận nhầm WAITING_INPUT khi agent chỉ viết về đăng nhập/hạn mức, và ngưỡng đĩa 20 GiB.
 
 PR mở, đều chưa merge và chưa triển khai:
-- [#209](https://github.com/hungtranbkit/terminal-mcp/pull/209) Autonomous Execution VNext (draft, head e436cf0).
+- [#209](https://github.com/hungtranbkit/terminal-mcp/pull/209) Autonomous Execution VNext: đã merge 2026-12-22 (merge 56d8391, head 1be0bfa), đã triển khai lên controller.
   - Bộ phân loại blocker tất định; RECOVERING/WAITING_DEPENDENCY tách khỏi blocker thật của owner.
   - Phục hồi có ngân sách, circuit breaker, fencing; Muse theo mẫu cố định; marker TMCP-WAITING.
   - **Tắt mặc định**: chỉ bật khi `TERMINAL_MCP_AUTONOMY=1`, qua một cổng rollout riêng.
@@ -50,3 +50,32 @@ Nối thêm vào lịch sử theo ngày. Tóm tắt phát hiện, căn cứ, quy
     - nếu không xác nhận được marker, sau 30 phút báo MARKER_UNCONFIRMED.
   - Codex review thêm 6 vòng trên phần bổ sung, tổng 10 vòng: 7 P1, 7 P2, 4 P3, đều đã sửa kèm test; vòng 7b1cfd7 cho "No findings".
   - Rủi ro còn lại (đã ghi chú): thay đổi xuất hiện rồi biến mất giữa hai lần lấy mẫu sẽ không được thấy.
+- 2026-12-22 · Deployment Fast Track (task dt_b6afe62f133f47bc), tái dùng PR #209:
+  - Fence ownership: 10 lỗi có sẵn là do fixture thiếu `node_id` (68a2a99); 39/39 đạt, mutation check làm đỏ 19/39.
+  - Kiểm tra kết quả CI `ci_resolver` (c652432): `gh api` chỉ đọc, có allowlist repo; truncated/unknown thì tiếp tục chờ.
+  - Ủy quyền owner có phạm vi (6f5fda3): chỉ phát qua dashboard có Cloudflare Access; HMAC, TTL, số lần dùng, CAS idempotent, chuỗi hash biên nhận; các hành động cấm không bao giờ ủy quyền được. Không có ủy quyền nào được tạo thay owner.
+  - Workspace trust READY preflight (05bc318 → 47cd5a8), cờ `TERMINAL_MCP_WORKSPACE_TRUST=1`:
+    - chỉ áp dụng cho root được chỉ định và thư mục con hợp lệ;
+    - kiểm tra realpath, danh tính repo, worktree đã đăng ký, quyền sở hữu, symlink;
+    - ghi atomic, có rollback;
+    - không ghi đè trust level do owner đặt.
+  - Hồi quy pilot thật (dt_8118e66e28e64e09: BLOCKED IDLE_GUARD_REFUSED khi Claude chờ background agent), sửa ở b779925 → 1be0bfa:
+    - background agent đang chạy thì giữ task, không gửi gì;
+    - guard từ chối một continuation thì không còn là kết cục: khôi phục claim nguyên tử, backoff 30 s → 10 phút, tối đa 10 lần;
+    - dispatch đầu tiên vẫn giữ hợp đồng #118;
+    - không dispatch trùng, không Enter mù.
+  - Codex vòng 11–21: mọi P1/P2 đã sửa kèm test đỏ trên commit cũ; vòng 15 và 21 "No findings".
+  - Full suite trên 6349360: 28 lỗi, đều nằm trong baseline; 0 lỗi mới; 39 lỗi baseline đã hết.
+  - CI xanh. Job macOS memory bị hủy do runner hết giờ nên chạy lại, lần sau xanh.
+  - Canary cô lập (port riêng, state riêng, chỉ session `tmcp-canary-*`): smoke 7/7 trên 1be0bfa; trust preflight READY và không đổi config.
+  - Merge 56d8391, cây giống hệt bản canary.
+  - Triển khai 11:51 (giờ máy): backup sqlite, drop-in mới, health, MCP handshake, liên tục 3/3 task.
+    - 11:52:53 có 1 đợt 9 lỗi ClientDisconnect ở node_heartbeat, ngay sau khi mạng mất ~10 phút; PR không đụng code này; không lặp lại.
+  - Rollback: xóa drop-in `-vnext-56d839185662.conf`, daemon-reload, restart.
+  - Pilot ZGH:
+    - muse_7cd2a0ad đã xong (owner chọn A; menu cũ đóng bằng Esc; audit UX chỉ đọc DONE);
+    - muse_a0464b4c đã xong;
+    - muse_d10f1b98 đang chạy; các quyết định backup/thiết bị thuộc owner.
+  - Ngoài phạm vi (quyết định owner):
+    - tiến trình cùng user Unix nằm trong ranh giới tin cậy của ủy quyền;
+    - ProtectHome không có hiệu lực vì controller dùng chung mount namespace với host.
