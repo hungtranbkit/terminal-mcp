@@ -1,46 +1,24 @@
 # terminal-mcp · Bộ nhớ dự án
 
-## Điểm tiếp tục · 2026-12-12
+## Điểm tiếp tục · 2026-12-22
 
-Nhánh main khi khởi tạo hồ sơ ở [0f3d2e4d1207bc8c854ff7219475d69fdb4e75fd](https://github.com/hungtranbkit/terminal-mcp/commit/0f3d2e4d1207bc8c854ff7219475d69fdb4e75fd).
+main = de8de18 (chỉ thêm docs sau 8926946). Bản đang chạy trên controller là 8926946. Kiểm toán hậu merge 2026-12-19 kết luận **HOLD**: nhận nhầm WAITING_INPUT khi agent chỉ viết về đăng nhập/hạn mức, và ngưỡng đĩa 20 GiB.
 
-Commit gần nhất được ghi nhận
+PR mở, đều chưa merge và chưa triển khai:
+- [#209](https://github.com/hungtranbkit/terminal-mcp/pull/209) Autonomous Execution VNext (draft, head 3867039).
+  - Bộ phân loại blocker tất định; RECOVERING/WAITING_DEPENDENCY tách khỏi blocker thật của owner.
+  - Phục hồi có ngân sách, circuit breaker, fencing; Muse theo mẫu cố định; marker TMCP-WAITING.
+  - **Tắt mặc định**: chỉ bật khi `TERMINAL_MCP_AUTONOMY=1`, qua một cổng rollout riêng.
+  - 62 test fault-injection; Codex review 4 vòng, vòng cuối "No findings".
+- [#207](https://github.com/hungtranbkit/terminal-mcp/pull/207) neo mẫu auth/quota (sửa P1-1 của kiểm toán).
+  - Ready, head f6800fc, 43 test; Codex review 3 vòng, vòng cuối "No findings".
+- [#206](https://github.com/hungtranbkit/terminal-mcp/pull/206) Senior Engineering Rules V1.0 (8d41338, CI xanh).
+- [#177](https://github.com/hungtranbkit/terminal-mcp/pull/177) phạm vi phê duyệt owner: draft cũ, chưa có người phụ trách. VNext tái dùng ý tưởng scope digest/expiry/revoke, không sửa file của PR này.
 
-> Merge pull request #141 from hungtranbkit/fix/browser-sandbox-required-b02-20261128
-
-### PR mở được tìm thấy (danh sách có thể thiếu)
-
-- [#177](https://github.com/hungtranbkit/terminal-mcp/pull/177) feat(work): scope-bound owner approval — reuse, expiry, revoke, Web/MCP parity (Owner-Driven Orchestration V1, DEV)
-- [#176](https://github.com/hungtranbkit/terminal-mcp/pull/176) fix(start): atomic initial claim for keyed direct starts (#164 V1.1)
-- [#175](https://github.com/hungtranbkit/terminal-mcp/pull/175) fix(admission): stalled host is NODE_UNREACHABLE in the #142 volume probe; update stale fake nodes (25 reds since #142)
-- [#174](https://github.com/hungtranbkit/terminal-mcp/pull/174) feat(pf-surface): opt-in authenticated /pf/mcp service surface (AUTHENTICATED_WRITE_SURFACE_ABSENT, OFF, stacked on #173)
-- [#173](https://github.com/hungtranbkit/terminal-mcp/pull/173) feat(fence): pf-fence-v2 time-bounded fence + send deadline (#172 F3/F4, flag OFF, stacked)
-- [#172](https://github.com/hungtranbkit/terminal-mcp/pull/172) feat(fence): pf-fence-v1 receiver contract + independent #154 regression tests (stacked on #154, flag OFF)
-- [#171](https://github.com/hungtranbkit/terminal-mcp/pull/171) feat(grants): task-scoped least-privilege runtime grants via provider hooks (flag OFF)
-- [#169](https://github.com/hungtranbkit/terminal-mcp/pull/169) feat(queue): opt-in durable evidence when the task follower hits its TTL (flag OFF)
-- [#168](https://github.com/hungtranbkit/terminal-mcp/pull/168) feat(memory): flag-gated Memanto pilot adapter (brief/checkpoint, fail-open)
-- [#167](https://github.com/hungtranbkit/terminal-mcp/pull/167) fix(sessions): scoped, expiring, single-use delete_session confirmation
-- [#166](https://github.com/hungtranbkit/terminal-mcp/pull/166) test(supervisor): fix flaky test_redaction_before_persistence
-- [#165](https://github.com/hungtranbkit/terminal-mcp/pull/165) fix(supervise): never send an agent task's next text into a shell after the agent exits
-- [#164](https://github.com/hungtranbkit/terminal-mcp/pull/164) fix(start): persist before probe, retry own reader, bound owner health (STATUS_PROBE_TIMEOUT despite inspect IDLE)
-- [#163](https://github.com/hungtranbkit/terminal-mcp/pull/163) fix(queue): queued shell task fails with its real exit code instead of timing out
-- [#162](https://github.com/hungtranbkit/terminal-mcp/pull/162) Admin Inbox / Dot attention-mail pilot (default OFF, fake + mock SMTP)
-- [#161](https://github.com/hungtranbkit/terminal-mcp/pull/161) docs: native Shell mode audit, no-root-shell policy and coordination
-- [#159](https://github.com/hungtranbkit/terminal-mcp/pull/159) release candidate: iPhone mobile input hotfix on live 591b411 (webterm-only, no node-agent dependency)
-- [#156](https://github.com/hungtranbkit/terminal-mcp/pull/156) fix(node-ssh): heal stale route_collision once the route is OpenSSH again
-- [#155](https://github.com/hungtranbkit/terminal-mcp/pull/155) feat(turn): publish and forward required_tools on terminal_turn (#97 B06)
-- [#154](https://github.com/hungtranbkit/terminal-mcp/pull/154) Fence supervised task dispatch to the receiving tmux instance
-- [#147](https://github.com/hungtranbkit/terminal-mcp/pull/147) release(#128): integrated SSH Web + mobile input candidate
-- [#145](https://github.com/hungtranbkit/terminal-mcp/pull/145) Handle confirmed pre-dispatch target loss safely
-- [#144](https://github.com/hungtranbkit/terminal-mcp/pull/144) feat: add shared AUTONOMY_FIRST v1 policy
-- [#140](https://github.com/hungtranbkit/terminal-mcp/pull/140) test: make admission capacity fixtures explicit
-- [#139](https://github.com/hungtranbkit/terminal-mcp/pull/139) fix: bound direct Codex dispatch and preserve receipt truth
-- [#137](https://github.com/hungtranbkit/terminal-mcp/pull/137) P0 follow-up: guard first supervised dispatch into existing idle sessions
-- [#136](https://github.com/hungtranbkit/terminal-mcp/pull/136) fix: report effective disk capacity excluding reserved blocks
-- [#132](https://github.com/hungtranbkit/terminal-mcp/pull/132) fix(fleet): gate trusted unattended tasks before launch
-- [#127](https://github.com/hungtranbkit/terminal-mcp/pull/127) P0: verified work evidence and truthful agent progress (#126)
-
-Kiểm tra [PR hiện tại](https://github.com/hungtranbkit/terminal-mcp/pulls) và [issues](https://github.com/hungtranbkit/terminal-mcp/issues), đối chiếu HEAD, owner, task registry, checkpoint và thay đổi chưa commit trước khi nhận việc. PR mở chưa chứng minh task đang chạy. Chưa kiểm kê lịch sử task đã xóa.
+Còn vướng:
+- Merge và triển khai cần cổng review/release hiện có, cộng quyết định của owner.
+- Bật autonomy trên controller cần rollout riêng có kiểm chứng: controller chưa có resolver CI, nên wait `ci:` bị từ chối và quay về đường cũ.
+- 10 test `test_direct_start_ownership_fence` đã đỏ sẵn trên main.
 
 ## Quy ước bàn giao
 
@@ -51,3 +29,11 @@ Nối thêm vào lịch sử theo ngày. Tóm tắt phát hiện, căn cứ, quy
 ## Lịch sử
 
 - 2026-12-12 · Khởi tạo hồ sơ Git để tiếp tục công việc qua nhiều cuộc trò chuyện. Nguồn ban đầu gồm commit và mẫu PR mở trên GitHub. Cần đối chiếu tiến độ ngoài Git trước khi giao lại việc.
+- 2026-12-19 · Kiểm toán hậu merge 530d908..bbe33da cho kết quả HOLD. Có 20 test mới đỏ. Phát hiện P1: mẫu auth/quota khớp cả văn bản của agent nên báo nhầm WAITING_INPUT; ngưỡng đĩa 20 GiB chặn task.
+- 2026-12-20 · Senior Engineering Rules V1.0 vào chính sách điều phối 1.8.0 và WORK_POLICY 1.2.0, trong PR #206 (8d41338). Kiểm thử: 0 lỗi mới so với 8926946. Chưa merge.
+- 2026-12-21 · Engineering Framework V1. PR #207 sửa P1-1 (a74c824 → f6800fc). Full suite: 0 lỗi mới; 14 lỗi `test_controller` là flaky, chạy lại cô lập thì main cũng đỏ. Task giám sát FAILED vì NODE_UNREACHABLE sau 30 phút dù agent vẫn đang làm. Đó chính là lỗi VNext xử lý.
+- 2026-12-22 · Autonomous Execution VNext, PR #209: 40b1b98, 4ff0921, 544518f, 72a03aa, 3867039.
+  - So với baseline (cùng lỗi bơm vào): task bị chặn nhầm owner giảm từ 4/4 kịch bản hạ tầng xuống 0/4. Chờ CI: 7→2 lượt agent, ký tự prompt −71%.
+  - classify_blocker ~30 µs; tick 2.21→2.23 ms.
+  - Codex tìm 10 lỗi P1/P2 qua 3 vòng, đều đã sửa kèm test hồi quy (test đỏ trên commit cũ); vòng 4 "No findings".
+  - Tắt mặc định, chưa triển khai.
