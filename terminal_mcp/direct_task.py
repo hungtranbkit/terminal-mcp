@@ -1964,7 +1964,8 @@ class DirectTaskSupervisor:
             return self.store.update(task_id, **base)     # paced after a guard refusal
         if task["mode"] == "agent":
             tail = self._tail(task["target"], MARKER_TAIL_LINES)
-            if "error" not in tail and self._live_workers(task_id, str(tail.get("output") or ""), now):
+            if "error" in tail or self._live_workers(task_id, str(tail.get("output") or ""), now):
+                # Fail closed: an unreadable pane is no evidence of idle.
                 # Background agents still running: not idle. The pending
                 # resume (and the wait state/reason) stay as they are.
                 return self.store.update(task_id, **base)
@@ -2212,6 +2213,11 @@ class DirectTaskSupervisor:
         if next_at is not None and now < float(next_at):
             return self.store.update(task["task_id"], **base, idle_since=None,
                                      wait_reason="TARGET_NOT_IDLE")
+        if (task["dispatches"], task.get("receipt")) != decided:
+            # Another supervisor dispatched since this decision: neither send
+            # nor decide a terminal outcome (budget, steps) from its counters
+            # (review 19). The next tick observes its dispatch.
+            return task
         return self._dispatch({**task, "dispatches": decided[0], "receipt": decided[1]}, now)
 
 

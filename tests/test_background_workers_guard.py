@@ -399,3 +399,46 @@ def test_settled_dispatch_is_bound_to_the_row_it_was_decided_on(tmp_path):
         if fired["done"]:
             break
     assert fired["done"] and len(pane.sent) == 1     # this supervisor did not chain step C
+
+
+# --- independent review 19 regressions ----------------------------------------
+
+def test_no_terminal_decision_from_a_row_another_supervisor_advanced(tmp_path):
+    clock = Clock()
+    pane = WorkersPane()
+    store = DirectTaskStore(tmp_path / "d.db")
+    sup = DirectTaskSupervisor(store, send=pane.send, status=pane.status, tail=pane.tail,
+                               clock=clock, settle_seconds=5)
+    tid = sup.start("hp-linux/w", text="do it", mode="agent", max_continuations=1)["task"]["task_id"]
+    for _ in range(30):
+        _run(sup, clock, 1)
+        if pane.sent and pane.busy == 0 and pane.output and pane.output[-1].startswith("turn finished"):
+            break
+    real_status = sup._status
+    fired = {"done": False}
+
+    def racing_status(target):                       # B sends the LAST continuation meanwhile
+        row = sup.store.get(tid)
+        if (not fired["done"] and row["idle_since"] is not None
+                and clock.now - row["idle_since"] >= 5):
+            fired["done"] = True
+            sup.store.update(tid, dispatches=row["dispatches"] + 1, receipt="SUBMIT_CONFIRMED",
+                             continuations=row["continuations"] + 1)
+        return real_status(target)
+    sup._status = racing_status
+    for _ in range(6):
+        _run(sup, clock, 1)
+        if fired["done"]:
+            break
+    task = sup.store.get(tid)
+    assert fired["done"] and task["state"] != "FAILED" and task["completed_at"] is None, task
+
+
+def test_resume_fails_closed_when_the_pane_cannot_be_read(tmp_path):
+    sup, pane, clock, tid = world(tmp_path, require_idle=False)
+    task = sup.store.get(tid)
+    sup._tail = lambda target, lines: {"error": "timeout"}
+    sends = len(pane.sent)
+    out = sup._send_resume(tid, {}, {"resume": "r", "needle": "n", "episode": "e"}, clock.now,
+                           (task["dispatches"], task.get("receipt"), task["state"]))
+    assert len(pane.sent) == sends and out["dispatches"] == task["dispatches"]
