@@ -1547,6 +1547,14 @@ class DirectTaskSupervisor:
             last = self._marker_checked.get(task["task_id"], float("-inf"))
             reconciled = None
             if now - last >= MARKER_CHECK_INTERVAL_SECONDS:
+                # Sampling residual (review 10): a change that appears and
+                # disappears entirely between two samples is not seen; the
+                # same is true of the 3 s tick itself. Bounded: >= 3 identical
+                # samples over >= 60 s (300 s on the CLI's busy signal).
+                if len(self._marker_checked) > 512:
+                    cutoff = now - 3_600.0
+                    self._marker_checked = {k: v for k, v in self._marker_checked.items()
+                                            if v >= cutoff}
                 self._marker_checked[task["task_id"]] = now
                 reconciled = self._reconcile_marker(task, base, observed, now)
             if reconciled is not None:
