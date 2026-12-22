@@ -1126,8 +1126,11 @@ def test_r6_tool_rows_never_pass_as_the_composer(tmp_path, rows):
 
 def test_r6_footer_hints_under_an_empty_composer_are_allowed(tmp_path):
     w, tid = _stuck_world(tmp_path)
-    # the fake pane's tail adds the live empty composer row itself
-    w.pane.output.extend(["", "╭──────────╮", "╰──────────╯", "  ? for shortcuts · shift+tab to cycle"])
+    # footer hints only BELOW the empty composer (the fake adds "❯ " last)
+    real_tail = w.pane.tail
+    w.pane.tail = lambda target, lines: {"output": real_tail(target, lines)["output"]
+                                         + "\n  ? for shortcuts · 42% context left"}
+    w.sup._tail = w.pane.tail
     w.run_for(5 * 60, step=30)
     assert w.task(tid)["state"] == "BLOCKED"
 
@@ -1177,3 +1180,21 @@ def test_r6_stale_receipt_once_per_dispatch_across_ok_observations(tmp_path):
         w.clock.now += 5
         w.sup.tick()
     assert sum(r["decision"] == "STALE" for r in w.astore.receipts(tid)) <= 1
+
+
+
+# -- independent review 7 (Codex, 661376d) regressions -------------------------------
+
+@pytest.mark.parametrize("row", ["FAILED: bypass permissions denied", "> npm test # ctrl+c",
+                                 "  ? for shortcuts"])          # a footer ABOVE the composer
+def test_r7_footer_keywords_in_transcript_rows_are_not_footers(tmp_path, row):
+    w, tid = _stuck_world(tmp_path)
+    w.pane.output.append(row)
+    w.run_for(10 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+
+
+def test_r7_inline_timings_in_real_output_are_progress():
+    import terminal_mcp.direct_task as D
+    assert not D._PROGRESS_NOISE.search("Processed 120 tokens (3s · 40/s)")
+    assert D._PROGRESS_NOISE.search("✻ Working… (12s · esc to interrupt)")

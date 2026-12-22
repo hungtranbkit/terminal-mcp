@@ -117,9 +117,19 @@ MARKER_ATTENTION_SECONDS = 1_800.0    # unconfirmable marker -> surfaced, never 
 MARKER_RECONCILE_TAIL_LINES = 400     # long output must not evict the dispatch echo
 # Spinner/timer rows only: real progress ("Processed 120 tokens", "[ 42%]")
 # must still count (independent review 6).
-_PROGRESS_NOISE = re.compile(r"esc to interrupt|^\s*[✻✶✳✢✽·*]\s*\w+…|\(\d+[smh]\s*·")
-_FOOTER_ROW = re.compile(r"\? for shortcuts|accept edits|bypass permissions|context left|"
-                         r"auto-compact|shift\+tab|ctrl\+[a-z]")
+# A row that IS a spinner (glyph + verb + ellipsis, or the interrupt hint).
+# Inline timings inside real output ("Processed 120 tokens (3s · 40/s)") are
+# progress. Residual, bounded by max=: a frozen run printing a live elapsed
+# counter reads as progress.
+_PROGRESS_NOISE = re.compile(r"^\s*[✻✶✳✢✽·*]\s*\w+…|esc to interrupt\)?\s*$")
+# The CLI's own footer hints: the row must START with one (after its glyphs),
+# and only rows BELOW the empty composer may be footers (review 7).
+_FOOTER_ROW = re.compile(
+    r"^\s*[⏵⏸⧉]*\s*(?:\? for shortcuts|accept edits on|auto-accept edits on|"
+    r"bypass permissions on|plan mode on|\d{1,3}% context left|"
+    r"context left until auto-compact: \d{1,3}%)(?:\s*\(shift\+tab to cycle\))?"
+    r"(?:\s*·\s*(?:\? for shortcuts|shift\+tab to cycle|\d{1,3}% context left))*\s*$",
+    re.IGNORECASE)
 _BOX_ROW = re.compile(r"^\s*[╭╰╮╯─━═┌└┐┘│┃║ ]+$")
 LOOP_INTERVAL_SECONDS = 3.0
 TASK_ID_PLACEHOLDER = "{TMCP_TASK_ID}"
@@ -1699,7 +1709,9 @@ class DirectTaskSupervisor:
         # composer), and the CLI's own footer hints. Anything else -> not final.
         composers = 0
         for row in below:
-            if not row.strip() or _BOX_ROW.match(row) or _FOOTER_ROW.search(row):
+            if not row.strip() or _BOX_ROW.match(row):
+                continue
+            if composers and _FOOTER_ROW.match(row):
                 continue
             m = _COMPOSER_MARKER.match(row)
             if m and not row[m.end():].strip(" │┃║") and composers == 0:
