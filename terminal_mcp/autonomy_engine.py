@@ -280,6 +280,7 @@ class AutonomyEngine:
     # -- hook 3: agent usage limit ----------------------------------------------
 
     def on_usage_limit(self, task: dict[str, Any], notice: str) -> dict[str, Any] | None:
+        self._sweep_claimed(task)
         blocker = A.classify_blocker({"source": "notice", "text": notice}, now=self.clock())
         epoch = self._fence(task["task_id"])
         if epoch is None:
@@ -420,6 +421,7 @@ class AutonomyEngine:
         epoch = self._fence(task["task_id"])
         if epoch is None:
             return {"hold": {"next_observe_at": now + DEPENDENCY_POLL_SECONDS}}
+        self._sweep_claimed(task)
         episodes = [e for e in self.store.open_episodes(task["task_id"])
                     if e["kind"] in (A.AGENT_USAGE_LIMIT, A.DEPENDENCY_PENDING,
                                      A.LEASE_CONFLICT, A.DISK_LOW, A.CI_FAILED)]
@@ -468,17 +470,19 @@ class AutonomyEngine:
             # parks dialogs as WAITING_INPUT (independent review P1-1).
             self._close(episode, epoch, "HANDED_BACK", f"{why}; pane {turn_state}", "handback")
             return {"handback": True}
-        pending = dep.get("pending_resume")
-        if pending:
-            # A resume was decided but never claimed (crash in between):
-            # re-issue the SAME text; the dispatch CAS prevents a double send.
-            return {"resume": pending["text"], "needle": pending["needle"],
-                    "episode": episode["episode_id"]}
+        # Scope is re-checked on EVERY resume, a re-issued one included: an
+        # expiry or revocation during a crash wins (review 2, P1).
         ok, scope_why = self._allowed(task["task_id"], "resume")
         if not ok:
             blocker = A.Blocker(kind, A.OWNER_BLOCKED, episode["rule"])
             self._close(episode, epoch, "ESCALATED", scope_why, "resume_refused")
             return {"terminal": self._owner(task, blocker, f"{scope_why}: {why}", episode["episode_id"])}
+        pending = dep.get("pending_resume")
+        if pending:
+            # Decided but never claimed (a crash in between; a claimed one
+            # was swept above): re-issue the SAME text, already charged.
+            return {"resume": pending["text"], "needle": pending["needle"],
+                    "episode": episode["episode_id"]}
         exhausted, ex_why = self._exhausted(episode, ignore_time=True)
         if exhausted:
             self._close(episode, epoch, "EXHAUSTED", ex_why, "recovery_exhausted")
@@ -512,6 +516,10 @@ class AutonomyEngine:
         episode = self.store.episode(episode_id)
         if episode is None or episode["state"] != "OPEN":
             return
+        self._settle_resume(task, episode)
+
+    def _settle_resume(self, task: dict[str, Any], episode: dict[str, Any]) -> None:
+        episode_id = episode["episode_id"]
         dep = self._dep(episode)
         pending = dep.pop("pending_resume", None)
         self._set_dep(episode_id, dep)
@@ -523,13 +531,18 @@ class AutonomyEngine:
                 fresh = self.store.episode(episode_id)
                 self._close(fresh, epoch, "CLEARED", (pending or {}).get("why", "resumed"), "resume")
 
-    def on_turn_settled(self, task: dict[str, Any], notice_present: bool) -> None:
-        """After a resume, a settled turn with no limit notice closes the episode."""
+    def _sweep_claimed(self, task: dict[str, Any]) -> None:
+        """A pending resume whose needle is the task's current dispatch was
+        claimed (and sent) before a crash cut after_resume short: settle it,
+        so it is never sent again (review 2, P1)."""
         for episode in self.store.open_episodes(task["task_id"]):
             pending = self._dep(episode).get("pending_resume")
             if pending and task.get("dispatch_needle") == pending["needle"]:
-                # Claimed before a crash cut after_resume short.
-                self.after_resume(task, episode["episode_id"])
+                self._settle_resume(task, episode)
+
+    def on_turn_settled(self, task: dict[str, Any], notice_present: bool) -> None:
+        """After a resume, a settled turn with no limit notice closes the episode."""
+        self._sweep_claimed(task)
         if notice_present:
             return
         for episode in self.store.open_episodes(task["task_id"]):

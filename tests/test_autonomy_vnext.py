@@ -683,3 +683,76 @@ def test_unenrolled_completion_writes_nothing_when_nobody_waits(tmp_path):
     with sqlite3.connect(w.astore.path) as c:
         assert c.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
     assert len(w.astore.receipts()) == before
+
+
+# -- independent review 2 (Codex, 544518f) regressions -------------------------------
+
+def _usage_world(tmp_path):
+    w = World(tmp_path)
+    script = _usage_pane({1})
+    w.pane.script = script
+    tid = _start(w)
+    script.tid = tid
+    w.run(8)
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    w.clock.now += 3 * 3600
+    return w, tid
+
+
+def test_stalled_supervisor_cannot_send_a_second_resume_after_another_did(tmp_path):
+    w, tid = _usage_world(tmp_path)
+    decision_a = w.engine.on_waiting(w.task(tid), turn_state="IDLE")      # A decides, stalls
+    w.clock.now += 300                                                    # A's fence lapses
+    engine_b = AutonomyEngine(w.astore, task_lookup=w.store.get, clock=w.clock, holder="sup-b")
+    sup_b = DirectTaskSupervisor(w.store, send=w.pane.send, status=w.pane.status, tail=w.pane.tail,
+                                 clock=w.clock, settle_seconds=5, autonomy=engine_b)
+    sup_b.tick()                                                          # B re-issues and sends
+    assert len([x for x, _ in w.pane.sent if ", resume " in x]) == 1
+    w.sup._send_resume(tid, {}, decision_a, w.clock.now)                  # A wakes up
+    assert len([x for x, _ in w.pane.sent if ", resume " in x]) == 1
+
+
+def test_reissued_resume_rechecks_an_expired_or_revoked_scope(tmp_path):
+    w, tid = _usage_world(tmp_path)
+    assert "resume" in w.engine.on_waiting(w.task(tid), turn_state="IDLE")   # decided, "crash"
+    w.astore.revoke_scope(tid, by="owner")
+    w.run(5, step=60)
+    t = w.task(tid)
+    assert t["state"] == "BLOCKED" and "SCOPE_REVOKED" in t["reason"], t
+    assert not [x for x, _ in w.pane.sent if ", resume " in x]
+
+
+def test_claimed_resume_is_never_replayed_after_the_limit_returns(tmp_path):
+    w = World(tmp_path)
+    w.pane.script = lambda n, text: "■ You've hit your limit · resets in 2 hours"
+    tid = _start(w)
+    w.run(8)
+    w.clock.now += 3 * 3600
+    w.engine.after_resume = lambda task, episode_id: None      # crash right after the claim
+    w.run(10)
+    first = [x for x, _ in w.pane.sent if ", resume " in x]
+    assert first and w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    del w.engine.after_resume                                   # restart: normal method again
+    w.clock.now += 3 * 3600
+    w.run(10)
+    resumes = [x for x, _ in w.pane.sent if ", resume " in x]
+    assert len(resumes) == 2 and resumes[0] != resumes[1]       # a NEW, charged resume (2/3)
+    assert ", resume 2/" in resumes[1]
+
+
+def test_handback_does_not_fire_the_acceptance_timeout(tmp_path):
+    w = World(tmp_path)
+    dep = _two_tasks(w)
+    holder = {}
+    w.pane.script = lambda n, text: (f"TMCP-WAITING:{holder['tid']} task:{dep} max=5" if n == 1 else "working")
+    holder["tid"] = tid = _start(w)
+    w.run(10)
+    w.run_for(4 * 60, step=60)
+    while w.task(tid)["state"] == "WAITING_DEPENDENCY":
+        w.pane.busy = 1                 # busy exactly at the clearance tick, idle right after
+        w.run(1, step=20)
+    assert [e["state"] for e in w.astore.episodes(tid)] == ["HANDED_BACK"]
+    w.run_for(10 * 60, step=60)
+    t = w.task(tid)
+    assert "EXECUTION_ACCEPTANCE_TIMEOUT" not in (t["reason"] or ""), t
+    assert t["state"] != "FAILED", t

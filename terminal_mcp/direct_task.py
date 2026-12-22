@@ -534,7 +534,7 @@ class DirectTaskStore:
         return [self._row(row) for row in rows]
 
     def claim_dispatch(self, task_id: str, expected_dispatches: int, expected_receipt: str | None,
-                       **fields: Any) -> dict[str, Any] | None:
+                       expected_state: str | None = None, **fields: Any) -> dict[str, Any] | None:
         """Compare-and-swap the pre-send INPUT_SENT write. Returns None when
         another writer (a second process on the same store) already moved the
         task, so exactly one process ever sends a given dispatch."""
@@ -544,8 +544,10 @@ class DirectTaskStore:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 f"UPDATE direct_tasks SET {assignments} WHERE task_id = ? AND completed_at IS NULL "
-                "AND dispatches = ? AND receipt IS ? AND receipt IS NOT 'INPUT_SENT'",
-                (*fields.values(), task_id, expected_dispatches, expected_receipt))
+                "AND dispatches = ? AND receipt IS ? AND receipt IS NOT 'INPUT_SENT'"
+                + (" AND state = ?" if expected_state is not None else ""),
+                (*fields.values(), task_id, expected_dispatches, expected_receipt,
+                 *((expected_state,) if expected_state is not None else ())))
             if cursor.rowcount != 1:
                 return None
             return self._row(connection.execute(
@@ -1305,7 +1307,8 @@ class DirectTaskSupervisor:
                        "line or supervise_complete)")}
 
     def _dispatch(self, task: dict[str, Any], now: float,
-                  override: tuple[str, str] | None = None) -> dict[str, Any]:
+                  override: tuple[str, str] | None = None,
+                  expected_state: str | None = None) -> dict[str, Any]:
         """Send the next step or continuation; stop at an explicit limit.
 
         ``override`` is an autonomy resume (text, needle): one bounded send
@@ -1331,7 +1334,7 @@ class DirectTaskSupervisor:
         # Persist the intent BEFORE the send: after a crash between here and
         # the result, the task is verified by observation, never re-typed.
         task = self.store.claim_dispatch(
-            task["task_id"], task["dispatches"], task.get("receipt"),
+            task["task_id"], task["dispatches"], task.get("receipt"), expected_state,
             receipt=RECEIPT_INPUT_SENT, dispatch_key=key, dispatch_needle=needle,
             pending_advance=json.dumps(advance), input_sent_at=now, submit_confirmed_at=None,
             accepted_at=None,
@@ -1565,8 +1568,11 @@ class DirectTaskSupervisor:
                                          reason=_clip(detail or f"target printed TMCP-{outcome}"))
         decision = self.autonomy.on_waiting(task, turn_state=turn_state, disk_reason=disk_reason)
         if decision.get("handback"):
-            return self.store.update(task["task_id"], **base, state="EXECUTION_ACCEPTED",
-                                     wait_reason=None, reason=None)
+            # RUNNING, not EXECUTION_ACCEPTED: the turn was already accepted
+            # long ago; the acceptance timeout must not fire on a handback
+            # (review 2, P2). The running path waits for idle as usual.
+            return self.store.update(task["task_id"], **base, state="RUNNING",
+                                     wait_reason=None, reason=None, idle_since=None)
         if "terminal" in decision:
             return self.store.update(task["task_id"], **{**base, **decision["terminal"]})
         if "hold" in decision:
@@ -1576,10 +1582,20 @@ class DirectTaskSupervisor:
             # admission re-check) sends the original first step next tick.
             return self.store.update(task["task_id"], **base, state="DISPATCHING", wait_reason=None,
                                      reason=None)
-        # The dispatch CAS claims from the waiting state itself, so a crash
-        # before the claim leaves the task waiting with its pending resume.
-        task = self.store.update(task["task_id"], **base)
-        task = self._dispatch(task, now, override=(decision["resume"], decision["needle"]))
+        return self._send_resume(task["task_id"], base, decision, now)
+
+    def _send_resume(self, task_id: str, base: dict[str, Any], decision: dict[str, Any],
+                     now: float) -> dict[str, Any]:
+        """Claim and send one resume. The CAS requires the task to STILL be
+        waiting, so a supervisor that decided, stalled and lost its fence can
+        never send a second resume after another one already did (review 2,
+        P1). A crash before the claim leaves the pending resume for re-issue."""
+        task = self.store.get(task_id)
+        if task is None or task["state"] not in ("WAITING_DEPENDENCY", "RECOVERING"):
+            return task
+        task = self.store.update(task_id, **base)
+        task = self._dispatch(task, now, override=(decision["resume"], decision["needle"]),
+                              expected_state=task["state"])
         self.autonomy.after_resume(task, decision["episode"])
         return task
 
