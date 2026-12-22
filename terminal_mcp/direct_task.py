@@ -1964,11 +1964,17 @@ class DirectTaskSupervisor:
             return self.store.update(task_id, **base)     # paced after a guard refusal
         if task["mode"] == "agent":
             tail = self._tail(task["target"], MARKER_TAIL_LINES)
-            if "error" in tail or self._live_workers(task_id, str(tail.get("output") or ""), now):
-                # Fail closed: an unreadable pane is no evidence of idle.
+            if "error" in tail:
+                # Fail closed: an unreadable pane is no evidence of idle. The
+                # pending resume stays; the read failure is surfaced (not only
+                # a later scope expiry -- review 20).
+                return self.store.update(task_id, **base, reason=_clip(
+                    f"resume held: pane tail unreadable ({tail.get('error')}); nothing sent"))
+            if self._live_workers(task_id, str(tail.get("output") or ""), now):
                 # Background agents still running: not idle. The pending
                 # resume (and the wait state/reason) stay as they are.
-                return self.store.update(task_id, **base)
+                return self.store.update(task_id, **base, reason="resume held: background agents "
+                                         "still running; nothing sent")
         task = self.store.update(task_id, **base)
         task = self._dispatch({**task, "dispatches": dispatches, "receipt": receipt}, now,
                               override=(decision["resume"], decision["needle"]),

@@ -84,11 +84,11 @@ def first_turn(sup, pane, clock):
 def test_running_background_workers_hold_the_continuation_without_sending(tmp_path):
     sup, pane, clock, tid = world(tmp_path)
     first_turn(sup, pane, clock)
-    sent = len(pane.sent)
+    sent, guards = len(pane.sent), len(pane.guard_calls)
     pane.workers = 3
     _run(sup, clock, 100)                            # 5 min of composer-idle + live workers
     task = sup.store.get(tid)
-    assert len(pane.sent) == sent and pane.guard_calls.count(None) == 0
+    assert len(pane.sent) == sent and len(pane.guard_calls) == guards   # not even attempted
     assert task["state"] not in ("BLOCKED", "FAILED") and task["completed_at"] is None
     assert task["wait_reason"] == "BACKGROUND_WORKERS"
     assert pane.enters == 0
@@ -442,3 +442,4 @@ def test_resume_fails_closed_when_the_pane_cannot_be_read(tmp_path):
     out = sup._send_resume(tid, {}, {"resume": "r", "needle": "n", "episode": "e"}, clock.now,
                            (task["dispatches"], task.get("receipt"), task["state"]))
     assert len(pane.sent) == sends and out["dispatches"] == task["dispatches"]
+    assert "pane tail unreadable (timeout)" in out["reason"]
