@@ -175,3 +175,11 @@ def test_r11_truncated_statuses_or_failed_combined_state_is_never_done():
     # No legacy statuses at all: GitHub reports 'pending' -- ignored (live shape).
     assert C.summarize(runs(("completed", "success")), {"state": "pending", "total_count": 0,
                                                          "statuses": []}) == "DONE"
+
+
+def test_r12_empty_status_page_with_a_nonzero_total_is_never_done():
+    bad = {"statuses": [], "total_count": 1, "state": "failure"}
+    assert C.summarize(runs(("completed", "success")), bad) == "FAILED"
+    assert C.summarize(runs(("completed", "success")), {"statuses": [], "total_count": 1,
+                                                         "state": "success"}) == ""
+    assert C.summarize(runs(("completed", "success")), {"statuses": [], "state": "pending"}) == ""

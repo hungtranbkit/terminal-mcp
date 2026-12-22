@@ -395,3 +395,40 @@ def test_r11_unexpandable_designation_never_breaks_a_launch(world):
         validate_project_directory(world.repo, allowed_roots=(str(world.ws),),
                                    trusted_project_roots=("~nonexistentuser-xyz/p",))
     assert e.value.code == "TRUSTED_PROJECT_ROOTS_INVALID"
+
+
+# -- independent review 12 regressions ----------------------------------------------
+
+def test_r12_codex_rollback_survives_a_concurrent_append_and_proves_removal(world, monkeypatch, tmp_path):
+    real = W._atomic_replace
+    state = {"swapped": False}
+
+    def swap_then_write(p, text, before, *rest):
+        out = real(p, text, before, *rest)
+        if not state["swapped"]:
+            state["swapped"] = True
+            with open(p, "a") as handle:
+                handle.write("# concurrent edit\n")
+            os.rename(world.repo, tmp_path / "moved-away")
+            world.repo.mkdir()
+            git("init", "-q", cwd=world.repo)
+        return out
+    monkeypatch.setattr(W, "_atomic_replace", swap_then_write)
+    out = run(world, "codex", world.repo)
+    assert out["code"] == "PROJECT_CHANGED_DURING_TRUST" and out["rolled_back"] is True
+    assert str(world.repo.resolve()) not in codex_projects(world)
+    assert "# concurrent edit" in (world.home / ".codex" / "config.toml").read_text()
+
+
+def test_r12_relative_worktree_backlink_is_accepted(world):
+    wt = world.ws / "proj-wt"
+    gitdir = world.repo / ".git" / "worktrees" / "proj-wt" / "gitdir"
+    rel = os.path.relpath(wt / ".git", gitdir.parent)
+    gitdir.write_text(rel + "\n")
+    assert run(world, "codex", wt)["state"] == "READY"
+
+
+def test_r12_rollback_reports_false_when_it_cannot_prove_removal(world, monkeypatch):
+    path = world.home / ".codex" / "config.toml"
+    path.write_text(path.read_text() + f'\n[projects."{world.repo.resolve()}"]\ntrust_level = "trusted"   # by hand\n')
+    assert W._rollback("codex", world.home, world.repo.resolve()) is False

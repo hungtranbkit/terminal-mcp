@@ -150,7 +150,8 @@ def _is_registered_checkout(repo_root: Path, common_dir: Path, canonical_root: P
     if git_dir.parent != (common_dir / "worktrees").resolve():
         return False
     try:
-        back = Path((git_dir / "gitdir").read_text(encoding="utf-8").strip()).resolve()
+        back = Path((git_dir / "gitdir").read_text(encoding="utf-8").strip())
+        back = (back if back.is_absolute() else git_dir / back).resolve()
     except OSError:
         return False
     if back != (repo_root / ".git").resolve():

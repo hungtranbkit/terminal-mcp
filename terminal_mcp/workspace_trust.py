@@ -161,28 +161,38 @@ def _identity(project: Any) -> tuple | None:
 
 
 def _rollback(agent_type: str, home: Path, target: Path) -> bool:
-    """Remove ONLY the entry this call added (best effort, same safe writer)."""
-    try:
-        if agent_type == "claude":
-            path = home / ".claude.json"
+    """Remove ONLY the entry this call added, with the same safe writer, and
+    report True only when a re-read proves the entry is gone (review 12)."""
+    for _ in range(3):
+        try:
+            if agent_type == "claude":
+                path = home / ".claude.json"
+                before = os.stat(path)
+                raw = path.read_bytes()                  # hash exactly what is parsed
+                data = json.loads(raw)
+                entry = (data.get("projects") or {}).get(str(target))
+                if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+                    entry["hasTrustDialogAccepted"] = False
+                    _atomic_replace(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                                    before, hashlib.sha256(raw).hexdigest())
+                after = (json.loads(path.read_bytes()).get("projects") or {}).get(str(target))
+                return not (isinstance(after, dict) and after.get("hasTrustDialogAccepted") is True)
+            path = home / ".codex" / "config.toml"
             before = os.stat(path)
-            data = json.loads(path.read_bytes())
-            entry = (data.get("projects") or {}).get(str(target))
-            if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
-                entry["hasTrustDialogAccepted"] = False
-                _atomic_replace(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", before,
-                                hashlib.sha256(path.read_bytes()).hexdigest())
-            return True
-        path = home / ".codex" / "config.toml"
-        before = os.stat(path)
-        raw = path.read_bytes()
-        block = f'\n[projects."{target}"]\ntrust_level = "trusted"\n'.encode()
-        if raw.endswith(block):
-            _atomic_replace(path, raw[: -len(block)].decode("utf-8"), before,
-                            hashlib.sha256(raw).hexdigest())
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+            raw = path.read_bytes()
+            text = raw.decode("utf-8")
+            block = f'\n[projects."{target}"]\ntrust_level = "trusted"\n'
+            at = text.rfind(block)
+            if at >= 0:
+                _atomic_replace(path, text[:at] + text[at + len(block):], before,
+                                hashlib.sha256(raw).hexdigest())
+            entry = _toml_projects(path.read_text(encoding="utf-8")).get(str(target))
+            return not (isinstance(entry, dict) and entry.get("trust_level") == "trusted")
+        except RuntimeError:
+            continue                                     # concurrent edit: re-read, retry
+        except Exception:  # noqa: BLE001
+            return False
+    return False
 
 
 # -- agent-specific writers ---------------------------------------------------

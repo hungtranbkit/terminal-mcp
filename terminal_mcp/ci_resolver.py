@@ -76,13 +76,14 @@ def summarize(check_runs: dict[str, Any] | None, status: dict[str, Any] | None) 
             pending = True
         elif state != "success":
             return ""
-    if statuses:
+    status_total = status.get("total_count")
+    if statuses or status_total != 0:
         # Legacy statuses: the listing must be complete, and GitHub's own
         # combined state must agree (it covers statuses beyond the page).
+        # Only a verified total of 0 skips this (GitHub then says 'pending').
         combined = str(status.get("state") or "")
         if combined in {"failure", "error"}:
             return "FAILED"                     # a failure decides, even if truncated
-        status_total = status.get("total_count")
         if not isinstance(status_total, int) or status_total != len(statuses):
             return ""
         if combined == "pending":
