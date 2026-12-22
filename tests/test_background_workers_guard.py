@@ -208,3 +208,71 @@ def test_composer_draft_is_never_submitted_by_a_bare_enter(tmp_path):
 def test_worker_row_shape(row, live):
     from terminal_mcp.direct_task import _WORKER_ROW
     assert bool(_WORKER_ROW.match(row)) is live
+
+
+# --- independent review 16 regressions ----------------------------------------
+
+def refusing(pane, gate):
+    def guard(target, text, key):
+        pane.guard_calls.append(key)
+        if gate["refuse"]:
+            return {"status": "BLOCKED", "error": "DIRECT_TARGET_NOT_IDLE",
+                    "evidence": {"delivery_state": "BLOCKED"}}
+        return pane.send(target, text, key)
+    return guard
+
+
+def test_marker_printed_after_a_refused_continuation_still_completes(tmp_path):
+    sup, pane, clock, tid = world(tmp_path)
+    first_turn(sup, pane, clock)
+    gate = {"refuse": True}
+    sup._send_guarded = refusing(pane, gate)
+    before = sup.store.get(tid)
+    _run(sup, clock, 6)                              # one continuation refused
+    task = sup.store.get(tid)
+    assert pane.guard_calls and task["completed_at"] is None
+    for name in ("accepted_at", "receipt", "dispatch_needle", "dispatch_key"):
+        assert task[name] == before[name], name      # every claim field restored
+    pane.output.append(f"TMCP-DONE:{tid}")           # the previous turn's agent finishes
+    _run(sup, clock, 3)
+    assert sup.store.get(tid)["state"] == "DONE"
+    assert len(pane.sent) == 1                       # nothing more was sent
+
+
+def test_refused_dependency_resume_keeps_the_pending_resume(tmp_path):
+    from tests.test_autonomy_vnext import World, _two_tasks
+    w = World(tmp_path)
+    dep = _two_tasks(w)
+    holder = {}
+    w.pane.script = lambda n, text: (f"TMCP-WAITING:{holder['tid']} task:{dep}" if n == 1 else
+                                     ("TMCP-DONE:" + holder["tid"] if ", resume 1/" in text else "working"))
+    gate = {"refuse": False}
+    w.pane.guard_calls = []
+    w.sup._send_guarded = refusing(w.pane, gate)
+    r = w.sup.start("hp-linux/work", text="do the work", mode="agent", autonomy=True, require_idle=True)
+    holder["tid"] = tid = r["task"]["task_id"]
+    w.run(10)
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    gate["refuse"] = True
+    w.sup.complete(dep, outcome="DONE", reason="dependency finished")
+    w.run(3)
+    t = w.task(tid)
+    assert t["completed_at"] is None and t["state"] == "WAITING_DEPENDENCY", t
+    assert not [x for x, _ in w.pane.sent if ", resume 1/" in x]
+    gate["refuse"] = False
+    w.run(30, step=5)                                # past the first back-off
+    resumes = [x for x, _ in w.pane.sent if ", resume 1/" in x]
+    assert len(resumes) == 1 and "dependency DONE" in resumes[0]   # outcome not lost
+    w.run(10)
+    assert w.task(tid)["state"] == "DONE"
+
+
+def test_usage_limit_notice_wins_over_live_workers(tmp_path):
+    sup, pane, clock, tid = world(tmp_path)
+    first_turn(sup, pane, clock)
+    pane.workers = 2
+    pane.output.append("You've hit your limit · resets 3pm (Asia/Saigon)")
+    _run(sup, clock, 10)
+    task = sup.store.get(tid)
+    assert task["state"] == "BLOCKED" and "AGENT_USAGE_LIMIT" in task["reason"], task
+    assert len(pane.sent) == 1 and pane.enters == 0

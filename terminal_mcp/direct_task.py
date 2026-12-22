@@ -98,6 +98,11 @@ WORKERS_ATTENTION_SECONDS = 7_200.0
 _WORKER_ROW = re.compile(
     r"^\s*[◯◐◑◒◓○]\s+[\w.-]+\s+\S.*?\b\d+[smh](?:\s+\d+[sm])?\s+·\s+[↓↑]\s*[\d.,]+[kKmM]?\s+tokens\s*$")
 _WORKERS_META = "background_workers:"
+#: Every field claim_dispatch overwrites; a send the node guard refused
+#: typed nothing, so all of them are restored (independent review 16).
+_CLAIM_FIELDS = ("receipt", "dispatch_key", "dispatch_needle", "input_sent_at",
+                 "submit_confirmed_at", "accepted_at", "recovery_attempts",
+                 "last_recovery_at", "state", "wait_reason")
 _REFUSALS_META = "guard_refusals:"
 MAX_OBSERVE_FAILURES = 20
 #: A node/tunnel outage is not the task failing: keep observing (with
@@ -1398,7 +1403,7 @@ class DirectTaskSupervisor:
             # re-check instead of replaying its stored refusal.
             key += f":g{refusals}"
         guarded = bool(task.get("require_idle"))
-        prior_needle = task.get("dispatch_needle")
+        prior = {name: task.get(name) for name in _CLAIM_FIELDS}
         if guarded and self._send_guarded is None:
             # Fail closed: an idle-guarded task is never typed through the
             # unguarded send. Nothing was sent.
@@ -1422,10 +1427,10 @@ class DirectTaskSupervisor:
             sent = (self._send_guarded if guarded else self._send)(task["target"], text, key)
         except Exception as exc:  # noqa: BLE001 -- outcome unknown, verified below
             sent = {"status": "FAILED", "reason": type(exc).__name__, "evidence": {"delivery_state": "UNKNOWN"}}
-        return self._record_send(task, sent, now, prior_needle=prior_needle)
+        return self._record_send(task, sent, now, prior=prior)
 
     def _record_send(self, task: dict[str, Any], sent: dict[str, Any], now: float,
-                     prior_needle: str | None = None) -> dict[str, Any]:
+                     prior: dict[str, Any] | None = None) -> dict[str, Any]:
         status = sent.get("status")
         evidence = sent.get("evidence") if isinstance(sent.get("evidence"), dict) else {}
         delivery = evidence.get("delivery_state") or evidence.get("submit_status")
@@ -1458,16 +1463,27 @@ class DirectTaskSupervisor:
                 backoff = min(GUARD_BACKOFF_SECONDS * 2 ** (refusals - 1), GUARD_BACKOFF_MAX_SECONDS)
                 self.store.set_meta(_REFUSALS_META + task["task_id"],
                                     json.dumps({"n": refusals, "next_at": now + backoff}))
+                # Nothing was typed: put back EVERYTHING the claim overwrote
+                # (acceptance, receipt, needle, state), so a marker from the
+                # previous turn is still honoured and a waiting episode stays
+                # open with its pending resume.
+                restore = dict(prior or {})
+                restore = {k: v for k, v in restore.items() if k != "state"}
+                prior_state = (prior or {}).get("state") or "RUNNING"
+                if prior_state in ("DISPATCHING",):
+                    prior_state = "RUNNING"
                 if refusals >= MAX_GUARD_REFUSALS:
                     return self.store.update(
-                        task["task_id"], state="BLOCKED", completed_at=now, receipt=RECEIPT_NOT_SENT,
-                        pending_advance=None, idle_since=None, dispatch_needle=prior_needle,
+                        task["task_id"], **restore, state="BLOCKED", completed_at=now,
+                        pending_advance=None, idle_since=None,
                         reason=_clip(f"IDLE_GUARD_REFUSED {refusals}x on continuations: the target "
                                      f"never became truly idle; nothing was typed: {reason}"))
+                if prior_state not in ("WAITING_DEPENDENCY", "RECOVERING"):
+                    restore["wait_reason"] = "TARGET_NOT_IDLE"
                 return self.store.update(
-                    task["task_id"], state="RUNNING", receipt=RECEIPT_NOT_SENT, pending_advance=None,
-                    idle_since=None, dispatch_needle=prior_needle, wait_reason="TARGET_NOT_IDLE",
-                    reason=_clip(f"continuation held: node guard says not idle ({refusals}/"
+                    task["task_id"], **restore, state=prior_state, pending_advance=None,
+                    idle_since=None,
+                    reason=_clip(f"send held: node guard says not idle ({refusals}/"
                                  f"{MAX_GUARD_REFUSALS}); nothing was typed"))
             # First dispatch: terminal -- a later automatic send would bypass
             # the caller's "only if idle now" intent (issue #118). Never resent.
@@ -1887,11 +1903,17 @@ class DirectTaskSupervisor:
         if (task is None or task["completed_at"] is not None
                 or (task["dispatches"], task.get("receipt"), task["state"]) != snapshot):
             return task
+        next_at = self._refusals(task_id).get("next_at")
+        if next_at is not None and now < float(next_at):
+            return self.store.update(task_id, **base)     # paced after a guard refusal
         task = self.store.update(task_id, **base)
         task = self._dispatch({**task, "dispatches": dispatches, "receipt": receipt}, now,
                               override=(decision["resume"], decision["needle"]),
                               expected_state=state)
-        self.autonomy.after_resume(task, decision["episode"])
+        if task is not None and task["dispatches"] > dispatches:
+            # Only a send that went out settles the resume; a refused one
+            # typed nothing and keeps the pending resume (review 16).
+            self.autonomy.after_resume(task, decision["episode"])
         return task
 
     def _first_dispatch(self, task, base, turn_state, observed, output, now):
@@ -2096,15 +2118,6 @@ class DirectTaskSupervisor:
             return self.store.update(task["task_id"], **base)
         task = self.store.update(task["task_id"], **base)
         tail = self._tail(task["target"], MARKER_TAIL_LINES)
-        if task["mode"] == "agent" and "error" not in tail:
-            held = self._hold_for_background_workers(task, str(tail.get("output") or ""), base, now)
-            if held is not None:
-                return held
-        next_at = self._refusals(task["task_id"]).get("next_at")
-        if next_at is not None and now < float(next_at):
-            # Paced: the node guard said "not idle" moments ago.
-            return self.store.update(task["task_id"], **base, idle_since=None,
-                                     wait_reason="TARGET_NOT_IDLE")
         notice = (usage_limit_notice(str(tail.get("output") or ""), task.get("dispatch_needle") or "")
                   if task["mode"] == "agent" and "error" not in tail else None)
         if self._autonomy_on(task) and task["mode"] == "agent" and "error" not in tail:
@@ -2122,6 +2135,16 @@ class DirectTaskSupervisor:
             return self.store.update(
                 task["task_id"], state="BLOCKED", completed_at=now, wait_reason=None,
                 reason=_clip(f"AGENT_USAGE_LIMIT: {notice}"))
+        # Last, after every waiting/limit detector (review 16): live background
+        # agents mean "not idle"; a recent guard refusal means "not yet".
+        if task["mode"] == "agent" and "error" not in tail:
+            held = self._hold_for_background_workers(task, str(tail.get("output") or ""), base, now)
+            if held is not None:
+                return held
+        next_at = self._refusals(task["task_id"]).get("next_at")
+        if next_at is not None and now < float(next_at):
+            return self.store.update(task["task_id"], **base, idle_since=None,
+                                     wait_reason="TARGET_NOT_IDLE")
         return self._dispatch(task, now)
 
 
