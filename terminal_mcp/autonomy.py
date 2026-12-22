@@ -367,6 +367,9 @@ BUDGETS: dict[str, RetryBudget] = {
     CI_FAILED: RetryBudget(1, 600.0, 1, 1),
 }
 MAX_DEPENDENCY_SECONDS = 24 * 3600.0
+#: A task/Muse dependency with no observable progress this long is stalled.
+DEPENDENCY_STALL_SECONDS = 30 * 60.0
+MIN_STALL_SECONDS, MAX_STALL_SECONDS = 5 * 60.0, 4 * 3600.0
 #: A Muse task unclaimed this long, or unfinished this long, has timed out.
 MUSE_CLAIM_TIMEOUT_SECONDS = 15 * 60.0
 MUSE_DONE_TIMEOUT_SECONDS = 2 * 3600.0
@@ -493,7 +496,9 @@ def verify_recovery(kind: str, evidence: dict[str, Any], *, now: float,
 
 #: An agent that must wait prints: TMCP-WAITING:<task id> <dep> [max=<minutes>]
 #: where <dep> is task:dt_<16 hex> | muse:muse_<hex> | ci:<owner>/<repo>@<sha>
-#: | until:<ISO-8601 or epoch>. The server then waits for it -- no prompts --
+#: | until:<ISO-8601 or epoch>, optional max=<minutes> (hard timeout) and
+#: stall=<minutes> (no observable progress, task/muse deps; default 30).
+#: The server then waits for it -- no prompts --
 #: and resumes the agent once, with the outcome.
 _WAIT_DEP = (r"(?P<dep>task:dt_[0-9a-f]{16}|muse:muse_[0-9a-f]{8,32}|"
              r"ci:[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,100}@[0-9a-f]{7,40}|"
@@ -504,14 +509,17 @@ def find_wait_marker(output: str, task_id: str) -> dict[str, Any] | None:
     """The latest TMCP-WAITING marker for this exact task id, parsed, or None."""
     pattern = re.compile(
         r"^[ \t●⏺•◦·*\-–—│|`]*TMCP-WAITING:[ \t]*" + re.escape(task_id)
-        + r"(?![0-9A-Za-z_])[ \t]+" + _WAIT_DEP + r"(?:[ \t]+max=(?P<max>\d{1,4}))?[ \t`*]*$",
+        + r"(?![0-9A-Za-z_])[ \t]+" + _WAIT_DEP + r"(?:[ \t]+max=(?P<max>\d{1,4}))?"
+        + r"(?:[ \t]+stall=(?P<stall>\d{1,4}))?[ \t`*]*$",
         re.MULTILINE)
     found = None
     for match in pattern.finditer(output or ""):
         dep = match.group("dep")
         kind, _, ref = dep.partition(":")
         minutes = int(match.group("max")) if match.group("max") else None
-        found = {"kind": kind, "ref": ref, "raw": dep, "offset": match.start(),
+        stall = (min(MAX_STALL_SECONDS, max(MIN_STALL_SECONDS, int(match.group("stall")) * 60.0))
+                 if match.group("stall") else None)
+        found = {"kind": kind, "ref": ref, "raw": dep, "offset": match.start(), "stall_seconds": stall,
                  "max_seconds": min(MAX_DEPENDENCY_SECONDS,
                                     minutes * 60.0 if minutes else BUDGETS[DEPENDENCY_PENDING].max_seconds)}
     return found

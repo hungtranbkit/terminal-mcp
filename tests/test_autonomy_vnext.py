@@ -386,7 +386,7 @@ def test_wait_marker_holds_without_prompts_and_wakes_on_dependency_done(tmp_path
     t = w.task(tid)
     assert t["state"] == "WAITING_DEPENDENCY" and f"task:{dep}" in t["wait_reason"], t
     sent = len(w.pane.sent)
-    w.run_for(1800, step=60)
+    w.run_for(1200, step=60)                 # below the 30-min stall window
     assert len(w.pane.sent) == sent and w.task(tid)["continuations"] == 0
     w.sup.complete(dep, outcome="DONE", reason="dependency finished")
     w.run(1)                                            # event-driven: next tick, no poll wait
@@ -783,3 +783,224 @@ def test_handback_does_not_fire_the_acceptance_timeout(tmp_path):
     t = w.task(tid)
     assert "EXECUTION_ACCEPTANCE_TIMEOUT" not in (t["reason"] or ""), t
     assert t["state"] != "FAILED", t
+
+
+
+# -- owner acceptance cases (2026-12-22, within dt_9ff4be2b717d4533) ---------------
+
+class ProgressPane(Pane):
+    """A long regression run: busy for hours, printing a progress row each
+    observation until frozen (a hang) or finished."""
+
+    def __init__(self):
+        super().__init__(busy_ticks=10 ** 9)
+        self.frozen = False
+        self.n = 0
+
+    def status(self, target):
+        out = super().status(target)
+        if not self.frozen and out.get("state") == "RUNNING":
+            self.n += 1
+            self.output.append(f"tests/test_x.py ........ [{self.n % 100:3d}%]")
+        return out
+
+
+def _regression_world(tmp_path, marker_extra=""):
+    w = World(tmp_path)
+    other = ProgressPane()
+    w.other = other
+
+    def route(main, alt):
+        return lambda target, *a: (alt if target.endswith("regress") else main)(target, *a)
+    w.sup._status = route(w.pane.status, other.status)
+    w.sup._tail = route(w.pane.tail, other.tail)
+    w.sup._send = route(w.pane.send, other.send)
+    dep = w.sup.start("hp-linux/regress", text="run the full regression", mode="agent")["task"]["task_id"]
+    holder = {}
+    w.pane.script = lambda n, text: (f"TMCP-WAITING:{holder['tid']} task:{dep} max=240{marker_extra}" if n == 1
+                                     else ("TMCP-DONE:" + holder["tid"] if ", resume 1/" in text else "working"))
+    holder["tid"] = tid = _start(w)
+    w.run(10)
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    return w, tid, dep
+
+
+def test_case1_long_regression_completes_event_driven_with_zero_polling_turns(tmp_path):
+    w, tid, dep = _regression_world(tmp_path)
+    sent = len(w.pane.sent)
+    w.run_for(90 * 60, step=60)                  # 90 min of a progressing run: no stall
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    assert len(w.pane.sent) == sent              # no agent turn spent polling
+    w.sup.complete(dep, outcome="DONE", reason="full regression passed")
+    w.run(1)                                     # woken on completion, not at the next poll
+    resumes = [x for x, _ in w.pane.sent if ", resume " in x]
+    assert len(resumes) == 1 and "dependency DONE" in resumes[0]
+    w.run(10)
+    assert w.task(tid)["state"] == "DONE"
+    assert w.astore.verify_chain() == (True, None)
+
+
+def test_case1_stalled_regression_is_reported_at_the_stall_window_not_max(tmp_path):
+    w, tid, dep = _regression_world(tmp_path, marker_extra=" stall=20")
+    w.run_for(10 * 60, step=60)
+    w.other.frozen = True                        # the run hangs: no new output
+    w.run_for(25 * 60, step=60)
+    resumes = [x for x, _ in w.pane.sent if ", resume " in x]
+    assert len(resumes) == 1 and "stalled" in resumes[0], resumes
+    assert w.store.get(dep)["state"] == "RUNNING"   # the dependency itself is untouched
+    assert w.muse_rows() == []
+
+
+def _build_handoff_world(tmp_path):
+    """One release owner builds; two other tasks hand the build off to it."""
+    w = World(tmp_path)
+    panes = {"owner": Pane(busy_ticks=10 ** 9), "b": Pane(), "c": Pane()}
+    w.panes = panes
+
+    def pick(target):
+        return panes[target.rsplit("-", 1)[-1]]
+    w.sup._status = lambda t: pick(t).status(t)
+    w.sup._tail = lambda t, n: pick(t).tail(t, n)
+    w.sup._send = lambda t, x, k: pick(t).send(t, x, k)
+    owner = w.sup.start("hp-linux/zgh-owner", text="BUILD ONCE: release build", mode="agent")["task"]["task_id"]
+    tids = {}
+    for name in ("b", "c"):
+        panes[name].script = (lambda nm: lambda n, text: (
+            f"TMCP-WAITING:{tids[nm]} task:{owner}" if n == 1
+            else ("TMCP-DONE:" + tids[nm] if ", resume 1/" in text else "working")))(name)
+        tids[name] = w.sup.start(f"hp-linux/zgh-{name}", text="needs the release build", mode="agent",
+                                 autonomy=True)["task"]["task_id"]
+    w.run(12)
+    assert all(w.task(t)["state"] == "WAITING_DEPENDENCY" for t in tids.values())
+    return w, owner, tids
+
+
+def _second_supervisor(w):
+    eb = AutonomyEngine(w.astore, task_lookup=w.store.get, clock=w.clock, holder="sup-b")
+    return DirectTaskSupervisor(w.store, send=w.sup._send, status=w.sup._status, tail=w.sup._tail,
+                                clock=w.clock, settle_seconds=5, autonomy=eb)
+
+
+def test_case2_build_handoff_builds_once_and_resumes_each_waiter_once(tmp_path):
+    w, owner, tids = _build_handoff_world(tmp_path)
+    sup_b = _second_supervisor(w)
+    w.run_for(10 * 60, step=60)
+    w.sup.complete(owner, outcome="DONE", reason="build 239faadc verified")
+    for event in ("evt-build-done", "evt-build-done"):          # duplicate event
+        w.sup.notify_event(event, f"task:{owner}")
+    for i in range(20):                                          # two supervisors race
+        w.clock.now += 3
+        (w.sup if i % 2 else sup_b).tick()
+    builds = [x for p in w.panes.values() for x, _ in p.sent if "BUILD ONCE" in x]
+    assert len(builds) == 1                                      # no duplicate build
+    for name, tid in tids.items():
+        resumes = [x for x, _ in w.panes[name].sent if ", resume " in x]
+        assert len(resumes) == 1 and "dependency DONE" in resumes[0], (name, resumes)
+        assert w.task(tid)["state"] == "DONE"
+    assert w.muse_rows() == [] and w.astore.verify_chain() == (True, None)
+
+
+def test_case2_owner_blocked_build_never_triggers_an_unauthorized_action(tmp_path):
+    w, owner, tids = _build_handoff_world(tmp_path)
+    w.sup.complete(owner, outcome="BLOCKED", reason="release needs owner PIN and S7 lease")
+    w.run(20)
+    for name, tid in tids.items():
+        resumes = [x for x, _ in w.panes[name].sent if ", resume " in x]
+        assert len(resumes) == 1 and "ended BLOCKED" in resumes[0]
+    assert not [x for p in w.panes.values() for x, _ in p.sent if "BUILD ONCE" in x][1:]
+    assert w.muse_rows() == []
+    actions = {r["action"] for r in w.astore.receipts()}
+    assert not actions & {"muse_submit", "scope_grant_widen"}
+
+
+class StuckRunningPane(Pane):
+    """The agent printed its marker, but the pane keeps reading RUNNING
+    (a redraw keeps tmux activity fresh): the observed registry case."""
+
+    def __init__(self, weak=True):
+        super().__init__()
+        self.stuck = False
+        self.weak = weak
+
+    def status(self, target):
+        if self.stuck:
+            reason = "tmux activity age is 1s" if self.weak else "claude spinner"
+            return {"state": "RUNNING", "reason": reason}
+        return super().status(target)
+
+
+def _stuck_world(tmp_path, weak=True, enrolled=True):
+    w = World(tmp_path, pane=StuckRunningPane(weak=weak))
+    holder = {}
+    w.pane.script = lambda n, text: "working"
+    kw = {"autonomy": True} if enrolled else {}
+    holder["tid"] = tid = w.sup.start("hp-linux/work", text="do the work", mode="agent", **kw)["task"]["task_id"]
+    _accept(w, tid)
+    w.pane.output.append(f"TMCP-BLOCKED:{tid} transfer to release owner: needs S7 lease")
+    w.pane.stuck = True
+    return w, tid
+
+
+def test_case3_baseline_marker_with_running_pane_stays_running(tmp_path):
+    w, tid = _stuck_world(tmp_path, enrolled=False)
+    w.run_for(30 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"            # the observed defect, unchanged when not enrolled
+
+
+def test_case3_marker_while_running_is_reconciled_once_atomically(tmp_path):
+    w, tid = _stuck_world(tmp_path)
+    sup_b = _second_supervisor(w)
+    sent = len(w.pane.sent)
+    for i in range(10):
+        w.clock.now += 15
+        (w.sup if i % 2 else sup_b).tick()
+    t = w.task(tid)
+    assert t["state"] == "BLOCKED" and t["wait_reason"] == "MARKER_RECONCILED", t
+    assert "transfer to release owner" in t["reason"]
+    assert len(w.pane.sent) == sent                     # nothing typed while reconciling
+    completed = t["completed_at"]
+    for _ in range(5):
+        w.clock.now += 15
+        w.sup.tick(); sup_b.tick()
+    assert w.task(tid)["completed_at"] == completed     # idempotent
+    rec = [r for r in w.astore.receipts(tid) if r["action"] == "marker_reconciled"]
+    assert len(rec) == 1
+    assert w.sup.get(tid, refresh=False)["task"]["autonomy"]["classification"]["category"] == A.OWNER_BLOCKED
+
+
+def test_case3_strong_running_needs_the_longer_window(tmp_path):
+    w, tid = _stuck_world(tmp_path, weak=False)
+    w.run_for(240, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+    w.run_for(120, step=30)
+    assert w.task(tid)["state"] == "BLOCKED"
+
+
+def test_case3_stale_marker_from_before_the_current_dispatch_is_rejected(tmp_path):
+    w = World(tmp_path, pane=StuckRunningPane())
+    holder = {}
+    w.pane.script = lambda n, text: (f"TMCP-BLOCKED:{holder['tid']} old reason" if n == 0 else "working")
+    holder["tid"] = tid = _start(w)
+    _accept(w, tid)
+    # a marker that predates the latest dispatch echo (e.g. an earlier turn)
+    w.pane.output.insert(0, f"TMCP-BLOCKED:{tid} stale earlier marker")
+    w.pane.stuck = True
+    w.run_for(10 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+    assert any(r["decision"] == "STALE" for r in w.astore.receipts(tid))
+
+
+def test_case3_marker_followed_by_more_agent_output_is_not_final(tmp_path):
+    w, tid = _stuck_world(tmp_path)
+    w.pane.output.append("⏺ Actually, continuing: running the remaining checks")
+    w.run_for(10 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+
+
+def test_case3_changing_tail_restarts_the_stability_window(tmp_path):
+    w, tid = _stuck_world(tmp_path)
+    for i in range(8):                  # the rows under the marker keep changing
+        w.pane.output.append(f"  status bar redraw {i}")
+        w.clock.now += 15
+        w.sup.tick()
+    assert w.task(tid)["state"] == "RUNNING"

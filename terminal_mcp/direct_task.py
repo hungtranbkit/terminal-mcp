@@ -37,6 +37,7 @@ run journal.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -106,6 +107,12 @@ MODE_RESOLVE_TIMEOUT_SECONDS = 60.0
 MAX_SEND_SECONDS = 90.0
 #: Bottom rows searched for a boot dialog title (not prose higher up).
 DIALOG_TAIL_LINES = 12
+#: Autonomy marker reconciliation (enrolled tasks): a marker printed while
+#: the pane still reads RUNNING is accepted only when stable this long.
+_MARKER_META = "autonomy_marker:"
+MARKER_STABLE_OBSERVATIONS = 3
+MARKER_STABLE_SECONDS = 60.0          # pane RUNNING only by tmux activity age
+MARKER_STABLE_SECONDS_STRONG = 300.0  # the CLI's own busy signal
 LOOP_INTERVAL_SECONDS = 3.0
 TASK_ID_PLACEHOLDER = "{TMCP_TASK_ID}"
 _TASK_ID = re.compile(r"^dt_[0-9a-f]{16}$")
@@ -779,6 +786,14 @@ class DirectTaskSupervisor:
         #: autonomy_engine.AutonomyEngine, or None (the default): no task can
         #: enroll and every task takes the pre-VNext path.
         self.autonomy = autonomy
+        if autonomy is not None and getattr(autonomy, "progress_probe", None) is None:
+            # Read-only: a dependency's recent output, hashed, for stall detection.
+            def _probe(target: str) -> str | None:
+                tail = self._tail(target, 20)
+                if not isinstance(tail, dict) or "error" in tail:
+                    return None
+                return hashlib.sha256(str(tail.get("output") or "").encode()).hexdigest()[:16]
+            autonomy.progress_probe = _probe
 
     # -- public API ----------------------------------------------------------
 
@@ -1486,6 +1501,11 @@ class DirectTaskSupervisor:
         elif not task.get("agent") and (agent := agent_of(observed)) in _AGENT_HINTS:
             task = self.store.update(task["task_id"], agent=agent)
 
+        if (turn_state == "RUNNING" and task.get("receipt") == RECEIPT_EXECUTION_ACCEPTED
+                and task.get("accepted_at") and self._autonomy_on(task)):
+            reconciled = self._reconcile_marker(task, base, observed, now)
+            if reconciled is not None:
+                return reconciled
         output = None
         if turn_state != "RUNNING" or task.get("receipt") != RECEIPT_EXECUTION_ACCEPTED:
             tail = self._tail(task["target"], MARKER_TAIL_LINES)
@@ -1541,6 +1561,72 @@ class DirectTaskSupervisor:
         if receipt in (RECEIPT_INPUT_SENT, RECEIPT_SUBMIT_CONFIRMED, RECEIPT_UNCERTAIN):
             return self._verify_acceptance(task, base, turn_state, observed, output, now)
         return self._supervise_running(task, base, turn_state, observed, now)
+
+    def _reconcile_marker(self, task, base, observed, now):
+        """A TMCP-DONE/BLOCKED the agent printed while the pane still reads
+        RUNNING (a redraw, a hung spinner) would otherwise leave the registry
+        RUNNING forever: the normal path honours markers only at IDLE.
+
+        Enrolled tasks only, and only on evidence (owner acceptance case 3):
+        * the marker follows the CURRENT dispatch's echo (an older one is
+          stale and rejected);
+        * nothing the agent printed follows it;
+        * the same marker and the same rows below it were observed at least
+          MARKER_STABLE_OBSERVATIONS times over MARKER_STABLE_SECONDS (longer
+          when the CLI's own busy signal, not a redraw, says RUNNING).
+        The terminal write is one guarded UPDATE (completed_at IS NULL), so
+        two supervisors reconcile once; a repeat is a no-op.
+        """
+        tail = self._tail(task["target"], MARKER_TAIL_LINES)
+        if not isinstance(tail, dict) or "error" in tail:
+            return None
+        output = str(tail.get("output") or "")
+        marker = find_marker(output, task["task_id"])
+        key = _MARKER_META + task["task_id"]
+        if marker is None:
+            return None
+        lines = output.splitlines()
+        needle = _collapse(task.get("dispatch_needle") or "")
+        echo = max((i for i, row in enumerate(lines) if needle and needle in _collapse(row)),
+                   default=None)
+        prefix = "TMCP-" + marker[0] + ":"
+        at = max((i for i, row in enumerate(lines)
+                  if prefix in row and task["task_id"] in row), default=None)
+        if echo is None or at is None or at < echo:
+            self._autonomy_receipt(task, "marker_rejected", "STALE",
+                                   {"why": "marker not after the current dispatch echo"})
+            return None
+        after = lines[at + 1:]
+        if any(_AGENT_OUTPUT_LINE.match(row) for row in after):
+            return None  # the agent kept going after it: not final
+        fp = hashlib.sha256(("\n".join([marker[0], marker[1], *after])).encode()).hexdigest()[:16]
+        seen = json.loads(self.store.get_meta(key) or "{}")
+        if seen.get("fp") != fp:
+            self.store.set_meta(key, json.dumps({"fp": fp, "first": now, "count": 1}))
+            return None
+        seen["count"] = int(seen.get("count") or 0) + 1
+        self.store.set_meta(key, json.dumps(seen))
+        weak = bool(_WEAK_RUNNING.search(str(observed.get("reason") or "")))
+        window = MARKER_STABLE_SECONDS if weak else MARKER_STABLE_SECONDS_STRONG
+        if seen["count"] < MARKER_STABLE_OBSERVATIONS or now - float(seen["first"]) < window:
+            return None
+        outcome, detail = marker
+        before = self.store.get(task["task_id"])
+        if before is None or before["completed_at"] is not None:
+            return before
+        updated = self.store.update(
+            task["task_id"], **base, state=outcome, completed_at=now, wait_reason="MARKER_RECONCILED",
+            reason=_clip(f"{detail or 'target printed TMCP-' + outcome} (reconciled: marker stable "
+                         f"{int(now - float(seen['first']))}s while the pane read RUNNING)"))
+        if updated is not None and updated.get("completed_at") == now:
+            self._autonomy_receipt(task, "marker_reconciled", outcome,
+                                   {"stable_seconds": int(now - float(seen["first"])),
+                                    "observations": seen["count"], "weak_running": weak})
+        return updated
+
+    def _autonomy_receipt(self, task, action, decision, detail):
+        with contextlib.suppress(Exception):
+            self.autonomy.store.receipt(task["task_id"], None, action, decision, detail)
 
     def _tick_waiting(self, task, base, turn_state, observed, now):
         """A RECOVERING(disk) or WAITING_DEPENDENCY task: the engine decides."""

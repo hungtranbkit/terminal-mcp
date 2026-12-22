@@ -54,6 +54,7 @@ class AutonomyEngine:
                  muse_submit: Callable[..., dict] | None = None,
                  muse_get: Callable[[str], dict | None] | None = None,
                  ci_resolver: Callable[[str, str], str | None] | None = None,
+                 progress_probe: Callable[[str], str | None] | None = None,
                  clock: Callable[[], float] | None = None,
                  holder: str | None = None) -> None:
         self.store = store
@@ -61,6 +62,10 @@ class AutonomyEngine:
         self._muse_submit = muse_submit
         self._muse_get = muse_get
         self._ci = ci_resolver
+        #: target -> fingerprint of its recent output (read-only tail). Lets
+        #: the SERVER tell a long dependency that is still producing output
+        #: from one that has stalled, with no agent turn spent polling.
+        self.progress_probe = progress_probe
         self.clock = clock or store.clock
         self.holder = holder or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._enrolled_cache: dict[str, bool] = {}
@@ -352,6 +357,8 @@ class AutonomyEngine:
         if blocker.owner_required:
             return self._owner(task, blocker, marker["raw"])
         dep = {"kind": marker["kind"], "ref": marker["ref"]}
+        if marker.get("stall_seconds"):
+            dep["stall_seconds"] = marker["stall_seconds"]
         episode, refusal = self._open(task, blocker, epoch=epoch, dependency=dep,
                                       max_seconds=marker["max_seconds"])
         if refusal:
@@ -388,6 +395,24 @@ class AutonomyEngine:
         else:
             return "UNKNOWN_DEPENDENCY"
         return None
+
+    def progress(self, dep: dict[str, Any], state: str) -> str:
+        """Evidence that a dependency is moving: its state plus, for a task,
+        a fingerprint of its pane's recent output (dots of a regression run).
+        Registry timestamps are NOT progress: every supervisor tick bumps them."""
+        parts: list[Any] = [state]
+        try:
+            if dep.get("kind") == "task":
+                other = self._task_lookup(str(dep.get("ref") or "")) or {}
+                parts += [other.get("dispatches"), other.get("continuations"), other.get("next_step")]
+                if self.progress_probe is not None and other.get("target"):
+                    parts.append(self.progress_probe(other["target"]))
+            elif dep.get("kind") == "muse" and self._muse_get is not None:
+                muse = self._muse_get(str(dep.get("ref") or "")) or {}
+                parts += [len(muse.get("progress") or []), muse.get("updated_at")]
+        except Exception:  # noqa: BLE001 -- no evidence is not progress
+            pass
+        return A.progress_fingerprint(*parts)
 
     def resolve(self, dep: dict[str, Any]) -> str:
         kind, ref = dep.get("kind"), str(dep.get("ref") or "")
@@ -461,6 +486,20 @@ class AutonomyEngine:
             if verdict != A.CLEARED and now - episode["started_at"] >= self._budget(episode).max_seconds:
                 verdict, why = A.CLEARED, f"wait timed out after {int(now - episode['started_at'])}s " \
                                           f"(last state {state or 'unknown'})"
+            elif verdict != A.CLEARED and dep.get("kind") in ("task", "muse"):
+                # Stall detection: a long dependency may run for hours, but
+                # one whose observable output has not changed for the stall
+                # window is reported to the agent now, not at max= (owner
+                # acceptance case: long-running regression dependency).
+                fp = self.progress(dep, state)
+                if fp != dep.get("progress_fp"):
+                    dep = {**dep, "progress_fp": fp, "progress_at": now}
+                    self._set_dep(episode["episode_id"], dep)
+                stall = float(dep.get("stall_seconds") or A.DEPENDENCY_STALL_SECONDS)
+                if now - float(dep.get("progress_at") or episode["started_at"]) >= stall:
+                    verdict, why = A.CLEARED, (f"dependency stalled: no observable progress for "
+                                              f"{int(now - float(dep.get('progress_at') or episode['started_at']))}s "
+                                              f"(state {state or 'unknown'})")
         if verdict != A.CLEARED:
             return {"hold": {"next_observe_at": now + DEPENDENCY_POLL_SECONDS}}
         if turn_state != "IDLE":
