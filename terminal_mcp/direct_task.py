@@ -83,6 +83,22 @@ MAX_REASON_CHARS = 500
 #: the agent's first redraw, and brief idle frames between tool calls.
 DEFAULT_SETTLE_SECONDS = 8.0
 MAX_SEND_FAILURES = 3
+#: A node idle-guard refusal of a CONTINUATION (the supervisor's own send,
+#: not the caller's first "only if idle now" dispatch) means "not now":
+#: nothing was typed, wait for a fresh settled IDLE. Bounded.
+MAX_GUARD_REFUSALS = 10
+GUARD_BACKOFF_SECONDS = 30.0          # doubles per refusal ...
+GUARD_BACKOFF_MAX_SECONDS = 600.0     # ... capped: ~65 min before the bound
+#: Background agents (Claude's footer list) keep a pane busy although its
+#: composer is back; their live timers prove it. A list frozen this long is
+#: stale display, not work. Live workers past the attention window are
+#: surfaced (still nothing sent).
+WORKERS_FROZEN_SECONDS = 60.0
+WORKERS_ATTENTION_SECONDS = 7_200.0
+_WORKER_ROW = re.compile(
+    r"^\s*[◯◐◑◒◓○]\s+[\w.-]+\s+\S.*?\b\d+[smh](?:\s+\d+[sm])?\s+·\s+[↓↑]\s*[\d.,]+[kKmM]?\s+tokens\s*$")
+_WORKERS_META = "background_workers:"
+_REFUSALS_META = "guard_refusals:"
 MAX_OBSERVE_FAILURES = 20
 #: A node/tunnel outage is not the task failing: keep observing (with
 #: backoff) this long before giving up. A missing session fails faster.
@@ -1376,7 +1392,13 @@ class DirectTaskSupervisor:
         if terminal is not None:
             return self.store.update(task["task_id"], **terminal)
         key = f"direct-task:{task['task_id']}:{task['dispatches'] + 1}:{task['send_failures']}"
+        refusals = int(self._refusals(task_id).get("n") or 0)
+        if refusals:
+            # A refused send typed nothing; a fresh key makes the node guard
+            # re-check instead of replaying its stored refusal.
+            key += f":g{refusals}"
         guarded = bool(task.get("require_idle"))
+        prior_needle = task.get("dispatch_needle")
         if guarded and self._send_guarded is None:
             # Fail closed: an idle-guarded task is never typed through the
             # unguarded send. Nothing was sent.
@@ -1400,9 +1422,10 @@ class DirectTaskSupervisor:
             sent = (self._send_guarded if guarded else self._send)(task["target"], text, key)
         except Exception as exc:  # noqa: BLE001 -- outcome unknown, verified below
             sent = {"status": "FAILED", "reason": type(exc).__name__, "evidence": {"delivery_state": "UNKNOWN"}}
-        return self._record_send(task, sent, now)
+        return self._record_send(task, sent, now, prior_needle=prior_needle)
 
-    def _record_send(self, task: dict[str, Any], sent: dict[str, Any], now: float) -> dict[str, Any]:
+    def _record_send(self, task: dict[str, Any], sent: dict[str, Any], now: float,
+                     prior_needle: str | None = None) -> dict[str, Any]:
         status = sent.get("status")
         evidence = sent.get("evidence") if isinstance(sent.get("evidence"), dict) else {}
         delivery = evidence.get("delivery_state") or evidence.get("submit_status")
@@ -1413,6 +1436,8 @@ class DirectTaskSupervisor:
         if status == "SUBMIT_CONFIRMED":
             # Transport accepted the submission. Keep execution unconfirmed
             # until the independent pane evidence below proves it ran.
+            if self.store.get_meta(_REFUSALS_META + task["task_id"]):
+                self.store.set_meta(_REFUSALS_META + task["task_id"], "")
             return self.store.update(
                 task["task_id"], **common, dispatches=task["dispatches"] + 1, send_failures=0,
                 last_dispatch_at=now, receipt=RECEIPT_SUBMIT_CONFIRMED, submit_confirmed_at=now,
@@ -1421,8 +1446,31 @@ class DirectTaskSupervisor:
                 status == "BLOCKED" or delivery == "BLOCKED"
                 or "IDLE_GUARD_UNSUPPORTED" in str(sent.get("reason") or sent.get("error") or "")):
             # The node's atomic idle guard refused before typing anything.
-            # Terminal: a later automatic send would bypass the caller's
-            # "only if idle now" intent (issue #118). Never resent.
+            if task["dispatches"] > 0:
+                # A CONTINUATION the supervisor chose to send (live pilot
+                # 2026-12-22: Claude waiting for background agents read IDLE
+                # to one probe, busy to the guard). "Not now", not "never":
+                # nothing was typed, the step is not consumed, the previous
+                # dispatch needle is restored, and only a fresh settled IDLE
+                # (no live background workers) may send again -- through the
+                # same CAS claim and the same atomic guard. Bounded.
+                refusals = int(self._refusals(task["task_id"]).get("n") or 0) + 1
+                backoff = min(GUARD_BACKOFF_SECONDS * 2 ** (refusals - 1), GUARD_BACKOFF_MAX_SECONDS)
+                self.store.set_meta(_REFUSALS_META + task["task_id"],
+                                    json.dumps({"n": refusals, "next_at": now + backoff}))
+                if refusals >= MAX_GUARD_REFUSALS:
+                    return self.store.update(
+                        task["task_id"], state="BLOCKED", completed_at=now, receipt=RECEIPT_NOT_SENT,
+                        pending_advance=None, idle_since=None, dispatch_needle=prior_needle,
+                        reason=_clip(f"IDLE_GUARD_REFUSED {refusals}x on continuations: the target "
+                                     f"never became truly idle; nothing was typed: {reason}"))
+                return self.store.update(
+                    task["task_id"], state="RUNNING", receipt=RECEIPT_NOT_SENT, pending_advance=None,
+                    idle_since=None, dispatch_needle=prior_needle, wait_reason="TARGET_NOT_IDLE",
+                    reason=_clip(f"continuation held: node guard says not idle ({refusals}/"
+                                 f"{MAX_GUARD_REFUSALS}); nothing was typed"))
+            # First dispatch: terminal -- a later automatic send would bypass
+            # the caller's "only if idle now" intent (issue #118). Never resent.
             return self.store.update(
                 task["task_id"], state="BLOCKED", completed_at=now, receipt=RECEIPT_NOT_SENT,
                 pending_advance=None, idle_since=None,
@@ -1614,6 +1662,42 @@ class DirectTaskSupervisor:
         if receipt in (RECEIPT_INPUT_SENT, RECEIPT_SUBMIT_CONFIRMED, RECEIPT_UNCERTAIN):
             return self._verify_acceptance(task, base, turn_state, observed, output, now)
         return self._supervise_running(task, base, turn_state, observed, now)
+
+    def _refusals(self, task_id: str) -> dict:
+        try:
+            value = json.loads(self.store.get_meta(_REFUSALS_META + task_id) or "{}")
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def _hold_for_background_workers(self, task, output, base, now):
+        """Live background agents => not idle: hold, send nothing.
+
+        Live means the worker rows changed (their timers/token counters move)
+        within WORKERS_FROZEN_SECONDS; a frozen list is stale display and
+        does not hold the task. Workers alive past WORKERS_ATTENTION_SECONDS
+        are surfaced as BACKGROUND_WORKERS_STALLED -- still nothing is sent,
+        never a blind Enter."""
+        key = _WORKERS_META + task["task_id"]
+        rows = [row.strip() for row in output.splitlines()[-40:] if _WORKER_ROW.match(row)]
+        if not rows:
+            if self.store.get_meta(key):
+                self.store.set_meta(key, "")
+            return None
+        fp = hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+        seen = json.loads(self.store.get_meta(key) or "{}")
+        since = float(seen.get("since") or now)
+        if seen.get("fp") != fp:
+            self.store.set_meta(key, json.dumps({"fp": fp, "changed_at": now, "since": since}))
+        elif now - float(seen.get("changed_at") or now) >= WORKERS_FROZEN_SECONDS:
+            return None                                   # frozen list: not live work
+        stalled = now - since >= WORKERS_ATTENTION_SECONDS
+        return self.store.update(
+            task["task_id"], **base, idle_since=None,
+            wait_reason="BACKGROUND_WORKERS_STALLED" if stalled else "BACKGROUND_WORKERS",
+            reason=_clip(f"{len(rows)} background agent(s) still running"
+                         + (f" for {int((now - since) // 60)} min; inspect the target" if stalled else "")
+                         + "; nothing sent"))
 
     def _reconcile_marker(self, task, base, observed, now):
         """A TMCP-DONE/BLOCKED the agent printed while the pane still reads
@@ -2012,6 +2096,15 @@ class DirectTaskSupervisor:
             return self.store.update(task["task_id"], **base)
         task = self.store.update(task["task_id"], **base)
         tail = self._tail(task["target"], MARKER_TAIL_LINES)
+        if task["mode"] == "agent" and "error" not in tail:
+            held = self._hold_for_background_workers(task, str(tail.get("output") or ""), base, now)
+            if held is not None:
+                return held
+        next_at = self._refusals(task["task_id"]).get("next_at")
+        if next_at is not None and now < float(next_at):
+            # Paced: the node guard said "not idle" moments ago.
+            return self.store.update(task["task_id"], **base, idle_since=None,
+                                     wait_reason="TARGET_NOT_IDLE")
         notice = (usage_limit_notice(str(tail.get("output") or ""), task.get("dispatch_needle") or "")
                   if task["mode"] == "agent" and "error" not in tail else None)
         if self._autonomy_on(task) and task["mode"] == "agent" and "error" not in tail:
