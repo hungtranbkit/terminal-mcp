@@ -486,7 +486,8 @@ class AutonomyEngine:
             if verdict != A.CLEARED and now - episode["started_at"] >= self._budget(episode).max_seconds:
                 verdict, why = A.CLEARED, f"wait timed out after {int(now - episode['started_at'])}s " \
                                           f"(last state {state or 'unknown'})"
-            elif verdict != A.CLEARED and dep.get("kind") in ("task", "muse"):
+            elif (verdict != A.CLEARED and dep.get("kind") in ("task", "muse")
+                  and dep.get("stall_seconds")):
                 # Stall detection: a long dependency may run for hours, but
                 # one whose observable output has not changed for the stall
                 # window is reported to the agent now, not at max= (owner
@@ -495,7 +496,9 @@ class AutonomyEngine:
                 if fp != dep.get("progress_fp"):
                     dep = {**dep, "progress_fp": fp, "progress_at": now}
                     self._set_dep(episode["episode_id"], dep)
-                stall = float(dep.get("stall_seconds") or A.DEPENDENCY_STALL_SECONDS)
+                # Opt-in (stall= on the marker): a quiet but healthy build is
+                # never declared stalled by default (independent review 5).
+                stall = float(dep["stall_seconds"])
                 if now - float(dep.get("progress_at") or episode["started_at"]) >= stall:
                     verdict, why = A.CLEARED, (f"dependency stalled: no observable progress for "
                                               f"{int(now - float(dep.get('progress_at') or episode['started_at']))}s "

@@ -113,6 +113,10 @@ _MARKER_META = "autonomy_marker:"
 MARKER_STABLE_OBSERVATIONS = 3
 MARKER_STABLE_SECONDS = 60.0          # pane RUNNING only by tmux activity age
 MARKER_STABLE_SECONDS_STRONG = 300.0  # the CLI's own busy signal
+MARKER_ATTENTION_SECONDS = 1_800.0    # unconfirmable marker -> surfaced, never silent
+MARKER_RECONCILE_TAIL_LINES = 400     # long output must not evict the dispatch echo
+_PROGRESS_NOISE = re.compile(r"esc to interrupt|\(\d+[smh]|\b\d+s\b|tokens|[✻✶✳✢·●⏺]\s*\w+…")
+_BOX_ROW = re.compile(r"^\s*[╭╰╮╯─━═┌└┐┘│┃║ ]+$")
 LOOP_INTERVAL_SECONDS = 3.0
 TASK_ID_PLACEHOLDER = "{TMCP_TASK_ID}"
 _TASK_ID = re.compile(r"^dt_[0-9a-f]{16}$")
@@ -565,6 +569,18 @@ class DirectTaskStore:
             connection.execute("INSERT INTO direct_task_meta (key, value) VALUES (?, ?) "
                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
+    def finish_if_active(self, task_id: str, **fields: Any) -> bool:
+        """Terminal write as a CAS: True only for the single caller that moved
+        the task out of the active set (a repeat or a racing peer gets False)."""
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                f"UPDATE direct_tasks SET {assignments} WHERE task_id = ? AND completed_at IS NULL",
+                (*fields.values(), task_id))
+            return cursor.rowcount == 1
+
     def claim_meta(self, key: str, value: str) -> bool:
         """Insert only if absent; True for the single caller that inserted."""
         with self._connection() as connection:
@@ -792,7 +808,13 @@ class DirectTaskSupervisor:
                 tail = self._tail(target, 20)
                 if not isinstance(tail, dict) or "error" in tail:
                     return None
-                return hashlib.sha256(str(tail.get("output") or "").encode()).hexdigest()[:16]
+                # Transcript only: the composer, spinners and elapsed timers
+                # change on their own and must not count as progress.
+                rows = str(tail.get("output") or "").splitlines()
+                region = _composer_region(rows) or []
+                rows = rows[:len(rows) - len(region)] if region else rows
+                rows = [r for r in rows if r.strip() and not _PROGRESS_NOISE.search(r)]
+                return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
             autonomy.progress_probe = _probe
 
     # -- public API ----------------------------------------------------------
@@ -1567,40 +1589,46 @@ class DirectTaskSupervisor:
         RUNNING (a redraw, a hung spinner) would otherwise leave the registry
         RUNNING forever: the normal path honours markers only at IDLE.
 
-        Enrolled tasks only, and only on evidence (owner acceptance case 3):
-        * the marker follows the CURRENT dispatch's echo (an older one is
-          stale and rejected);
-        * nothing the agent printed follows it;
-        * the same marker and the same rows below it were observed at least
-          MARKER_STABLE_OBSERVATIONS times over MARKER_STABLE_SECONDS (longer
-          when the CLI's own busy signal, not a redraw, says RUNNING).
-        The terminal write is one guarded UPDATE (completed_at IS NULL), so
-        two supervisors reconcile once; a repeat is a no-op.
+        Enrolled tasks only, and only on strict evidence (owner acceptance
+        case 3; tightened after independent review 5):
+        * the SAME line-anchored match find_marker uses (never a substring in
+          prose or a quoted example), located AFTER the current dispatch's
+          echo -- an older marker is stale and rejected with a receipt;
+        * it is the LAST transcript row: below it only blank rows, box
+          borders and the live composer (no tool output, no FAILED line, no
+          prose, no spinner);
+        * observed identically MARKER_STABLE_OBSERVATIONS times over
+          MARKER_STABLE_SECONDS (300 s when the CLI's own busy signal says
+          RUNNING); ANY invalid observation resets the evidence.
+        The write is a CAS on completed_at IS NULL: exactly one supervisor
+        wins and writes the receipt. A marker that cannot be confirmed for
+        MARKER_ATTENTION_SECONDS is surfaced (wait_reason MARKER_UNCONFIRMED)
+        instead of staying silent; nothing is ever typed.
         """
-        tail = self._tail(task["target"], MARKER_TAIL_LINES)
-        if not isinstance(tail, dict) or "error" in tail:
-            return None
-        output = str(tail.get("output") or "")
-        marker = find_marker(output, task["task_id"])
         key = _MARKER_META + task["task_id"]
-        if marker is None:
-            return None
-        lines = output.splitlines()
-        needle = _collapse(task.get("dispatch_needle") or "")
-        echo = max((i for i, row in enumerate(lines) if needle and needle in _collapse(row)),
-                   default=None)
-        prefix = "TMCP-" + marker[0] + ":"
-        at = max((i for i, row in enumerate(lines)
-                  if prefix in row and task["task_id"] in row), default=None)
-        if echo is None or at is None or at < echo:
-            self._autonomy_receipt(task, "marker_rejected", "STALE",
-                                   {"why": "marker not after the current dispatch echo"})
-            return None
-        after = lines[at + 1:]
-        if any(_AGENT_OUTPUT_LINE.match(row) for row in after):
-            return None  # the agent kept going after it: not final
-        fp = hashlib.sha256(("\n".join([marker[0], marker[1], *after])).encode()).hexdigest()[:16]
+        verdict, evidence = self._marker_evidence(task)
         seen = json.loads(self.store.get_meta(key) or "{}")
+        if verdict != "OK":
+            if verdict == "STALE":
+                event = f"stale:{task['dispatches']}"
+                if seen.get("stale_receipt") != event:
+                    self._autonomy_receipt(task, "marker_rejected", "STALE",
+                                           {"why": "marker precedes the current dispatch echo"})
+                    seen = {"stale_receipt": event}
+                    self.store.set_meta(key, json.dumps(seen))
+            elif verdict == "UNCONFIRMED":
+                first = float(seen.get("unconfirmed_since") or now)
+                seen = {"unconfirmed_since": first, "stale_receipt": seen.get("stale_receipt")}
+                self.store.set_meta(key, json.dumps(seen))
+                if now - first >= MARKER_ATTENTION_SECONDS and task.get("wait_reason") != "MARKER_UNCONFIRMED":
+                    return self.store.update(
+                        task["task_id"], **base, wait_reason="MARKER_UNCONFIRMED",
+                        reason=_clip("a completion marker is on screen but cannot be confirmed "
+                                     "(output or a busy signal follows it); inspect the target"))
+            elif seen.get("fp"):
+                self.store.set_meta(key, json.dumps({"stale_receipt": seen.get("stale_receipt")}))
+            return None
+        outcome, detail, fp = evidence
         if seen.get("fp") != fp:
             self.store.set_meta(key, json.dumps({"fp": fp, "first": now, "count": 1}))
             return None
@@ -1610,19 +1638,58 @@ class DirectTaskSupervisor:
         window = MARKER_STABLE_SECONDS if weak else MARKER_STABLE_SECONDS_STRONG
         if seen["count"] < MARKER_STABLE_OBSERVATIONS or now - float(seen["first"]) < window:
             return None
-        outcome, detail = marker
-        before = self.store.get(task["task_id"])
-        if before is None or before["completed_at"] is not None:
-            return before
-        updated = self.store.update(
-            task["task_id"], **base, state=outcome, completed_at=now, wait_reason="MARKER_RECONCILED",
-            reason=_clip(f"{detail or 'target printed TMCP-' + outcome} (reconciled: marker stable "
-                         f"{int(now - float(seen['first']))}s while the pane read RUNNING)"))
-        if updated is not None and updated.get("completed_at") == now:
+        won = self.store.finish_if_active(
+            task["task_id"], **{**base, "state": outcome, "completed_at": now,
+                                "wait_reason": "MARKER_RECONCILED",
+                                "reason": _clip(f"{detail or 'target printed TMCP-' + outcome} "
+                                                f"(reconciled: marker stable "
+                                                f"{int(now - float(seen['first']))}s while the "
+                                                "pane read RUNNING)")})
+        if won:
             self._autonomy_receipt(task, "marker_reconciled", outcome,
                                    {"stable_seconds": int(now - float(seen["first"])),
                                     "observations": seen["count"], "weak_running": weak})
-        return updated
+        return self.store.get(task["task_id"])
+
+    def _marker_evidence(self, task):
+        """("OK", (outcome, detail, fingerprint)) | ("STALE"|"UNCONFIRMED"|"NONE", None)."""
+        tail = self._tail(task["target"], MARKER_RECONCILE_TAIL_LINES)
+        if not isinstance(tail, dict) or "error" in tail:
+            return "NONE", None
+        lines = str(tail.get("output") or "").splitlines()
+        anchored = re.compile(_MARKER_PREFIX + r"TMCP-(DONE|BLOCKED):[ \t]*"
+                              + re.escape(task["task_id"]) + r"(?![0-9A-Za-z_])")
+        hits = [i for i, row in enumerate(lines) if anchored.match(row)]
+        if not hits:
+            return "NONE", None
+        at = hits[-1]
+        needle = _collapse(task.get("dispatch_needle") or "")
+        echo = max((i for i, row in enumerate(lines) if needle and needle in _collapse(row)),
+                   default=None)
+        if echo is not None and at < echo:
+            return "STALE", None
+        if echo is None:
+            return "UNCONFIRMED", None   # cannot prove it belongs to this dispatch
+        marker = find_marker("\n".join(lines[at:]), task["task_id"])
+        if marker is None:
+            return "NONE", None
+        sent_texts = list(task.get("steps") or []) + [task.get("continue_text") or ""]
+        if any(f"TMCP-{marker[0]}:{task['task_id']}" in _collapse(x) for x in sent_texts):
+            # The dispatched text itself contains this marker: a wrapped echo
+            # row could look like one. Only the IDLE path may decide then.
+            return "UNCONFIRMED", None
+        # No folded rows here: a row under the marker could be a wrapped
+        # reason OR tool output/prose, and only the IDLE path may assume the
+        # former. A long wrapped reason is surfaced as UNCONFIRMED instead.
+        below = lines[at + 1:]
+        detail = _collapse(lines[at][anchored.match(lines[at]).end():]).strip("*`:-–— ")
+        marker = (marker[0], detail)
+        region = _composer_region(below) or []
+        transcript = below[:len(below) - len(region)] if region else below
+        if any(row.strip() and not _BOX_ROW.match(row) for row in transcript):
+            return "UNCONFIRMED", None   # tool output, prose or a spinner follows it
+        fp = hashlib.sha256("\n".join([marker[0], marker[1], str(at - echo)]).encode()).hexdigest()[:16]
+        return "OK", (marker[0], marker[1], fp)
 
     def _autonomy_receipt(self, task, action, decision, detail):
         with contextlib.suppress(Exception):

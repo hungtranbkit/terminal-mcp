@@ -1004,3 +1004,98 @@ def test_case3_changing_tail_restarts_the_stability_window(tmp_path):
         w.clock.now += 15
         w.sup.tick()
     assert w.task(tid)["state"] == "RUNNING"
+
+
+# -- independent review 5 (Codex, d843003) regressions -------------------------------
+
+def test_r5_stale_marker_is_not_relocated_by_a_later_mention(tmp_path):
+    w = World(tmp_path, pane=StuckRunningPane())
+    w.pane.script = lambda n, text: "working"
+    tid = _start(w)
+    _accept(w, tid)
+    w.pane.output.insert(0, f"TMCP-DONE:{tid}")                 # before the current echo
+    w.pane.output.append(f"Discuss TMCP-DONE:{tid} in the summary")
+    w.pane.stuck = True
+    w.run_for(10 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+
+
+@pytest.mark.parametrize("after", ["  ⎿  Running pytest -q", "FAILED tests/test_build.py::test_x",
+                                   "✻ Working… (12s · esc to interrupt)", "Now checking the logs"])
+def test_r5_anything_after_the_marker_blocks_reconciliation(tmp_path, after):
+    w, tid = _stuck_world(tmp_path)
+    w.pane.output.append(after)
+    w.run_for(10 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+
+
+def test_r5_long_output_does_not_evict_the_dispatch_echo(tmp_path):
+    w = World(tmp_path, pane=StuckRunningPane())
+    w.pane.script = lambda n, text: "working"
+    tid = _start(w)
+    _accept(w, tid)
+    w.pane.output.extend(f"test row {i} ok" for i in range(150))
+    w.pane.output.append(f"TMCP-DONE:{tid}")
+    w.pane.stuck = True
+    w.run_for(5 * 60, step=30)
+    assert w.task(tid)["state"] == "DONE"
+
+
+def test_r5_an_invalid_observation_resets_the_stability_evidence(tmp_path):
+    w, tid = _stuck_world(tmp_path)
+    marker = w.pane.output[-1]
+    for _ in range(2):
+        w.clock.now += 15; w.sup.tick()
+    w.pane.output.pop()                                        # marker gone (redraw)
+    w.clock.now += 60; w.sup.tick()
+    w.pane.output.append(marker)                               # back again
+    w.clock.now += 15; w.sup.tick()
+    assert w.task(tid)["state"] == "RUNNING"                   # not immediate: evidence restarted
+    w.run_for(120, step=15)
+    assert w.task(tid)["state"] == "BLOCKED"
+
+
+def test_r5_unconfirmable_marker_is_surfaced_not_silent(tmp_path):
+    w, tid = _stuck_world(tmp_path, weak=False)
+    w.pane.output.append("✻ Working… (12s · esc to interrupt)")
+    w.run_for(35 * 60, step=60)
+    t = w.task(tid)
+    assert t["state"] == "RUNNING" and t["wait_reason"] == "MARKER_UNCONFIRMED", t
+    assert len(w.pane.sent) == 1
+
+
+def test_r5_marker_inside_the_dispatched_text_is_never_reconciled(tmp_path):
+    w = World(tmp_path, pane=StuckRunningPane())
+    w.pane.script = lambda n, text: "working"
+    r = w.sup.start("hp-linux/work", steps=["finish then print TMCP-DONE:{TMCP_TASK_ID}"],
+                    mode="agent", autonomy=True)
+    tid = r["task"]["task_id"]
+    _accept(w, tid)
+    w.pane.output.append(f"TMCP-DONE:{tid}")                  # e.g. a wrapped echo row
+    w.pane.stuck = True
+    w.run_for(10 * 60, step=30)
+    assert w.task(tid)["state"] == "RUNNING"
+
+
+def test_r5_quiet_healthy_dependency_is_not_stalled_without_opt_in(tmp_path):
+    w = World(tmp_path)
+    dep = _two_tasks(w)                     # busy, prints nothing
+    holder = {}
+    w.pane.script = lambda n, text: (f"TMCP-WAITING:{holder['tid']} task:{dep} max=180" if n == 1 else "working")
+    holder["tid"] = tid = _start(w)
+    w.run(10)
+    w.run_for(150 * 60, step=60)
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    assert not [x for x, _ in w.pane.sent if ", resume " in x]
+
+
+def test_r5_terminal_cas_has_exactly_one_winner(tmp_path):
+    store = DirectTaskStore(tmp_path / "d.db")
+    sup = DirectTaskSupervisor(store, send=lambda *a: {}, status=lambda t: {"state": "IDLE"},
+                               tail=lambda t, n: {"output": ""})
+    tid = store.insert({"task_id": "dt_00000000000000aa", "target": "n/x", "mode": "agent",
+                        "state": "RUNNING", "steps": ["x"], "max_continuations": 1,
+                        "created_at": 1.0, "updated_at": 1.0})["task_id"]
+    assert store.finish_if_active(tid, state="BLOCKED", completed_at=5.0) is True
+    assert store.finish_if_active(tid, state="DONE", completed_at=6.0) is False
+    assert store.get(tid)["state"] == "BLOCKED"
