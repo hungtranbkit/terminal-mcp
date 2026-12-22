@@ -2953,8 +2953,9 @@ def make_autonomy_engine(direct_store: Any, *, env: dict | None = None) -> Any:
 
     Rollout gate: this code ships dark. With the switch off no task can enroll
     (start(autonomy=...) answers AUTONOMY_NOT_ENABLED) and every task takes the
-    pre-VNext path. No CI resolver is wired on the controller (no gh there):
-    a TMCP-WAITING on ci:... is rejected and the task continues as before.
+    pre-VNext path. CI waits (ci:owner/repo@sha) are answered read-only by
+    the host's `gh` for repositories in TERMINAL_MCP_CI_REPOS only; without
+    that allowlist a TMCP-WAITING on ci:... is rejected (NO_CI_RESOLVER).
     """
     env = os.environ if env is None else env
     if str(env.get("TERMINAL_MCP_AUTONOMY", "")).strip() != "1":
@@ -2962,9 +2963,11 @@ def make_autonomy_engine(direct_store: Any, *, env: dict | None = None) -> Any:
     from .autonomy import AutonomyStore
     from .autonomy_engine import AutonomyEngine
     from .muse_queue import MuseTaskStore
+    from .ci_resolver import make_ci_resolver
     muse = MuseTaskStore()
     return AutonomyEngine(AutonomyStore(), task_lookup=direct_store.get,
-                          muse_submit=muse.submit, muse_get=muse.get)
+                          muse_submit=muse.submit, muse_get=muse.get,
+                          ci_resolver=make_ci_resolver(env))
 
 
 def make_direct_task_supervisor(tools: "CompactTerminalTools", store: Any, *,
