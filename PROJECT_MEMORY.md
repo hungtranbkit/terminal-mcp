@@ -5,7 +5,7 @@
 main = de8de18 (chỉ thêm docs sau 8926946). Bản đang chạy trên controller là 8926946. Kiểm toán hậu merge 2026-12-19 kết luận **HOLD**: nhận nhầm WAITING_INPUT khi agent chỉ viết về đăng nhập/hạn mức, và ngưỡng đĩa 20 GiB.
 
 PR mở, đều chưa merge và chưa triển khai:
-- [#209](https://github.com/hungtranbkit/terminal-mcp/pull/209) Autonomous Execution VNext (draft, head 3867039).
+- [#209](https://github.com/hungtranbkit/terminal-mcp/pull/209) Autonomous Execution VNext (draft, head e436cf0).
   - Bộ phân loại blocker tất định; RECOVERING/WAITING_DEPENDENCY tách khỏi blocker thật của owner.
   - Phục hồi có ngân sách, circuit breaker, fencing; Muse theo mẫu cố định; marker TMCP-WAITING.
   - **Tắt mặc định**: chỉ bật khi `TERMINAL_MCP_AUTONOMY=1`, qua một cổng rollout riêng.
@@ -37,3 +37,16 @@ Nối thêm vào lịch sử theo ngày. Tóm tắt phát hiện, căn cứ, quy
   - classify_blocker ~30 µs; tick 2.21→2.23 ms.
   - Codex tìm 10 lỗi P1/P2 qua 3 vòng, đều đã sửa kèm test hồi quy (test đỏ trên commit cũ); vòng 4 "No findings".
   - Tắt mặc định, chưa triển khai.
+- 2026-12-22 · Owner bổ sung 3 ca nghiệm thu, vẫn trong cùng task: d843003 → e436cf0.
+  - Ca 1, phụ thuộc regression chạy lâu:
+    - task được đánh thức theo sự kiện, 0 lượt agent chỉ để hỏi trạng thái;
+    - tiếp tục 3 s sau khi phụ thuộc xong;
+    - phát hiện treo là tùy chọn (`stall=`), để build im lặng nhưng vẫn khỏe không bị báo treo nhầm.
+  - Ca 2, bàn giao build: chỉ build 1 lần; mỗi task chờ được tiếp tục đúng 1 lần, kể cả khi có 2 supervisor và sự kiện trùng.
+  - Ca 3, agent in TMCP-BLOCKED nhưng registry vẫn RUNNING:
+    - registry được đối soát sau 75 s;
+    - marker phải nằm sau bản echo của lần dispatch hiện tại, là dòng cuối, và ổn định;
+    - ghi kết quả qua CAS `finish_if_active`;
+    - nếu không xác nhận được marker, sau 30 phút báo MARKER_UNCONFIRMED.
+  - Codex review thêm 6 vòng trên phần bổ sung, tổng 10 vòng: 7 P1, 7 P2, 4 P3, đều đã sửa kèm test; vòng 7b1cfd7 cho "No findings".
+  - Rủi ro còn lại (đã ghi chú): thay đổi xuất hiện rồi biến mất giữa hai lần lấy mẫu sẽ không được thấy.
