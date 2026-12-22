@@ -1728,6 +1728,29 @@ class DirectTaskSupervisor:
             return {}
         return value if isinstance(value, dict) else {}
 
+    def _live_workers(self, task_id: str, output: str, now: float):
+        """(rows, first_seen) while background-agent rows are live, else None.
+
+        Live means the rows changed within WORKERS_FROZEN_SECONDS (their
+        timers and token counters move); a frozen list is stale display."""
+        key = _WORKERS_META + task_id
+        rows = [row.strip() for row in output.splitlines()[-40:] if _WORKER_ROW.match(row)]
+        if not rows:
+            if self.store.get_meta(key):
+                self.store.set_meta(key, "")
+            return None
+        fp = hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+        try:
+            seen = json.loads(self.store.get_meta(key) or "{}")
+        except ValueError:
+            seen = {}
+        since = float(seen.get("since") or now)
+        if seen.get("fp") != fp:
+            self.store.set_meta(key, json.dumps({"fp": fp, "changed_at": now, "since": since}))
+        elif now - float(seen.get("changed_at") or now) >= WORKERS_FROZEN_SECONDS:
+            return None
+        return rows, since
+
     def _hold_for_background_workers(self, task, output, base, now):
         """Live background agents => not idle: hold, send nothing.
 
@@ -1736,19 +1759,10 @@ class DirectTaskSupervisor:
         does not hold the task. Workers alive past WORKERS_ATTENTION_SECONDS
         are surfaced as BACKGROUND_WORKERS_STALLED -- still nothing is sent,
         never a blind Enter."""
-        key = _WORKERS_META + task["task_id"]
-        rows = [row.strip() for row in output.splitlines()[-40:] if _WORKER_ROW.match(row)]
-        if not rows:
-            if self.store.get_meta(key):
-                self.store.set_meta(key, "")
+        live = self._live_workers(task["task_id"], output, now)
+        if not live:
             return None
-        fp = hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
-        seen = json.loads(self.store.get_meta(key) or "{}")
-        since = float(seen.get("since") or now)
-        if seen.get("fp") != fp:
-            self.store.set_meta(key, json.dumps({"fp": fp, "changed_at": now, "since": since}))
-        elif now - float(seen.get("changed_at") or now) >= WORKERS_FROZEN_SECONDS:
-            return None                                   # frozen list: not live work
+        rows, since = live
         stalled = now - since >= WORKERS_ATTENTION_SECONDS
         return self.store.update(
             task["task_id"], **base, idle_since=None,
@@ -1948,6 +1962,12 @@ class DirectTaskSupervisor:
         next_at = self._refusals(task_id).get("next_at")
         if next_at is not None and now < float(next_at):
             return self.store.update(task_id, **base)     # paced after a guard refusal
+        if task["mode"] == "agent":
+            tail = self._tail(task["target"], MARKER_TAIL_LINES)
+            if "error" not in tail and self._live_workers(task_id, str(tail.get("output") or ""), now):
+                # Background agents still running: not idle. The pending
+                # resume (and the wait state/reason) stay as they are.
+                return self.store.update(task_id, **base)
         task = self.store.update(task_id, **base)
         task = self._dispatch({**task, "dispatches": dispatches, "receipt": receipt}, now,
                               override=(decision["resume"], decision["needle"]),
@@ -2158,6 +2178,11 @@ class DirectTaskSupervisor:
             return self.store.update(task["task_id"], **base, idle_since=now)
         if now - task["idle_since"] < self.settle_seconds:
             return self.store.update(task["task_id"], **base)
+        # The dispatch below is bound to the row this decision was made on:
+        # if another supervisor sent the next step meanwhile, the claim's CAS
+        # fails instead of chaining a second step without fresh evidence
+        # (review 18, pre-existing race).
+        decided = (task["dispatches"], task.get("receipt"))
         task = self.store.update(task["task_id"], **base)
         tail = self._tail(task["target"], MARKER_TAIL_LINES)
         notice = (usage_limit_notice(str(tail.get("output") or ""), task.get("dispatch_needle") or "")
@@ -2187,7 +2212,7 @@ class DirectTaskSupervisor:
         if next_at is not None and now < float(next_at):
             return self.store.update(task["task_id"], **base, idle_since=None,
                                      wait_reason="TARGET_NOT_IDLE")
-        return self._dispatch(task, now)
+        return self._dispatch({**task, "dispatches": decided[0], "receipt": decided[1]}, now)
 
 
 class DirectTaskLoop:

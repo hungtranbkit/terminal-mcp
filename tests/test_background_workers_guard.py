@@ -335,3 +335,67 @@ def test_in_flight_resume_claim_is_not_settled_by_a_sweep(tmp_path):
     assert calls == []                               # claim in flight: not evidence
     w.engine._sweep_claimed({"task_id": "dt_x", "receipt": "DISPATCH_UNCERTAIN", "dispatch_needle": "n"})
     assert calls == ["DISPATCH_UNCERTAIN"]           # crash-recovered claim still settles (review 2)
+
+
+# --- independent review 18 regressions ----------------------------------------
+
+def test_dependency_resume_waits_for_live_background_workers(tmp_path):
+    from tests.test_autonomy_vnext import World, _two_tasks
+    w = World(tmp_path)
+    dep = _two_tasks(w)
+    holder = {}
+    w.pane.script = lambda n, text: (f"TMCP-WAITING:{holder['tid']} task:{dep}" if n == 1 else
+                                     ("TMCP-DONE:" + holder["tid"] if ", resume 1/" in text else "working"))
+    holder["tid"] = tid = w.sup.start("hp-linux/work", text="do the work", mode="agent",
+                                      autonomy=True)["task"]["task_id"]
+    w.run(10)
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    ticks = {"n": 0}
+    main_tail = w.pane.tail
+
+    def tail_with_workers(target, lines):               # timers move on every read
+        ticks["n"] += 1
+        out = main_tail(target, lines)
+        if ticks.get("live", True):
+            out = {"output": out["output"] + "\n" + worker("general-purpose", "Running suite", 300 + ticks["n"])}
+        return out
+    w.sup._tail = lambda target, lines: (w.other.tail(target, lines) if target.endswith("dep")
+                                         else tail_with_workers(target, lines))
+    w.sup.complete(dep, outcome="DONE", reason="dependency finished")
+    w.run(20)
+    assert not [x for x, _ in w.pane.sent if ", resume 1/" in x]
+    assert w.task(tid)["state"] == "WAITING_DEPENDENCY"
+    ticks["live"] = False
+    w.run(10)
+    resumes = [x for x, _ in w.pane.sent if ", resume 1/" in x]
+    assert len(resumes) == 1 and "dependency DONE" in resumes[0]
+
+
+def test_settled_dispatch_is_bound_to_the_row_it_was_decided_on(tmp_path):
+    clock = Clock()
+    pane = WorkersPane()
+    store = DirectTaskStore(tmp_path / "d.db")
+    sup = DirectTaskSupervisor(store, send=pane.send, status=pane.status, tail=pane.tail,
+                               clock=clock, settle_seconds=5)
+    tid = sup.start("hp-linux/w", steps=["A", "B", "C"], mode="agent")["task"]["task_id"]
+    for _ in range(30):
+        _run(sup, clock, 1)
+        if pane.sent and pane.busy == 0 and pane.output and pane.output[-1].startswith("turn finished"):
+            break
+    assert len(pane.sent) == 1
+    real_status = sup._status
+    fired = {"done": False}
+
+    def racing_status(target):                       # another supervisor sends B meanwhile,
+        row = sup.store.get(tid)                     # after this tick read the row
+        if (not fired["done"] and row["idle_since"] is not None
+                and clock.now - row["idle_since"] >= 5):
+            fired["done"] = True
+            sup.store.update(tid, dispatches=row["dispatches"] + 1, receipt="SUBMIT_CONFIRMED")
+        return real_status(target)
+    sup._status = racing_status
+    for _ in range(6):
+        _run(sup, clock, 1)
+        if fired["done"]:
+            break
+    assert fired["done"] and len(pane.sent) == 1     # this supervisor did not chain step C
