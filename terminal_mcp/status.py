@@ -29,9 +29,23 @@ WAIT_PATTERNS = tuple(
         # mentioning login or a usage limit does not read as WAITING_INPUT.
         r"enter the code from your browser",
         r"press enter to open the browser",
-        r"authentication required.*(?:sign in|log in)",
-        r"weekly usage limit.*(?:resets|try again)",
-        r"usage limit reached.*(?:resets|try again)",
+        # The auth/quota notices are ANCHORED to the start of the row: the
+        # CLI prints them as their own line, optionally behind a notice glyph
+        # (■ ⎿ ✗ ⚠ │). Unanchored (#201) they matched agent PROSE anywhere in
+        # the last four rows -- "• ...return 401 'Authentication required -
+        # please sign in'", "⏺ ...weekly usage limit banner (resets Monday)"
+        # -- and blocked dispatch to idle or RUNNING sessions (2026-12-19
+        # post-merge audit P1-1). Agent-prose bullets (• ⏺ ●) are deliberately
+        # NOT accepted as a prefix.
+        # A provider name may lead the notice ("⎿  Claude usage limit
+        # reached", as direct_task._USAGE_LIMIT accepts) but ONLY behind a
+        # notice glyph: a bare row starting "Codex weekly usage limit..." is
+        # far more often the wrapped second line of agent prose.
+        # Residual, documented: a wrapped prose row that itself begins with
+        # the bare notice wording can still match (much narrower than #201).
+        r"^(?:[■⎿✗⚠│][■⎿✗⚠│ \t]*(?:(?:claude(?: ai)?|codex)\s+)?|[ \t]*)authentication required\b.*(?:sign in|log in)",
+        r"^(?:[■⎿✗⚠│][■⎿✗⚠│ \t]*(?:(?:claude(?: ai)?|codex)\s+)?|[ \t]*)weekly usage limit\b.*(?:resets|try again)",
+        r"^(?:[■⎿✗⚠│][■⎿✗⚠│ \t]*(?:(?:claude(?: ai)?|codex)\s+)?|[ \t]*)usage limit reached\b.*(?:resets|try again)",
         # Claude Code's own multi-choice selection widget (numbered options,
         # arrow-key/Tab navigation, Enter to accept the highlighted choice).
         # These three are the widget's UI-chrome strings, live-verified
