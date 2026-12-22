@@ -568,3 +568,19 @@ def test_usage_reset_beyond_the_window_escalates_now_not_after_days(tmp_path):
     assert t["state"] == "BLOCKED" and "beyond the" in t["reason"], t
     assert not [x for x, _ in w.pane.sent if ", resume " in x]
 
+
+
+# -- rollout gate: dark by default ------------------------------------------------
+
+def test_engine_is_off_unless_explicitly_switched_on(tmp_path, monkeypatch):
+    from terminal_mcp.compact_tools import _valid_autonomy_arg, make_autonomy_engine
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    store = DirectTaskStore(tmp_path / "d.db")
+    assert make_autonomy_engine(store, env={}) is None
+    assert make_autonomy_engine(store, env={"TERMINAL_MCP_AUTONOMY": "true"}) is None
+    engine = make_autonomy_engine(store, env={"TERMINAL_MCP_AUTONOMY": "1"})
+    assert isinstance(engine, AutonomyEngine)
+    assert (tmp_path / "terminal-mcp" / "autonomy.db").exists()
+    assert _valid_autonomy_arg(True) and _valid_autonomy_arg(["probe", "wait"])
+    for bad in ("yes", ["x"] * 13, [1], [""], {"probe": 1}):
+        assert not _valid_autonomy_arg(bad)

@@ -1386,7 +1386,7 @@ class CompactTerminalTools:
             return self._supervised_start(
                 target, text, timeout=timeout,
                 request_key=idempotency_key if idempotency_key is not None else request_key,
-                title=title, metadata=metadata)
+                title=title, metadata=metadata, autonomy=(args or {}).get("autonomy"))
 
         # Codex start is an immediate guarded dispatch, regardless of the
         # historical queue opt-in. Never enqueue an idle Codex as a fallback.
@@ -1689,12 +1689,17 @@ class CompactTerminalTools:
             steps = args.get("steps")
             if steps is not None and not isinstance(steps, list):
                 return {"status": "FAILED", "error": "INVALID_STEPS", "action": action}
+            autonomy = args.get("autonomy")
+            if autonomy is not None and not _valid_autonomy_arg(autonomy):
+                return {"status": "FAILED", "error": "INVALID_AUTONOMY", "action": action,
+                        "accepted": "true, or a list of recovery actions"}
             result = self.direct_tasks.start(
                 target.strip(), text=text, steps=steps,
                 max_continuations=args.get("max_continuations"),
                 continue_text=args.get("continue_text"),
                 mode=str(args.get("mode") or "auto"),
-                idempotency_key=idempotency_key)
+                idempotency_key=idempotency_key,
+                **({"autonomy": autonomy, "autonomy_by": "mcp:supervise"} if autonomy else {}))
             if (self.task_labels is not None and isinstance(result, dict)
                     and not result.get("error") and result.get("status") != "FAILED"):
                 node_id, name = self.task_labels.split_target(target)
@@ -1730,7 +1735,8 @@ class CompactTerminalTools:
 
     def _supervised_start(self, target: str, text: str, *, timeout: float,
                           request_key: str | None, title: str | None = None,
-                          metadata: dict | None = None) -> dict[str, Any]:
+                          metadata: dict | None = None,
+                          autonomy: Any = None) -> dict[str, Any]:
         """`action=start` as a durable, deduplicated, idle-guarded task.
 
         Order matters: (1) replay of a known key returns the SAME task and
@@ -1744,6 +1750,9 @@ class CompactTerminalTools:
         if request_key is not None and (not isinstance(request_key, str) or
                 not request_key or len(request_key) > 200 or "\x00" in request_key):
             return {"status": "FAILED", "error": "INVALID_IDEMPOTENCY_KEY"}
+        if autonomy is not None and not _valid_autonomy_arg(autonomy):
+            return {"status": "FAILED", "error": "INVALID_AUTONOMY", "dispatched": False,
+                    "accepted": "true, or a list of recovery actions"}
         key = request_key or str(uuid.uuid4())
         base = {"action": "start", "mode": "supervised", "session": target,
                 "request_key": key, "client_polling": False}
@@ -1783,7 +1792,9 @@ class CompactTerminalTools:
         if before.get("state") != "IDLE" or before.get("input_required"):
             return {**base, "status": "FAILED", "error": "DIRECT_TARGET_NOT_IDLE", "dispatched": False,
                     "task_state": before.get("state", "UNKNOWN")}
-        result = supervisor.start(target, text=text, idempotency_key=task_key, require_idle=True)
+        result = supervisor.start(target, text=text, idempotency_key=task_key, require_idle=True,
+                                  **({"autonomy": autonomy, "autonomy_by": "mcp:start"}
+                                     if autonomy else {}))
         if result.get("deduplicated"):
             # Lost a race with a concurrent start under the same key: the
             # store dedups on the key alone, so re-check the content here or
@@ -2929,10 +2940,37 @@ class CompactTerminalTools:
         return response
 
 
+def _valid_autonomy_arg(value: Any) -> bool:
+    """Opt-in shape only; the scope itself is validated by the supervisor."""
+    if isinstance(value, bool):
+        return True
+    return (isinstance(value, list) and 0 < len(value) <= 12
+            and all(isinstance(item, str) and 0 < len(item) <= 40 for item in value))
+
+
+def make_autonomy_engine(direct_store: Any, *, env: dict | None = None) -> Any:
+    """Autonomy VNext engine, or None. OFF unless TERMINAL_MCP_AUTONOMY=1.
+
+    Rollout gate: this code ships dark. With the switch off no task can enroll
+    (start(autonomy=...) answers AUTONOMY_NOT_ENABLED) and every task takes the
+    pre-VNext path. No CI resolver is wired on the controller (no gh there):
+    a TMCP-WAITING on ci:... is rejected and the task continues as before.
+    """
+    env = os.environ if env is None else env
+    if str(env.get("TERMINAL_MCP_AUTONOMY", "")).strip() != "1":
+        return None
+    from .autonomy import AutonomyStore
+    from .autonomy_engine import AutonomyEngine
+    from .muse_queue import MuseTaskStore
+    muse = MuseTaskStore()
+    return AutonomyEngine(AutonomyStore(), task_lookup=direct_store.get,
+                          muse_submit=muse.submit, muse_get=muse.get)
+
+
 def make_direct_task_supervisor(tools: "CompactTerminalTools", store: Any, *,
                                 accept_wait_seconds: float = 6.0, clock: Any = None,
                                 sleep: Any = None, admit: Any = None,
-                                repo_probe: Any = None) -> Any:
+                                repo_probe: Any = None, autonomy: Any = None) -> Any:
     """Production wiring for DirectTaskSupervisor (one place, also used by tests).
 
     Every dispatch and observation goes through `tools`' own guarded, bounded
@@ -2950,6 +2988,8 @@ def make_direct_task_supervisor(tools: "CompactTerminalTools", store: Any, *,
         extra["admit"] = admit
     if repo_probe is not None:
         extra["repo_probe"] = repo_probe
+    if autonomy is not None:
+        extra["autonomy"] = autonomy
     return DirectTaskSupervisor(
         store,
         send=lambda target, text, key: tools.send_task(target, text, idempotency_key=key),
