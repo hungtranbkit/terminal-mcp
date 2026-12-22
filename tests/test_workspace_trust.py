@@ -432,3 +432,14 @@ def test_r12_rollback_reports_false_when_it_cannot_prove_removal(world, monkeypa
     path = world.home / ".codex" / "config.toml"
     path.write_text(path.read_text() + f'\n[projects."{world.repo.resolve()}"]\ntrust_level = "trusted"   # by hand\n')
     assert W._rollback("codex", world.home, world.repo.resolve()) is False
+
+
+def test_r13_rollback_never_moves_keys_into_another_project(world):
+    path = world.home / ".codex" / "config.toml"
+    target = world.repo.resolve()
+    path.write_text(path.read_text() + f'\n[projects."{target}"]\ntrust_level = "trusted"\ncustom_setting = true\n')
+    before = path.read_bytes()
+    assert W._rollback("codex", world.home, target) is False
+    assert path.read_bytes() == before
+    import tomllib
+    assert "custom_setting" not in tomllib.loads(path.read_text())["projects"]["/elsewhere"]

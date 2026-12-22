@@ -184,8 +184,18 @@ def _rollback(agent_type: str, home: Path, target: Path) -> bool:
             block = f'\n[projects."{target}"]\ntrust_level = "trusted"\n'
             at = text.rfind(block)
             if at >= 0:
-                _atomic_replace(path, text[:at] + text[at + len(block):], before,
-                                hashlib.sha256(raw).hexdigest())
+                import tomllib
+                candidate = text[:at] + text[at + len(block):]
+                expected = tomllib.loads(text)
+                if not isinstance(expected.get("projects", {}).get(str(target)), dict) or \
+                        expected["projects"][str(target)] != {"trust_level": "trusted"}:
+                    return False                 # someone added settings to it: not ours alone
+                del expected["projects"][str(target)]
+                if not expected["projects"]:
+                    del expected["projects"]
+                if tomllib.loads(candidate) != expected:
+                    return False                 # removal would change anything else: refuse
+                _atomic_replace(path, candidate, before, hashlib.sha256(raw).hexdigest())
             entry = _toml_projects(path.read_text(encoding="utf-8")).get(str(target))
             return not (isinstance(entry, dict) and entry.get("trust_level") == "trusted")
         except RuntimeError:
