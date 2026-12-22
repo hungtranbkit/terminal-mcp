@@ -39,7 +39,7 @@ def _delegation_use(store: MuseTaskStore, args: argparse.Namespace) -> dict:
         raise MuseQueueError("TASK_FINISHED", f"{args.task_id} is {task.get('status')}")
     token = sys.stdin.readline().strip()
     try:
-        answer = DelegationStore(args.delegation_db).use(
+        answer = DelegationStore().use(          # the controller's fixed store only
             token, audience="muse", action=args.action, resource=f"muse:{args.task_id}",
             use_key=f"muse:{args.task_id}:{args.action}", used_by="muse")
     except DelegationError as exc:
@@ -106,7 +106,6 @@ def main(argv: list[str] | None = None) -> int:
         help="consume an owner delegation (token on stdin) for one action on this task")
     p.add_argument("task_id")
     p.add_argument("--action", required=True)
-    p.add_argument("--delegation-db", default=None)
 
     args = parser.parse_args(argv)
     try:

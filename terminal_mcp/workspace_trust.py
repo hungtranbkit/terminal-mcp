@@ -36,6 +36,7 @@ on a validated path, through configuration the CLI itself documents.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -69,12 +70,12 @@ def designated_roots(config: Any, env: dict | None = None) -> tuple[str, ...]:
     roots += [r for r in str(env.get(ROOTS_ENV, "")).split(os.pathsep) if r.strip()]
     out: list[str] = []
     for root in roots:
-        path = Path(root).expanduser()
-        if not path.is_absolute():
-            continue
         try:
+            path = Path(root).expanduser()
+            if not path.is_absolute():
+                continue
             resolved = path.resolve(strict=True)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             continue
         if str(resolved) in _NEVER or resolved == Path.home().resolve():
             continue
@@ -119,20 +120,79 @@ def preflight(agent_type: str, cwd: str | os.PathLike[str], config: Any, *,
             return {"state": BLOCKED, "code": "UNSAFE_PATH_TEXT"}
     home = Path(home) if home is not None else Path.home()
     target = project.path if agent_type == "claude" else project.repo_root
+    pinned = _identity(project)
+    if pinned is None:
+        return {"state": BLOCKED, "code": "PROJECT_IDENTITY_UNAVAILABLE"}
+
+    def still_same() -> bool:
+        # TOCTOU (independent review 11): the exact directories validated
+        # must still be the ones at these paths, and still validate.
+        if _identity(project) != pinned:
+            return False
+        try:
+            again = validate_project_directory(project.path, allowed_roots=allowed,
+                                               trusted_project_roots=roots)
+        except LaunchPolicyError:
+            return False
+        return (again.repo_root, again.common_dir, again.canonical_repo_root) == (
+            project.repo_root, project.common_dir, project.canonical_repo_root)
+
     try:
         if agent_type == "claude":
-            result = _claude(home / ".claude.json", target, apply)
+            result = _claude(home / ".claude.json", target, apply, still_same)
         else:
-            result = _codex(home / ".codex" / "config.toml", target, apply)
+            result = _codex(home / ".codex" / "config.toml", target, apply, still_same)
     except Exception as exc:  # noqa: BLE001 -- never break a launch on this
         return {"state": BLOCKED, "code": "TRUST_WRITE_FAILED", "detail": type(exc).__name__}
+    if result.get("applied") and not still_same():
+        rolled = _rollback(agent_type, home, target)
+        return {"state": BLOCKED, "code": "PROJECT_CHANGED_DURING_TRUST", "rolled_back": rolled}
     return {**result, "agent": agent_type, "path": str(target),
             "canonical_root": str(project.canonical_repo_root)}
 
 
+def _identity(project: Any) -> tuple | None:
+    try:
+        return tuple((st.st_dev, st.st_ino, st.st_uid) for st in (
+            os.stat(project.path), os.stat(project.repo_root), os.stat(project.common_dir),
+            os.stat(project.canonical_repo_root)))
+    except OSError:
+        return None
+
+
+def _rollback(agent_type: str, home: Path, target: Path) -> bool:
+    """Remove ONLY the entry this call added (best effort, same safe writer)."""
+    try:
+        if agent_type == "claude":
+            path = home / ".claude.json"
+            before = os.stat(path)
+            data = json.loads(path.read_bytes())
+            entry = (data.get("projects") or {}).get(str(target))
+            if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+                entry["hasTrustDialogAccepted"] = False
+                _atomic_replace(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", before,
+                                hashlib.sha256(path.read_bytes()).hexdigest())
+            return True
+        path = home / ".codex" / "config.toml"
+        before = os.stat(path)
+        raw = path.read_bytes()
+        block = f'\n[projects."{target}"]\ntrust_level = "trusted"\n'.encode()
+        if raw.endswith(block):
+            _atomic_replace(path, raw[: -len(block)].decode("utf-8"), before,
+                            hashlib.sha256(raw).hexdigest())
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # -- agent-specific writers ---------------------------------------------------
 
-def _atomic_replace(path: Path, text: str, before: os.stat_result | None) -> None:
+def _atomic_replace(path: Path, text: str, before: os.stat_result | None,
+                    before_hash: str | None = None) -> None:
+    """Write-temp, fsync, then rename only if the file is byte-identical to
+    what was read (size+mtime AND sha256, re-read immediately before the
+    rename). Residual: a write landing in the microseconds between that
+    re-read and rename is lost; the CLI then simply shows its prompt once."""
     mode = stat.S_IMODE(before.st_mode) if before is not None else 0o600
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.tmcp-", dir=str(path.parent))
     try:
@@ -145,6 +205,9 @@ def _atomic_replace(path: Path, text: str, before: os.stat_result | None) -> Non
         if (before is None) != (now is None) or (
                 before is not None and (now.st_mtime_ns, now.st_size) != (before.st_mtime_ns, before.st_size)):
             raise RuntimeError("CONCURRENT_CHANGE")
+        if before is not None and before_hash is not None and \
+                hashlib.sha256(path.read_bytes()).hexdigest() != before_hash:
+            raise RuntimeError("CONCURRENT_CHANGE")
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -154,12 +217,16 @@ def _atomic_replace(path: Path, text: str, before: os.stat_result | None) -> Non
         raise
 
 
-def _claude(config_path: Path, target: Path, apply: bool) -> dict[str, Any]:
+def _claude(config_path: Path, target: Path, apply: bool, still_same=lambda: True) -> dict[str, Any]:
     for attempt in range(3):
-        before = os.stat(config_path) if config_path.exists() else None
-        if before is not None and (config_path.is_symlink() or before.st_uid != os.getuid()):
+        if config_path.is_symlink():
             return {"state": BLOCKED, "code": "AGENT_CONFIG_NOT_OWNED"}
-        data = json.loads(config_path.read_text(encoding="utf-8")) if before is not None else {}
+        before = os.stat(config_path) if config_path.exists() else None
+        if before is not None and before.st_uid != os.getuid():
+            return {"state": BLOCKED, "code": "AGENT_CONFIG_NOT_OWNED"}
+        raw = config_path.read_bytes() if before is not None else b""
+        digest = hashlib.sha256(raw).hexdigest()
+        data = json.loads(raw.decode("utf-8")) if before is not None else {}
         if not isinstance(data, dict):
             return {"state": BLOCKED, "code": "AGENT_CONFIG_UNREADABLE"}
         projects = data.setdefault("projects", {})
@@ -173,8 +240,10 @@ def _claude(config_path: Path, target: Path, apply: bool) -> dict[str, Any]:
         entry = dict(entry) if isinstance(entry, dict) else {}
         entry["hasTrustDialogAccepted"] = True
         projects[str(target)] = entry
+        if not still_same():
+            return {"state": BLOCKED, "code": "PROJECT_CHANGED_DURING_TRUST"}
         try:
-            _atomic_replace(config_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", before)
+            _atomic_replace(config_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", before, digest)
         except RuntimeError:
             continue                                   # the CLI wrote meanwhile: re-read, retry
         return {"state": READY, "code": "TRUST_APPLIED", "applied": True}
@@ -188,12 +257,16 @@ def _toml_projects(text: str) -> dict[str, Any]:
     return projects if isinstance(projects, dict) else {}
 
 
-def _codex(config_path: Path, target: Path, apply: bool) -> dict[str, Any]:
+def _codex(config_path: Path, target: Path, apply: bool, still_same=lambda: True) -> dict[str, Any]:
     for attempt in range(3):
-        before = os.stat(config_path) if config_path.exists() else None
-        if before is not None and (config_path.is_symlink() or before.st_uid != os.getuid()):
+        if config_path.is_symlink():
             return {"state": BLOCKED, "code": "AGENT_CONFIG_NOT_OWNED"}
-        text = config_path.read_text(encoding="utf-8") if before is not None else ""
+        before = os.stat(config_path) if config_path.exists() else None
+        if before is not None and before.st_uid != os.getuid():
+            return {"state": BLOCKED, "code": "AGENT_CONFIG_NOT_OWNED"}
+        raw = config_path.read_bytes() if before is not None else b""
+        digest = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8")
         try:
             projects = _toml_projects(text)
         except Exception:  # noqa: BLE001 -- never rewrite a file we cannot parse
@@ -211,9 +284,11 @@ def _codex(config_path: Path, target: Path, apply: bool) -> dict[str, Any]:
         new_text = (text if text.endswith("\n") or not text else text + "\n") + block
         if _toml_projects(new_text).get(str(target), {}).get("trust_level") != "trusted":
             return {"state": BLOCKED, "code": "AGENT_CONFIG_UNREADABLE"}
+        if not still_same():
+            return {"state": BLOCKED, "code": "PROJECT_CHANGED_DURING_TRUST"}
         config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            _atomic_replace(config_path, new_text, before)
+            _atomic_replace(config_path, new_text, before, digest)
         except RuntimeError:
             continue
         return {"state": READY, "code": "TRUST_APPLIED", "applied": True}

@@ -18,6 +18,14 @@ authorization (docs/MUSE_BRIDGE.md). This module is the missing path:
   answered from the first use, never consumed twice, never re-asked.
 * Every issue/use/refusal/revoke is an append-only, hash-chained receipt.
 
+Threat model (stated, not hidden): issuance through TMCP's surfaces needs
+the verified owner identity, and receivers read only the controller's
+fixed store. On a single-user host a process running as that same Unix
+user can still read the key and write the database directly -- exactly as
+it can write muse_tasks.db or any other controller state today. Closing
+that needs a separate OS account for the controller (privilege separation),
+which is an owner infrastructure decision, not something this module does.
+
 Integrity: the scope is stored canonically with its sha256 and an HMAC
 over (id, digest) under a controller key (0600). A token is only a
 reference -- the stored scope is authoritative -- and a row whose digest
@@ -120,12 +128,13 @@ def _digest(scope: dict[str, Any]) -> str:
 
 
 def default_delegation_path() -> Path:
-    override = os.environ.get("TERMINAL_MCP_DELEGATION_DB")
-    if override:
-        return Path(override).expanduser()
-    state_home = os.environ.get("XDG_STATE_HOME")
-    base = Path(state_home).expanduser() if state_home else Path.home() / ".local" / "state"
-    return base / "terminal-mcp" / "delegations.db"
+    """The controller's one delegation store: under the account's REAL home
+    (passwd entry), never HOME/XDG_STATE_HOME/an argument -- a receiving
+    agent controls those, and must not be able to point verification at a
+    database (and key) it fabricated (independent review 11)."""
+    import pwd
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    return home / ".local" / "state" / "terminal-mcp" / "delegations.db"
 
 
 def _load_key(path: Path) -> bytes:

@@ -214,7 +214,7 @@ def _dashboard(monkeypatch, tmp_path, identity, cf=True):
     from terminal_mcp.dashboard import register_dashboard
     from terminal_mcp.mcp_app import build_mcp
     from tests.test_dashboard import _cf_access_config, input_config  # noqa: F401
-    monkeypatch.setenv("TERMINAL_MCP_DELEGATION_DB", str(tmp_path / "state" / "delegations.db"))
+    monkeypatch.setattr(D, "default_delegation_path", lambda: tmp_path / "state" / "delegations.db")
     monkeypatch.setattr(dashboard_module, "verify_access_assertion", lambda token, **kw: identity)
     config = _cf_access_config()
     if not cf:
@@ -250,7 +250,7 @@ def test_dashboard_issue_without_assertion_is_refused(monkeypatch, tmp_path):
     client = _dashboard(monkeypatch, tmp_path, None)
     r = client.post("/dashboard/api/delegations", json=BODY)
     assert r.status_code == 403
-    assert not (tmp_path / "state" / "delegations.db").exists()
+    assert not (tmp_path / "state" / "delegations.db").exists()  # nothing created
 
 
 def test_dashboard_issue_refused_when_access_is_not_configured(monkeypatch, tmp_path):
@@ -295,13 +295,14 @@ def test_no_agent_reachable_surface_can_issue_a_delegation():
 def test_cli_reads_token_from_stdin_and_fails_closed(store, monkeypatch, capsys):
     import io
     from terminal_mcp import delegation_cli
+    monkeypatch.setattr(D, "default_delegation_path", lambda: store.path)
     token = issue(store)["token"]
     monkeypatch.setattr("sys.stdin", io.StringIO(token + "\n"))
-    rc = delegation_cli.main(["--db", str(store.path), "verify", "--audience", "muse",
+    rc = delegation_cli.main(["verify", "--audience", "muse",
                               "--action", "dismiss_obsolete_prompt", "--resource", MUSE])
     assert rc == 0 and json.loads(capsys.readouterr().out)["valid"] is True
     monkeypatch.setattr("sys.stdin", io.StringIO(token + "\n"))
-    rc = delegation_cli.main(["--db", str(store.path), "verify", "--audience", "muse",
+    rc = delegation_cli.main(["verify", "--audience", "muse",
                               "--action", "implement_on_branch", "--resource", MUSE])
     assert rc == 3
 
@@ -314,20 +315,42 @@ def test_muse_delegation_use_records_owner_approval_once(store, tmp_path, monkey
     job = muse.submit("recover the menu", source="chatgpt", idempotency_key="z1")
     muse.claim_next()
     resource = f"muse:{job['id']}"
+    monkeypatch.setattr(D, "default_delegation_path", lambda: store.path)
     token = issue(store, resources=[resource], max_uses=1)["token"]
     argv = ["--db", str(tmp_path / "muse.db"), "delegation-use", job["id"], "--action",
-            "dismiss_obsolete_prompt", "--delegation-db", str(store.path)]
+            "dismiss_obsolete_prompt"]
     for _ in range(2):                                     # asked twice: one use, one milestone
         monkeypatch.setattr("sys.stdin", io.StringIO(token + "\n"))
         assert muse_queue_cli.main(argv) == 0
     notes = [p for p in muse.get(job["id"])["progress"] if "owner delegation" in str(p)]
     assert len(notes) == 1 and "cloudflare_access" in str(notes[0])
     monkeypatch.setattr("sys.stdin", io.StringIO(token + "\n"))
-    bad = argv[:-4] + ["--action", "implement_on_branch", "--delegation-db", str(store.path)]
+    bad = argv[:-2] + ["--action", "implement_on_branch"]
     assert muse_queue_cli.main(bad) == 1
     assert "DELEGATION_ACTION_NOT_IN_SCOPE" in capsys.readouterr().out
     other = muse.submit("other", source="chatgpt", idempotency_key="z2")
     monkeypatch.setattr("sys.stdin", io.StringIO(token + "\n"))
     assert muse_queue_cli.main(["--db", str(tmp_path / "muse.db"), "delegation-use", other["id"],
-                                "--action", "dismiss_obsolete_prompt",
-                                "--delegation-db", str(store.path)]) == 1
+                                "--action", "dismiss_obsolete_prompt"]) == 1
+
+
+
+# -- independent review 11 regressions ----------------------------------------------
+
+def test_r11_receivers_ignore_agent_controlled_locations(tmp_path, monkeypatch):
+    """A receiving agent cannot point verification at a database + key it
+    fabricated: no path argument, and HOME/XDG/env overrides are ignored."""
+    import pwd
+    from terminal_mcp import delegation_cli, muse_queue_cli
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "x"))
+    monkeypatch.setenv("TERMINAL_MCP_DELEGATION_DB", str(tmp_path / "fake.db"))
+    real_home = pwd.getpwuid(os.getuid()).pw_dir
+    assert str(D.default_delegation_path()).startswith(real_home)
+    assert "tmp" not in str(D.default_delegation_path().relative_to(real_home))
+    with pytest.raises(SystemExit):
+        delegation_cli.main(["--db", str(tmp_path / "fake.db"), "verify", "--audience", "muse",
+                             "--action", "rerun_tests", "--resource", MUSE])
+    with pytest.raises(SystemExit):
+        muse_queue_cli.main(["delegation-use", "muse_x", "--action", "rerun_tests",
+                             "--delegation-db", str(tmp_path / "fake.db")])

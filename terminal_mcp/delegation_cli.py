@@ -21,7 +21,6 @@ from .delegation import DelegationError, DelegationStore
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="terminal-mcp-delegation")
-    parser.add_argument("--db", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("verify", "use"):
         p = sub.add_parser(name)
@@ -34,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     token = sys.stdin.readline().strip()
     try:
-        store = DelegationStore(args.db)
+        store = DelegationStore()          # the controller's fixed store only
         if args.command == "verify":
             out = store.verify(token, audience=args.audience, action=args.action, resource=args.resource)
         else:

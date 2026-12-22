@@ -9,8 +9,8 @@ Safety properties (fail closed, no privilege use beyond reading):
   (TERMINAL_MCP_CI_REPOS="owner/repo,owner/repo"); empty allowlist -> off;
 * repo and sha are validated before any process is spawned; argv is a list
   (no shell), and the only verb is `gh api` with GET;
-* bounded: per-call timeout, a TTL cache per (repo, sha) and a final-result
-  cache, so a long wait costs one small request a minute, not one per tick;
+* bounded: per-call timeout and a TTL cache per (repo, sha), so a long
+  wait costs two small requests a minute, not one per tick;
 * any error, truncation or unexpected shape is "" -- never DONE.
 """
 
@@ -76,6 +76,19 @@ def summarize(check_runs: dict[str, Any] | None, status: dict[str, Any] | None) 
             pending = True
         elif state != "success":
             return ""
+    if statuses:
+        # Legacy statuses: the listing must be complete, and GitHub's own
+        # combined state must agree (it covers statuses beyond the page).
+        combined = str(status.get("state") or "")
+        if combined in {"failure", "error"}:
+            return "FAILED"                     # a failure decides, even if truncated
+        status_total = status.get("total_count")
+        if not isinstance(status_total, int) or status_total != len(statuses):
+            return ""
+        if combined == "pending":
+            pending = True
+        elif combined != "success":
+            return ""
     if not complete_listing:
         return ""                               # more runs than listed: unknown
     if pending or (not runs and not statuses):
@@ -105,7 +118,9 @@ class GhCiResolver:
         key = (repo, sha)
         now = self._clock()
         hit = self._cache.get(key)
-        if hit is not None and (hit[1] in FINAL or now - hit[0] < self._ttl):
+        # Every answer, final or not, is reused for the TTL only: a re-run
+        # can turn DONE into FAILED and must be seen (independent review 11).
+        if hit is not None and now - hit[0] < self._ttl:
             self._cache.move_to_end(key)
             return hit[1]
         state = summarize(self._get(f"repos/{repo}/commits/{sha}/check-runs?per_page=100"),

@@ -88,7 +88,10 @@ def validate_project_directory(requested: str | os.PathLike[str], *,
         raise LaunchPolicyError("CWD_NOT_FOUND")
     if not allowed_roots:
         raise LaunchPolicyError("ALLOWED_PROJECT_ROOTS_NOT_CONFIGURED")
-    allowed = tuple(Path(root).expanduser().resolve() for root in allowed_roots)
+    try:
+        allowed = tuple(Path(root).expanduser().resolve() for root in allowed_roots)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise LaunchPolicyError("ALLOWED_PROJECT_ROOTS_INVALID") from exc
     if not any(_inside(path, root) for root in allowed):
         raise LaunchPolicyError("CWD_NOT_ALLOWED")
     if not trusted_project_roots:
@@ -114,11 +117,51 @@ def validate_project_directory(requested: str | os.PathLike[str], *,
     if common_dir.name != ".git":
         raise LaunchPolicyError("GIT_COMMON_DIR_UNVERIFIED")
     canonical_root = common_dir.parent.resolve()
-    trusted = tuple(Path(root).expanduser().resolve() for root in trusted_project_roots)
+    try:
+        trusted = tuple(Path(root).expanduser().resolve() for root in trusted_project_roots)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise LaunchPolicyError("TRUSTED_PROJECT_ROOTS_INVALID") from exc
     if canonical_root not in trusted:
         raise LaunchPolicyError("PROJECT_ROOT_NOT_TRUSTED")
     if not any(_inside(repo_root, root) for root in allowed):
         raise LaunchPolicyError("WORKTREE_ROOT_NOT_ALLOWED")
     if not _owned_by_current_user(common_dir):
         raise LaunchPolicyError("PROJECT_NOT_OWNED_BY_OPERATOR")
+    if not _is_registered_checkout(repo_root, common_dir, canonical_root):
+        raise LaunchPolicyError("WORKTREE_NOT_REGISTERED")
     return ProjectDirectory(path, repo_root, common_dir, canonical_root)
+
+
+def _is_registered_checkout(repo_root: Path, common_dir: Path, canonical_root: Path) -> bool:
+    """The toplevel must BE the main checkout, or a linked worktree that the
+    designated repository itself registered -- not any folder whose `.git`
+    file merely points at the designated `.git` (independent review 11).
+
+    Main checkout: toplevel == canonical root and its git dir is the common
+    dir. Linked worktree: git dir is `<common>/worktrees/<name>`, whose
+    `gitdir` back-link names this toplevel's `.git`, and the repository's
+    own `git worktree list` includes the toplevel."""
+    git_dir_text = _git(str(repo_root), "--absolute-git-dir")
+    if not git_dir_text:
+        return False
+    git_dir = Path(git_dir_text).resolve()
+    if repo_root == canonical_root:
+        return git_dir == common_dir and (repo_root / ".git").is_dir()
+    if git_dir.parent != (common_dir / "worktrees").resolve():
+        return False
+    try:
+        back = Path((git_dir / "gitdir").read_text(encoding="utf-8").strip()).resolve()
+    except OSError:
+        return False
+    if back != (repo_root / ".git").resolve():
+        return False
+    try:
+        listed = subprocess.run(["git", "-C", str(canonical_root), "worktree", "list", "--porcelain"],
+                                capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if listed.returncode != 0:
+        return False
+    worktrees = {Path(line[len("worktree "):]).resolve()
+                 for line in listed.stdout.splitlines() if line.startswith("worktree ")}
+    return repo_root in worktrees

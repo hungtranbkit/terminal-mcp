@@ -16,8 +16,13 @@ def runs(*items, total=None):
     return {"total_count": len(items) if total is None else total, "check_runs": items}
 
 
-def status(*states):
-    return {"state": "x", "statuses": [{"state": s} for s in states]}
+def status(*states, total=None, combined=None):
+    if combined is None:
+        combined = ("failure" if {"failure", "error"} & set(states) else
+                    "pending" if not states or "pending" in states else
+                    "success" if all(s == "success" for s in states) else "x")
+    return {"state": combined, "total_count": len(states) if total is None else total,
+            "statuses": [{"state": s} for s in states]}
 
 
 @pytest.mark.parametrize("check_runs, combined, want", [
@@ -95,7 +100,7 @@ def test_bad_json_is_unknown():
     assert resolver(runner)(REPO, SHA) == ""
 
 
-def test_pending_is_cached_for_the_ttl_and_final_results_forever():
+def test_answers_are_cached_for_the_ttl_only():
     now = [0.0]
     r = Runner(runs(("in_progress", None)), status())
     res = resolver(r, clock=lambda: now[0])
@@ -110,8 +115,11 @@ def test_pending_is_cached_for_the_ttl_and_final_results_forever():
     r.check_runs = runs(("completed", "success"))
     assert res(REPO, SHA) == "DONE"
     done_calls = len(r.calls)
-    now[0] = 10_000
-    assert res(REPO, SHA) == "DONE" and len(r.calls) == done_calls
+    now[0] = 100
+    assert res(REPO, SHA) == "DONE" and len(r.calls) == done_calls        # within TTL
+    r.check_runs = runs(("completed", "failure"))                         # re-run failed
+    now[0] = 200
+    assert res(REPO, SHA) == "FAILED"
 
 
 def test_unknown_results_are_not_cached():
@@ -154,3 +162,16 @@ def test_ci_wait_on_an_unlisted_repo_never_clears(tmp_path):
     w.run_for(20 * 60, step=60)
     assert r.calls == []
     assert not [x for x, _ in w.pane.sent if "DONE" in x and ", resume " in x]
+
+
+
+# -- independent review 11 regressions ----------------------------------------------
+
+def test_r11_truncated_statuses_or_failed_combined_state_is_never_done():
+    page = ["success"] * 100
+    assert C.summarize(runs(("completed", "success")), status(*page, total=101, combined="failure")) == "FAILED"
+    assert C.summarize(runs(("completed", "success")), status(*page, total=101, combined="success")) == ""
+    assert C.summarize(runs(("completed", "success")), status("success", combined="pending")) == "PENDING"
+    # No legacy statuses at all: GitHub reports 'pending' -- ignored (live shape).
+    assert C.summarize(runs(("completed", "success")), {"state": "pending", "total_count": 0,
+                                                         "statuses": []}) == "DONE"

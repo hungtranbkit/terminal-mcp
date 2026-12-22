@@ -196,14 +196,14 @@ def test_concurrent_cli_write_is_never_clobbered(world, monkeypatch):
     real = W._atomic_replace
     calls = {"n": 0}
 
-    def racing(p, text, before):
+    def racing(p, text, before, *rest):
         calls["n"] += 1
         if calls["n"] == 1:                    # the CLI writes between our read and rename
             data = json.loads(p.read_text())
             data["numStartups"] = 8
             p.write_text(json.dumps(data))
             os.utime(p, ns=(before.st_atime_ns, before.st_mtime_ns + 10_000_000))
-        return real(p, text, before)
+        return real(p, text, before, *rest)
     monkeypatch.setattr(W, "_atomic_replace", racing)
     out = run(world, "claude", world.repo)
     data = json.loads(path.read_text())
@@ -319,3 +319,79 @@ def test_validator_accepts_a_subdirectory_of_a_trusted_project(world):
     out = validate_project_directory(world.repo / "sub", allowed_roots=(str(world.ws),),
                                      trusted_project_roots=(str(world.repo),))
     assert out.canonical_repo_root == world.repo.resolve()
+
+
+
+# -- independent review 11 regressions ----------------------------------------------
+
+def test_r11_sibling_with_a_gitfile_pointing_at_the_designated_repo_is_refused(world):
+    rogue = world.ws / "rogue"
+    rogue.mkdir()
+    (rogue / ".git").write_text(f"gitdir: {world.repo / '.git'}\n")
+    before = snapshot(world)
+    for agent in ("claude", "codex"):
+        out = run(world, agent, rogue)
+        assert out["state"] == "NOT_DESIGNATED" and out["code"] == "WORKTREE_NOT_REGISTERED", out
+    assert snapshot(world) == before
+
+
+def test_r11_forged_worktree_dir_without_registration_is_refused(world):
+    rogue = world.ws / "rogue2"
+    rogue.mkdir()
+    fake = world.repo / ".git" / "worktrees" / "rogue2"
+    fake.mkdir(parents=True)
+    (fake / "commondir").write_text("../..\n")
+    (fake / "HEAD").write_text("ref: refs/heads/main\n")
+    (fake / "gitdir").write_text(str(world.ws / "elsewhere" / ".git") + "\n")   # back-link elsewhere
+    (rogue / ".git").write_text(f"gitdir: {fake}\n")
+    before = snapshot(world)
+    assert run(world, "claude", rogue)["state"] == "NOT_DESIGNATED"
+    assert snapshot(world) == before
+
+
+def test_r11_directory_swapped_during_trust_is_rolled_back(world, monkeypatch, tmp_path):
+    real = W._atomic_replace
+    swapped = {"done": False}
+
+    def swap_then_write(p, text, before, *rest):
+        out = real(p, text, before, *rest)
+        if not swapped["done"]:
+            swapped["done"] = True
+            os.rename(world.repo, tmp_path / "moved-away")
+            other = world.repo
+            other.mkdir()
+            git("init", "-q", cwd=other)
+        return out
+    monkeypatch.setattr(W, "_atomic_replace", swap_then_write)
+    out = run(world, "claude", world.repo)
+    assert out["state"] == "BLOCKED" and out["code"] == "PROJECT_CHANGED_DURING_TRUST"
+    entry = claude_projects(world).get(str(world.repo.resolve()), {})
+    assert entry.get("hasTrustDialogAccepted") is not True
+
+
+def test_r11_same_size_same_mtime_concurrent_edit_is_detected(world, monkeypatch):
+    path = world.home / ".claude.json"
+    real = W._atomic_replace
+    calls = {"n": 0}
+
+    def sneaky(p, text, before, *rest):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raw = p.read_bytes()
+            p.write_bytes(raw.replace(b'"numStartups": 7', b'"numStartups": 9'))
+            os.utime(p, ns=(before.st_atime_ns, before.st_mtime_ns))     # same size, same mtime
+        return real(p, text, before, *rest)
+    monkeypatch.setattr(W, "_atomic_replace", sneaky)
+    out = run(world, "claude", world.repo)
+    assert out["code"] == "TRUST_APPLIED" and calls["n"] == 2
+    assert json.loads(path.read_text())["numStartups"] == 9
+
+
+def test_r11_unexpandable_designation_never_breaks_a_launch(world):
+    env = {**world.env, W.ROOTS_ENV: os.pathsep.join(["~nonexistentuser-xyz/project", str(world.repo)])}
+    assert run(world, "claude", world.repo, env=env)["state"] == "READY"
+    from terminal_mcp.agent_launch_policy import LaunchPolicyError, validate_project_directory
+    with pytest.raises(LaunchPolicyError) as e:
+        validate_project_directory(world.repo, allowed_roots=(str(world.ws),),
+                                   trusted_project_roots=("~nonexistentuser-xyz/p",))
+    assert e.value.code == "TRUSTED_PROJECT_ROOTS_INVALID"
