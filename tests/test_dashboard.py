@@ -1653,6 +1653,12 @@ def test_dashboard_mobile_batch_no_unexpected_route_changes(read_config):
         # only way the dashboard can create or steer work, deliberately
         # separate routes so a read can never be mistaken for an action.
         "/dashboard/work": {"GET", "HEAD"},
+        # Owner delegation (VNext): issue/revoke need the mutation guard AND a
+        # verified Cloudflare Access identity; the list is a guarded read.
+        # (POST and GET are two Route objects on one path; this dict keeps the
+        # last registered -- both are exercised in tests/test_delegation.py.)
+        "/dashboard/api/delegations": {"GET", "HEAD"},
+        "/dashboard/api/delegations/revoke": {"POST"},
         "/dashboard/api/work": {"GET", "HEAD"},
         "/dashboard/api/work/workers": {"GET", "HEAD"},
         "/dashboard/api/work/create": {"POST"},
