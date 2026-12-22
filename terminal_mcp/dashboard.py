@@ -15052,6 +15052,62 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         return JSONResponse(result, status_code=200 if "error" not in result else 400,
                             headers={"Cache-Control": "no-store"})
 
+    # -- owner delegation (VNext): issue/revoke ONLY with a verified identity --
+
+    def _delegation_store():
+        from .delegation import DelegationStore
+        return DelegationStore()
+
+    def _delegation_issuer(identity):
+        from .delegation import VerifiedIssuer
+        allowed = [part for part in os.environ.get("TERMINAL_MCP_DELEGATION_ISSUERS", "").split(",")]
+        return VerifiedIssuer.from_access(identity, allowed)
+
+    @server.custom_route("/dashboard/api/delegations", methods=["POST"], include_in_schema=False)
+    async def dashboard_delegation_issue(request: Request) -> JSONResponse:
+        """Issue an owner delegation. Requires the mutation guard AND a verified
+        Cloudflare Access identity: with Access unconfigured (identity None)
+        nothing is issued -- an unauthenticated approval is not an approval."""
+        from .delegation import DelegationError
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        body = await _json_body(request)
+        try:
+            issuer = _delegation_issuer(identity)
+            result = await anyio.to_thread.run_sync(lambda: _delegation_store().issue(
+                issuer, audiences=body.get("audiences") or [], actions=body.get("actions") or [],
+                resources=body.get("resources") or [], ttl_seconds=body.get("ttl_seconds") or 0,
+                max_uses=body.get("max_uses") or 0, note=str(body.get("note") or "")))
+        except DelegationError as exc:
+            return JSONResponse({"error": exc.code}, status_code=403 if exc.code.startswith("ISSUER") else 400,
+                                headers={"Cache-Control": "no-store"})
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/delegations/revoke", methods=["POST"], include_in_schema=False)
+    async def dashboard_delegation_revoke(request: Request) -> JSONResponse:
+        from .delegation import DelegationError
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        body = await _json_body(request)
+        try:
+            issuer = _delegation_issuer(identity)
+            done = await anyio.to_thread.run_sync(lambda: _delegation_store().revoke(
+                issuer, str(body.get("id") or ""), str(body.get("reason") or "")))
+        except DelegationError as exc:
+            return JSONResponse({"error": exc.code}, status_code=403 if exc.code.startswith("ISSUER") else 400,
+                                headers={"Cache-Control": "no-store"})
+        return JSONResponse({"revoked": done}, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/delegations", methods=["GET"], include_in_schema=False)
+    async def dashboard_delegation_list(request: Request) -> JSONResponse:
+        blocked, _identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        items = await anyio.to_thread.run_sync(lambda: _delegation_store().list())
+        return JSONResponse({"delegations": items}, headers={"Cache-Control": "no-store"})
+
     @server.custom_route("/dashboard/work", methods=["GET"], include_in_schema=False)
     async def dashboard_work_page(request: Request) -> HTMLResponse | JSONResponse:
         blocked, _identity = _read_guard(request)
