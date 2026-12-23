@@ -116,6 +116,9 @@ redacted previews and IDs.
   task never appears in any registry (daily audit, after 1 h), becomes
   `ORPHAN_REQUEST`. It is kept and routed, never dropped. All of this lives
   in the durable store, so it survives restart, compaction and handoff.
+- **Exact citation.** `int_x.ac1` is not satisfied by `int_x.ac10`. A
+  later task that amended the intent contributes its own completion report
+  as evidence.
 - **Coverage.** At completion, every active criterion of a behavior change
   must be cited by ID (`int_….acN`) or short hash (`ac:<8 hex>`) in the
   completion report or PR body. Otherwise `CRITERION_UNCOVERED` is routed
@@ -140,7 +143,11 @@ protected behavior per feature: owner, expected behavior, tests (path +
 name), code markers (`contains`, optional `disabled_if` regex), and
 `qa_required`. `check-candidate` compares a candidate with the **last
 accepted release's own inventory** (`accept-release`, by the release
-owner), not with what the candidate says about itself:
+owner, stored as the resolved commit SHA so a moving branch can never
+become its own baseline), not with what the candidate says about itself.
+All reads use resolved SHAs; a ref that does not resolve, or any git read
+failure (timeout, oversize > 4 MiB, bad object), is an error and never a
+"removed" verdict. Bounded: ≤500 features, ≤50 tests/markers each, 120 s:
 
 | finding | trigger |
 |---|---|
@@ -152,8 +159,12 @@ owner), not with what the candidate says about itself:
 
 Any of these keeps the feature in `withheld_features`: no PROPOSED_STATUS
 toward verified, until a later check no longer finds it (auto-resolved) or
-the feature is retired by an intent with `change_kind: retire` **and** an
-existing approval reference. An unresolvable ref is an error, never a
+the feature is retired by an intent with `change_kind: retire`, the feature
+declared in `trace.feature` (IDs merely mentioned in its prose are never
+retired) **and** an approval reference to an existing record (`dlg_…`,
+`delegation:…`, `scope:…`, `approval:…`, `owner:…`, `grant:…`; booleans
+and bare words are ignored). A finding detected again after it was
+resolved re-opens. An unresolvable ref is an error, never a
 verdict.
 
 ## 3. Matching, dedup and coordination
@@ -174,8 +185,13 @@ a steward fault never costs one.
 
 ## 4. Completion and reconciliation
 
-Primary (event-driven): intake inside the ingress call; completion through
-the supervisor's `on_settled` hook. Fallback (timer, `SpecStewardLoop`):
+Primary (event-driven): intake inside the ingress call (store busy timeout
+1.5 s; a fault only drops the advisory); completion through the
+supervisor's `on_settled` hook, which only enqueues (O(1)). Evidence is
+fetched on SpecGuard's own single worker thread, never inside the tick; a
+full queue or a crash is covered by the timer scan. An evaluation commits
+only if no amendment arrived while it ran (version check); otherwise it
+stays pending for the next sweep. Fallback (timer, `SpecStewardLoop`):
 
 - every `interval_seconds` (default **900**): incremental scan of
   `direct_tasks` and `muse_tasks` by `(updated_at, id)` from a persisted
@@ -184,7 +200,10 @@ the supervisor's `on_settled` hook. Fallback (timer, `SpecStewardLoop`):
   `batch_limit` rows and `budget_seconds`;
 - once a day at/after `daily_audit_hour`: the same plus a bounded integrity
   audit (stale open intents, unreadable specs);
-- a store lease prevents two passes overlapping; failures back off 60 s →
+- a per-run store lease (no re-entry, renewed per batch; every cursor
+  write checks ownership) prevents two passes overlapping or a stale pass
+  overwriting progress; the scan never advances past a row whose intake or
+  settlement failed; failures back off 60 s →
   doubling → capped at the interval; health = last OK run, lag, recent
   errors, cursors, counts.
 
