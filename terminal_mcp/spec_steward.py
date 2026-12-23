@@ -125,7 +125,7 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|(?:\bis\b|\blà\b|\bla\b)(?:[ \t]*[:=])?)"
-    r"[ \t]*|[ \t]+)(\"(?:[^\"\\\n]|\\.)*+(?:\"|(?=\n)|$)|'[^'\n]*+(?:'|(?=\n)|$)|“[^”\n]*+(?:”|(?=\n)|$)|"
+    r"[ \t]*|[ \t]+)(\"(?:[^\"\\\n]|\\.)*+(?:\"|(?=\n)|$)|'(?:[^'\\\n]|\\.)*+(?:'|(?=\n)|$)|“[^”\n]*+(?:”|(?=\n)|$)|"
     r"‘[^’\n]*+(?:’|(?=\n)|$)|«[^»\n]*+(?:»|(?=\n)|$)|„[^“”\n]*+(?:[“”]|(?=\n)|$)|\d++(?:[ \t]\d++)++[^\s,;]*+(?:[,;]++[^\s,;]++)*+|[,;]*+[^\s,;]++(?:[,;]++[^\s,;]++)*+)")
 #   a , or ; glued inside a value (ab;CD!23) is part of it; ", " ends it;
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
@@ -1240,6 +1240,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         unittest_case = any("TestCase" in dotted_last(b) for b in cls.bases)
         if unittest_case:
             return True
+        if any(dotted_last(d) in ("dataclass", "define", "frozen", "attrs", "s") for d in cls.decorator_list):
+            return False                  # @dataclass / attrs generate __init__: pytest skips the class
         has_init = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in ("__init__", "__new__")
                        for n in cls.body)
         return cls.name.startswith("Test") and not has_init    # pytest skips classes with __init__
@@ -1322,7 +1324,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         last_bind: dict[str, int] = {}
         test_off: dict[str, int] = {}
         member_gone: dict[str, int] = {}
-        member_off: dict[str, int] = {}
+        member_off: dict[str, tuple[int, str]] = {}
         class_marks: dict[str, tuple[int, str]] = {}
         for position, stmt in enumerate(statements):
             if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1345,11 +1347,11 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 elif isinstance(target, ast.Attribute) and target.attr == "__test__" and \
                         isinstance(target.value, ast.Attribute) and target.value.attr == name and \
                         isinstance(target.value.value, ast.Name) and is_false(getattr(stmt, "value", None)):
-                    member_off[target.value.value.id] = position   # TestA.test_a.__test__ = False
+                    member_off[target.value.value.id] = (position, sig(stmt, stmt))   # TestA.test_a.__test__ = False
                 elif isinstance(target, ast.Attribute) and target.attr == "pytestmark" and \
                         isinstance(target.value, ast.Attribute) and target.value.attr == name and \
                         isinstance(target.value.value, ast.Name) and skip_named(getattr(stmt, "value", None)):
-                    member_off[target.value.value.id] = position   # TestA.test_a.pytestmark = [skip]
+                    member_off[target.value.value.id] = (position, sig(stmt, stmt))   # .pytestmark = [skip]
         for position, node in enumerate(statements):
             if isinstance(node, ast.ClassDef):
                 if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position \
@@ -1363,8 +1365,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                     extra.add(f"{node.name}.__test__ = False")
                 if class_marks.get(node.name, (-1, ""))[0] > position:
                     extra.add(class_marks[node.name][1])
-                if member_off.get(node.name, -1) > position:
-                    extra.add(f"{node.name}.{name}.__test__ = False")
+                if member_off.get(node.name, (-1, ""))[0] > position:
+                    extra.add(member_off[node.name][1])      # what exactly disabled the method
                 if not collected(node):
                     extra.add(f"class {node.name} is not collected")   # TestExport -> ExportHelper
                 if guarded.get(id(node)):

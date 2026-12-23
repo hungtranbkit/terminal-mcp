@@ -3162,3 +3162,21 @@ def test_r37_method_pytestmark_and_chained_mark_lists():
     start = time.monotonic()
     info(chained, "test_a")
     assert time.monotonic() - start < LINEAR_BUDGET_S / 2
+
+
+# =============================================================================
+# Independent review round 38 (Codex) regressions
+# =============================================================================
+
+def test_r38_escaped_single_quotes_stay_secret():
+    assert "def567" not in S.redact("password is 'abc\\'def567'")
+
+
+def test_r38_widened_method_pytestmark_and_dataclass_test_classes():
+    base = ('import sys, pytest\n\n\nclass TestExport:\n    def test_export(self):\n        assert 1\n\n\n'
+            'TestExport.test_export.pytestmark = [pytest.mark.skipif(sys.platform == "win32", reason="w")]\n')
+    head = base.replace('pytest.mark.skipif(sys.platform == "win32", reason="w")', 'pytest.mark.skip(reason="w")')
+    assert set(info(head, "test_export")["skip_sig"]) - set(info(base, "test_export")["skip_sig"])
+    dc = ("from dataclasses import dataclass\n\n\n@dataclass\nclass TestExport:\n    def test_export(self):\n"
+          "        assert 1\n")
+    assert info(dc, "test_export")["skipped"]
