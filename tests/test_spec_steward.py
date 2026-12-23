@@ -2445,3 +2445,35 @@ def test_r18_conditional_module_skip_counts_and_parameter_values_do_not():
     param = ('import pytest\n\n\n@pytest.mark.parametrize("action", ["skip", "run"])\n'
              'def test_a(action):\n    assert action\n')
     assert not info(param, "test_a")["skipped"]
+
+
+# =============================================================================
+# Independent review round 19 (Codex) regressions
+# =============================================================================
+
+def test_r19_any_intro_prose_before_the_first_bullet_keeps_the_section():
+    assert S.extract_criteria("## Acceptance criteria\nAll of the following apply.\n- Export CSV\n- Import TSV") == [
+        "Export CSV", "Import TSV"]
+
+
+def test_r19_an_unquoted_mention_on_another_test_line_is_not_the_test():
+    js = 'test("other", () => { expect(album).toBeDefined() })\n'
+    assert not info(js, "album", "tests/x.test.cjs")["found"]
+
+
+@pytest.mark.parametrize("text,skipped", [
+    ('import pytest\n\n\n@pytest.mark.parametrize("action", [Action.skip, Action.run])\n'
+     'def test_a(action):\n    assert action\n', False),
+    ("class TestA:\n    def test_a(self):\n        assert 1\n\n\nTestA.__test__ = False\n", True),
+    ("import unittest\n\n\ndef test_a():\n    raise unittest.SkipTest('offline')\n    assert 1\n", True),
+    ("def test_a():\n    assert 1\n\n\ntest_a.__test__ = True\n", False),
+])
+def test_r19_python_skip_semantics(text, skipped):
+    assert info(text, "test_a")["skipped"] is skipped
+
+
+def test_r19_python_traversal_is_linear():
+    text = "x = 1\n" * 80_000 + "def test_a():\n    assert 1\n"
+    start = time.monotonic()
+    assert info(text, "test_a")["found"]
+    assert time.monotonic() - start < LINEAR_BUDGET_S

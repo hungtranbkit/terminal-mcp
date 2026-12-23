@@ -328,6 +328,15 @@ accept-release --repo owner/name --ref R --by WHO` and `check-candidate
   guessed.
 - Markers and test names are only as good as the inventory the feature
   owner writes. Uninventoried features show as UNCOVERED_FEATURES.
+- Test checks read source code; they do not run the tests. Python is exact
+  for static code: the syntax tree covers definitions, rebinding,
+  decorators and module/class skips. Other languages use heuristics. A
+  dynamic disable cannot be seen: `exec`, a `conftest.py` collection hook,
+  a runner config that excludes a path, or a monkeypatched runner. A
+  feature that needs protection against those needs a code marker or a
+  `disabled_if` condition (for example the config line that would exclude
+  it). Real QA evidence for the exact candidate (`qa_required`) is the
+  final guard.
 - Redaction covers the known shapes: key=value, quoted JSON keys
   (`password`, `client_secret`, `*token*`, `pin` …), emails, phone-like
   numbers and long digit runs. Free-form customer names cannot be detected.
