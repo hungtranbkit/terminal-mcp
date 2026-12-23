@@ -105,7 +105,10 @@ def test_every_new_session_requires_safe_precreate_audit():
 
 
 def test_instructions_stay_within_the_client_context_budget():
-    """Roughly 500-1300 words: enough to state the workflow, not a manual.
+    """Roughly 500-1500 words: enough to state the workflow, not a manual.
+
+    Raised from 1300 to 1500 in policy 1.8.0 for the Senior Engineering Rules
+    paragraph (owner-approved V1.0), which every agent must receive.
 
     `instructions` is paid for in client context on every connection, so an
     unbounded policy is a real cost, not a style complaint. The lower bound
@@ -113,7 +116,7 @@ def test_instructions_stay_within_the_client_context_budget():
     two-sentence tool hint.
     """
     words = len(op.SERVER_INSTRUCTIONS.split())
-    assert 500 <= words <= 1300, f"policy is {words} words"
+    assert 500 <= words <= 1500, f"policy is {words} words"
 
 
 def test_tool_descriptions_do_not_carry_the_policy():
