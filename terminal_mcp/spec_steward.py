@@ -829,7 +829,7 @@ def _added_key(item: str) -> str:
     """Dedup key: the reported text itself, only whitespace normalized (case,
     punctuation and remarks are kept, so distinct behaviors stay distinct)."""
     norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", item[:MAX_ADDED_ITEM_CHARS])).strip()
-    norm = re.sub(r"(?<=\w)\.$", "", norm)      # a sentence's final period only ("with ." stays)
+    norm = re.sub(r"(?<=[\w)\]\"'”’])\.$", "", norm)   # a sentence's final period only ("with ." stays)
     return hashlib.sha256(norm.encode()).hexdigest()[:12]
 
 

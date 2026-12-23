@@ -3770,3 +3770,17 @@ def test_orf_r11_resolution_is_respected_inside_the_upsert(world):
     steward.store.resolve_finding("TEST_REMOVED:x", steward.clock())
     assert steward.store.upsert_finding("TEST_REMOVED:x", "TEST_REMOVED", intent_id=None, task_ref=None,
                                         feature_id=None, repo=REPO, detail={}, now=steward.clock()) is True
+
+
+# --- Owner Requirement First: independent review round 12 (codex-review-orf-12)
+
+def test_orf_r12_final_period_after_a_bracket_or_quote_is_cosmetic(world):
+    assert S._added_key("phone confirmation (new devices only)") == \
+        S._added_key("phone confirmation (new devices only).") == S._added_key("phone confirmation (new devices only)")
+    assert S._added_key('banner "Locked"') == S._added_key('banner "Locked".')
+    assert S._added_key("usernames starting with .") != S._added_key("usernames starting with")
+    steward, gh, _ = _pin_world(world, 102, "Added behavior: mandatory phone confirmation (new devices only)")
+    steward.store.resolve_finding(added_findings(steward)[0]["finding_key"], steward.clock())
+    gh.prs[102]["body"] = "Added behavior: mandatory phone confirmation (new devices only)."
+    complete(steward, "dt_pin", "TMCP-DONE: #102 (re-check)")
+    assert [f["state"] for f in added_findings(steward)] == ["resolved"]
