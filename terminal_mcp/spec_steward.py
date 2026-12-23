@@ -468,7 +468,7 @@ _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|re
                          r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam|giữ|giu|đảm bảo|dam bao)\b")
 #: A heading that opens an acceptance list: every bullet under it is a criterion.
 _CRIT_SECTION = re.compile(r"(?i)^\s*+(?:#++\s*+)?(?:\*\*|__|\*|_)?(?:acceptance(?:\s+criteria)?|AC|done when|definition of done|"
-                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)(?![^\W_])\s*+(?:\*\*|__|\*|_)?+\s*+"
+                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)(?![^\W_])\s*+(?:\*\*|__|\*|_)?+\s*+(?:#++\s*+)?"
                            r"(?:[:：]\s*+(?:\*\*|__|\*|_)?+\s*+(.*))?$")
 
 
@@ -525,6 +525,7 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             pending = None
 
     lazy = False                               # the line above belongs to the pending bullet
+    section_items = False                      # the open section already has a bullet
     for line in redacted_text.splitlines():
         if _RULE_LINE.match(line):
             continue                              # setext underline / rule: never closes a section
@@ -541,17 +542,21 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         lazy = False
         section = _CRIT_SECTION.match(line)
         if section:
-            in_section = True
+            in_section, section_items = True, False
             if (section.group(1) or "").strip():
                 items.append((section.group(1), f"t:{doc}#{len(items)}"))   # "Acceptance criteria: Must log."
             continue
         bullet = _CRIT_BULLET.match(line)
         if bullet:
             pending = [[bullet.group(1)], in_section]
+            section_items = section_items or in_section
             lazy = True
             continue
         if not line.strip() or _EMPTY_BULLET.match(line):
             continue                     # never closes an acceptance section
+        if in_section and not section_items and line.rstrip().endswith((":", "：")) \
+                and not line.lstrip().startswith("#"):
+            continue                     # "All of the following:" before the first bullet keeps the section
         in_section = False               # prose or another heading does
         for sentence in re.split(r"(?<=[.!?;])\s++", line):
             if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 6:
@@ -751,7 +756,7 @@ _FILE_SKIP = re.compile(r"^(?:pytestmark[ \t]*+=.*\b(?:skip|xfail)|__test__[ \t]
                         r"[ \t]*+pytest\.skip\(.*allow_module_level)", re.M)
 _COMMENT_PREFIXES = ("#", "//", "/*", "*", "<!--", "--")
 _ASSERT = re.compile(r"\b(assert\w*|expect\s*\(|should\.|check\w*\(|verify\w*\()")
-_TEST_START = re.compile(r"^[ \t]*+(?:async[ \t]++)?(?:def[ \t]++test_|(?:it|test|describe)[ \t]*+\(|@Test\b|"
+_TEST_START = re.compile(r"^[ \t]*+(?:async[ \t]++)?(?:def[ \t]++test_|x?(?:it|test|describe)(?:\.\w++)*+[ \t]*+\(|@Test\b|"
                          r"(?:public[ \t]++)?void[ \t]++test)", re.M)
 
 
@@ -890,7 +895,7 @@ def _enclosing_headers(text: str, decl_start: int) -> list[str]:
     return out
 
 
-_PY_SKIP = re.compile(r"\b(?:skip\w*|xfail|expectedFailure)\b")
+_PY_SKIP_NAME = re.compile(r"skip\w*|xfail|expectedFailure")
 _PY_ASSERT_CALL = re.compile(r"^(?:assert\w*|fail\w*|expect\w*|raises|warns|deprecated_call|approx)$", re.I)
 
 
@@ -907,43 +912,84 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
-    def src(node: Any) -> str:
-        try:
-            return ast.unparse(node)
-        except Exception:  # noqa: BLE001
-            return ""
-
-    def marks_skip(body: list[Any]) -> bool:
-        for stmt in body:
-            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-                names = {t.id for t in targets if isinstance(t, ast.Name)}
-                if "pytestmark" in names and _PY_SKIP.search(src(stmt.value)):
-                    return True
-                if "__test__" in names and isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
-                    return True
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and \
-                    _PY_SKIP.search(src(stmt.value.func)):
-                return True        # pytest.skip(..., allow_module_level=True) at module/class level
+    def skip_named(node: Any) -> bool:
+        """A skip expressed by identifiers (pytest.mark.skip, unittest.skipIf,
+        pytest.skip): string VALUES never count (parametrize("a", ["skip"]))."""
+        for sub in ast.walk(node):
+            ident = sub.attr if isinstance(sub, ast.Attribute) else sub.id if isinstance(sub, ast.Name) else None
+            if ident and _PY_SKIP_NAME.fullmatch(ident):
+                return True
         return False
 
-    def find(body: list[Any], enclosing_skip: bool) -> tuple[Any, bool] | None:
+    def flat(body: list[Any]) -> list[Any]:
+        """Statements of a module/class body, including those nested in
+        if/try/with/for blocks (never inside functions or classes)."""
+        out, stack = [], list(body)
+        while stack:
+            stmt = stack.pop(0)
+            out.append(stmt)
+            for field in ("body", "orelse", "finalbody"):
+                if isinstance(stmt, (ast.If, ast.Try, ast.With, ast.For, ast.While, ast.AsyncWith, ast.AsyncFor)) \
+                        and isinstance(getattr(stmt, field, None), list):
+                    stack.extend(getattr(stmt, field))
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    stack.extend(handler.body)
+        return out
+
+    def target_names(stmt: Any) -> list[Any]:
+        if isinstance(stmt, ast.Assign):
+            return stmt.targets
+        if isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            return [stmt.target]
+        return []
+
+    def marks_skip(body: list[Any]) -> bool:
+        for stmt in flat(body):
+            for target in target_names(stmt):
+                if isinstance(target, ast.Name) and target.id == "pytestmark" and skip_named(stmt.value):
+                    return True
+                if isinstance(target, ast.Name) and target.id == "__test__" and \
+                        isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
+                    return True
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and skip_named(stmt.value.func):
+                return True        # pytest.skip(..., allow_module_level=True), even inside `if`
+        return False
+
+    def find(body: list[Any], enclosing_skip: bool) -> tuple[Any, bool, bool] | None:
+        """The binding Python ends up with: the LAST definition in a scope,
+        unless rebound or disabled afterwards (`test_a = ...`,
+        `test_a.__test__ = False`) -> (node, skipped, rebound)."""
+        hit = None
         for node in body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-                return node, enclosing_skip
             if isinstance(node, ast.ClassDef):
-                skip = enclosing_skip or any(_PY_SKIP.search(src(d)) for d in node.decorator_list) \
-                    or marks_skip(node.body)
-                hit = find(node.body, skip)
-                if hit:
-                    return hit
-        return None
+                skip = enclosing_skip or any(skip_named(d) for d in node.decorator_list) or marks_skip(node.body)
+                inner = find(node.body, skip)
+                if inner:
+                    hit = inner
+        last, skipped, rebound = None, enclosing_skip, False
+        for stmt in flat(body):
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
+                last, skipped, rebound = stmt, enclosing_skip, False
+            elif last is not None:
+                for target in target_names(stmt):
+                    if isinstance(target, ast.Name) and target.id == name:
+                        if skip_named(stmt.value):
+                            skipped = True
+                        else:
+                            rebound = True          # replaced by something that is not this test
+                    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
+                            target.value.id == name and target.attr == "__test__":
+                        skipped = True
+        if last is not None:
+            return last, skipped, rebound
+        return hit
 
     hit = find(tree.body, marks_skip(tree.body))
     if hit is None:
         return {"found": False, "skipped": False, "asserts": 0}
-    func, skipped = hit
-    skipped = skipped or any(_PY_SKIP.search(src(d)) for d in func.decorator_list)
+    func, skipped, rebound = hit
+    skipped = skipped or any(skip_named(d) for d in func.decorator_list)
     asserts = 0
     for node in ast.walk(func):
         if isinstance(node, ast.Assert):
@@ -955,6 +1001,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 asserts += 1
             elif callee in ("skip", "skipTest", "xfail"):
                 skipped = True
+    if rebound:
+        asserts = 0                                   # the name no longer refers to this test
     return {"found": True, "skipped": skipped, "asserts": asserts}
 
 
@@ -1023,7 +1071,7 @@ def _test_block(text: str, name: str) -> str | None:
     return "\n".join([*headers, text[start:end]])
 
 
-_CALL_OPEN = re.compile(r"\b(?:it|test|describe|context|specify)(?:\.\w+)?[ \t]*+\([ \t]*+$")
+_CALL_OPEN = re.compile(r"\b(?:x|f)?(?:it|test|describe|context|specify)(?:\.\w++)*+[ \t]*+\([ \t]*+$")
 _DECL_PREFIX = re.compile(r"\b(?:def|fun|func|fn|void|function|sub|proc)[ \t]++[`\"']?$")
 
 
@@ -1048,19 +1096,21 @@ def _find_test(text: str, name: str) -> int:
         line_start = text.rfind("\n", 0, index) + 1
         if _is_comment(text[line_start:index].strip() or text[line_start:index + 1].strip()):
             continue
-        if _TEST_START.match(text, line_start) or _DECL_PREFIX.search(text[line_start:index]):
-            return index
-        if before in "\"'`" and after == before:
+        quoted = bool(before) and before in "\"'`"
+        if _DECL_PREFIX.search(text[line_start:index]) or (not quoted and _TEST_START.match(text, line_start)):
+            return index                     # def/fun/func/void name, fun `title`()
+        if quoted:
             prefix = text[line_start:index - 1]
-            call = _CALL_OPEN.search(prefix)
-            if call:
-                return line_start + call.start()      # test("title", ...)
-            if not prefix.strip() and line_start:
+            call, at = _CALL_OPEN.search(prefix), line_start
+            if call is None and not prefix.strip() and line_start:
                 # test(\n  "title", ...): the call on the line above is the declaration
-                prev_start = text.rfind("\n", 0, line_start - 1) + 1
-                call = _CALL_OPEN.search(text[prev_start:line_start - 1])
-                if call:
-                    return prev_start + call.start()
+                at = text.rfind("\n", 0, line_start - 1) + 1
+                call = _CALL_OPEN.search(text[at:line_start - 1])
+            if call:
+                if after == before:
+                    return at + call.start()          # test("title", ...): exact title
+                if first < 0:
+                    first = at + call.start()         # the inventory names a prefix of the title
     # A title only counts as the first argument of a test call, and an
     # identifier only on a declaration: a mere mention (expect("album")) is not the test.
     return first

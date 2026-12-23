@@ -2395,3 +2395,53 @@ def test_r17_the_latest_acceptance_is_current_even_in_the_same_clock_tick(pyrepo
     assert steward.store.last_release("acme/py") == second != first
     assert steward.accept_release("acme/py", "rel", "release-owner") == first      # re-accepting an older one
     assert steward.store.last_release("acme/py") == first
+
+
+def test_r17_js_titles_named_by_prefix_and_skip_forms_are_found():
+    base = "test('one native permit, then one click; replay never clicks', () => {\n  expect(a).toBe(1);\n});\n"
+    got = info(base, "one native permit, then one click", "tests/x.test.cjs")
+    assert got["found"] and not got["skipped"] and got["asserts"] == 1
+    for form in ("test.skip(", "it.skip(", "xit(", "test.todo("):
+        head = base.replace("test(", form, 1)
+        got = info(head, "one native permit, then one click", "tests/x.test.cjs")
+        assert got["found"] and got["skipped"], form
+    exact = "test('album forward', () => { expect(b).toBe(2); });\ntest('album', () => { expect(a).toBe(1); });\n"
+    assert "expect(a)" in S._test_block(exact, "album")
+
+
+def test_r17_kotlin_backtick_test_names_are_found():
+    kt = "@Test\nfun `album stays in group`() {\n    assertEquals(1, a)\n}\n"
+    got = info(kt, "album stays in group", "app/src/test/AlbumTest.kt")
+    assert got["found"] and got["asserts"] == 1
+
+
+# =============================================================================
+# Independent review round 18 (Codex) regressions
+# =============================================================================
+
+def test_r18_a_one_line_js_mention_is_not_the_removed_test():
+    js = 'test("other", () => { expect("album").toBe("album") })\n'
+    assert not info(js, "album", "tests/x.test.cjs")["found"]
+
+
+def test_r18_intro_prose_and_closing_hashes_keep_the_section():
+    assert S.extract_criteria("## Acceptance criteria\nAll of the following:\n- Export CSV\n- Import TSV") == [
+        "Export CSV", "Import TSV"]
+    assert S.extract_criteria("## Acceptance criteria ##\n- Export CSV\n- Import TSV") == ["Export CSV", "Import TSV"]
+
+
+@pytest.mark.parametrize("tail", ["\ntest_a.__test__ = False\n", "\n\ndef test_a():\n    pass\n",
+                                  "\ntest_a = pytest.mark.skip(test_a)\n"])
+def test_r18_python_rebinding_or_disabling_after_the_definition_counts(tail):
+    base = "import pytest\n\n\ndef test_a():\n    assert one() == 1\n"
+    got = info(base + tail, "test_a")
+    assert got["skipped"] or got["asserts"] < info(base, "test_a")["asserts"]
+
+
+def test_r18_conditional_module_skip_counts_and_parameter_values_do_not():
+    cond = ('import pytest\nif not HAS_DATABASE:\n    pytest.skip("disabled", allow_module_level=True)\n\n\n'
+            'def test_a():\n    assert 1\n')
+    assert info(cond, "test_a")["skipped"]
+    param = ('import pytest\n\n\n@pytest.mark.parametrize("action", ["skip", "run"])\n'
+             'def test_a(action):\n    assert action\n')
+    assert not info(param, "test_a")["skipped"]
