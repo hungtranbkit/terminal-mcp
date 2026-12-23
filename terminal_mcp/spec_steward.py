@@ -125,10 +125,10 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
-    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++(?![^\s,;])|[^\s,;]+)")
+    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++(?=[.!?:]?+(?:[\s,;]|$))|[^\s,;]+)")
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
-_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?![^\s,;])")
+_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?=[.!?:]?+(?:[\s,;]|$))")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
@@ -548,7 +548,7 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             continue                              # a blank line inside a bullet keeps it open
         if pending is not None and (line[:1] in (" ", "\t") or lazy) and not _CRIT_BULLET.match(line) \
                 and not _EMPTY_BULLET.match(line) and not _CRIT_SECTION.match(line) \
-                and not line.lstrip().startswith("#"):
+                and not _MD_HEADING.match(line):
             pending[0].append(line.strip())       # wrapped / lazy / next-paragraph continuation
             lazy = True
             continue
@@ -573,7 +573,7 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             continue
         if not line.strip() or _EMPTY_BULLET.match(line):
             continue                     # never closes an acceptance section
-        if line.lstrip().startswith("#") or (section_items and _CLOSING_LABEL.match(line)):
+        if heading or (section_items and _CLOSING_LABEL.match(line)):
             in_section = False           # another heading, or a non-criteria label ("Context:") after the list
         # Prose inside the section ("All of the following apply.", "For
         # import:") keeps it open; its sentences are still read below.
@@ -990,20 +990,31 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             if isinstance(stmt, ast.Try):
                 for handler in stmt.handlers:
                     nested.extend(handler.body)
-            if nested and isinstance(stmt, (ast.If, ast.Try, ast.While)):
-                guarded.update(id(n) for n in nested)
-            if id(stmt) in guarded:
-                guarded.update(id(n) for n in nested)
+            if nested:
+                outer = guarded.get(id(stmt), "")
+                own = guard_text(stmt)
+                if outer or own:
+                    for n in nested:
+                        guarded[id(n)] = (outer + " " + own).strip()
             stack.extend(nested)
         return out
 
-    guarded: set[int] = set()
+    guarded: dict[int, str] = {}          # statement id -> the conditions it runs under
+
+    def guard_text(node: Any) -> str:
+        if isinstance(node, (ast.If, ast.While)):
+            return "if " + ast.unparse(node.test)[:160] + ";"
+        if isinstance(node, (ast.Try, ast.Match, ast.IfExp, ast.BoolOp)):
+            return type(node).__name__.lower() + ";"
+        return ""
 
     def sig(node: Any, stmt: Any = None) -> str:
         """What exactly disables the test: compared with the accepted
         release, so a widened skip (skipif(win32) -> skip) is new."""
         text = ast.unparse(node)[:200]
-        return ("guarded: " + text) if stmt is not None and id(stmt) in guarded else text
+        if stmt is not None and guarded.get(id(stmt)):
+            return f"under [{guarded[id(stmt)]}]: {text}"    # widening the guard changes the signature
+        return text
 
     def target_names(stmt: Any) -> list[Any]:
         if isinstance(stmt, ast.Assign):
@@ -1016,8 +1027,11 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         found: set[str] = set()
         for stmt in flat(body):
             for target in target_names(stmt):
-                if isinstance(target, ast.Name) and target.id == "pytestmark" and skip_named(stmt.value):
-                    found.add(sig(stmt, stmt))
+                if isinstance(target, ast.Name) and target.id == "pytestmark":
+                    if skip_named(stmt.value):
+                        found.add(sig(stmt, stmt))
+                    marks = stmt.value.elts if isinstance(stmt.value, (ast.List, ast.Tuple)) else [stmt.value]
+                    found |= param_skips(marks)      # pytestmark = pytest.mark.parametrize(...)
                 if isinstance(target, ast.Name) and target.id == "__test__" and is_false(stmt.value):
                     found.add(sig(stmt, stmt))
             if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and runner_skip_call(stmt.value):
@@ -1046,14 +1060,18 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 values = module_values[values.id]
             if isinstance(values, (ast.List, ast.Tuple)) and not values.elts:
                 found.add("parametrize with no cases: " + sig(decorator))
-            sources = [decorator] + [module_values[n.id] for n in ast.walk(decorator)
-                                     if isinstance(n, ast.Name) and n.id in module_values]
-            for source in sources:
-                for sub in ast.walk(source):
-                    if isinstance(sub, ast.Call) and dotted_last(sub) == "param":
-                        if any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords):
-                            found.add(sig(sub))
+            found |= param_marks(decorator)
+            for named in {n.id for n in ast.walk(decorator) if isinstance(n, ast.Name) and n.id in module_values}:
+                if named not in param_cache:       # each case list is read once (linear)
+                    param_cache[named] = param_marks(module_values[named])
+                found |= param_cache[named]
         return found
+
+    param_cache: dict[str, set[str]] = {}
+
+    def param_marks(source: Any) -> set[str]:
+        return {sig(sub) for sub in ast.walk(source) if isinstance(sub, ast.Call) and dotted_last(sub) == "param"
+                and any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords)}
 
     def find(body: list[Any], enclosing_skip: set[str]) -> tuple[Any, set[str], bool] | None:
         """The binding Python ends up with: the LAST definition in a scope,
@@ -1069,9 +1087,9 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         for position, stmt in enumerate(statements):
             if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 last_def[stmt.name] = position
-            for target in target_names(stmt):
+            for target in target_names(stmt) + (stmt.targets if isinstance(stmt, ast.Delete) else []):
                 if isinstance(target, ast.Name):
-                    last_bind[target.id] = position
+                    last_bind[target.id] = position     # rebound or `del Name`
                 elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
                         target.attr == "__test__" and is_false(stmt.value):
                     test_off[target.value.id] = position
@@ -1092,6 +1110,9 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
                 last, skipped, rebound = stmt, set(enclosing_skip), False
+            elif last is not None and isinstance(stmt, ast.Delete) and any(
+                    isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
+                last = None                         # `del test_a`: no longer collected
             elif last is not None:
                 for target in target_names(stmt):
                     if isinstance(target, ast.Name) and target.id == name:
@@ -1116,12 +1137,15 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
     skipped |= param_skips(func.decorator_list)
     # Statements of the body under a condition (if/try/while/match, a
     # conditional expression or and/or): one linear pass.
-    walk_stack = [(child, False) for child in ast.iter_child_nodes(func)]
+    walk_stack = [(child, "") for child in ast.iter_child_nodes(func)]
     while walk_stack:
         node, cond = walk_stack.pop()
         if cond:
-            guarded.add(id(node))
-        inner = cond or isinstance(node, (ast.If, ast.Try, ast.While, ast.IfExp, ast.BoolOp, ast.Match))
+            guarded[id(node)] = cond
+        own = guard_text(node)
+        inner = (cond + " " + own).strip() if own else cond
+        if len(inner) > 2000:
+            inner = inner[:2000]          # bounded: deep nesting never grows the text without limit
         walk_stack.extend((child, inner) for child in ast.iter_child_nodes(node))
     asserts = 0
     for node in ast.walk(func):

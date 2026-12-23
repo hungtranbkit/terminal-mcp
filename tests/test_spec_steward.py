@@ -2619,3 +2619,43 @@ def test_r22_body_guard_walk_is_linear():
     start = time.monotonic()
     assert info(text, "test_a")["skipped"]
     assert time.monotonic() - start < LINEAR_BUDGET_S
+
+
+# =============================================================================
+# Independent review round 23 (Codex) regressions
+# =============================================================================
+
+def test_r23_an_issue_reference_is_not_a_heading():
+    assert S.extract_criteria("## Acceptance criteria\n- CSV\n\n#123 tracks imports\n- TSV\n") == ["CSV", "TSV"]
+
+
+def test_r23_a_widened_guard_changes_the_skip_signature():
+    narrow = 'import pytest\n\n\ndef test_a():\n    if win:\n        pytest.skip("x")\n    assert 1\n'
+    wide = 'import pytest\n\n\ndef test_a():\n    if win or linux:\n        pytest.skip("x")\n    assert 1\n'
+    assert set(info(wide, "test_a")["skip_sig"]) - set(info(narrow, "test_a")["skip_sig"])
+    assert info(narrow, "test_a")["skip_sig"] == info(narrow, "test_a")["skip_sig"]
+
+
+@pytest.mark.parametrize("text,expect", [
+    ('import pytest\npytestmark = pytest.mark.parametrize("n", [pytest.param(1, marks=pytest.mark.skip)])\n\n\n'
+     'def test_a(n):\n    assert n\n', "skipped"),
+    ("def test_a():\n    assert 1\n\n\ndel test_a\n", "missing"),
+    ("class TestA:\n    def test_a(self):\n        assert 1\n\n\ndel TestA\n", "missing"),
+])
+def test_r23_module_param_marks_and_del(text, expect):
+    got = info(text, "test_a")
+    assert (got["skipped"] if expect == "skipped" else not got["found"])
+
+
+def test_r23_spaced_pin_before_punctuation_is_redacted():
+    assert "34" not in S.redact("PIN: 12 34.")
+    assert "34" not in S.redact("my pin is 12 34!")
+
+
+def test_r23_shared_case_lists_are_read_once():
+    n = 1500
+    text = ("import pytest\nCASES = [" + ", ".join(str(i) for i in range(n)) + "]\n\n\n"
+            '@pytest.mark.parametrize("n", [' + ", ".join(["*CASES"] * n) + "])\ndef test_a(n):\n    assert n\n")
+    start = time.monotonic()
+    info(text, "test_a")
+    assert time.monotonic() - start < 1.0
