@@ -107,10 +107,14 @@ redacted previews and IDs.
   (`trace.amends = <task id | intent id>`, or `on_amendment`): version +1,
   its own receipt, its criteria appended. Replays are idempotent.
 - **Acceptance criteria** (table `criteria`) get stable IDs
-  `<intent>.acN`. They come from `trace.acceptance` if given, else from
-  bullet lines / sentences stating an obligation (must, never, phải,
-  không được …). Criteria are distinct by normalised wording, and a
-  retirement needs an explicit approval reference.
+  `<intent>.acN`. They are the union of `trace.acceptance`, every bullet
+  under an acceptance heading (`Acceptance criteria:`, `Done when`,
+  `Tiêu chí nghiệm thu` …), and bullets or sentences that state an
+  obligation (must, never, keep, preserve, ensure, phải, không được, giữ,
+  đảm bảo …). Criteria are distinct by normalised wording, and a
+  retirement needs an explicit approval reference. Plain context bullets
+  outside an acceptance section are not criteria, so declare them in
+  `trace.acceptance` when in doubt.
 - **Dedupe keeps every distinct criterion.** A duplicate request becomes
   an amendment of the root intent, so its extra criteria survive.
 - **Handoffs inherit.** A child whose `trace.parent` names a recorded

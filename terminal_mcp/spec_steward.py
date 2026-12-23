@@ -127,8 +127,9 @@ _CREDENTIAL = re.compile(
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:\s+[\w-]{1,12}){0,2}?\s*(?:[:=]|\bis\b|\blà\b|\bla\b)\s*|\s+)"
     r"([^\s,;]+)")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
-_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
-_SPACED_NUMBER = re.compile(r"(?<![\w])\+?\d(?:[ .-]?\d){8,}(?![\w])")
+# Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
+_SPACED_NUMBER = re.compile(r"(?<![\w])\+?\d(?:[ .-]?\d)++(?![\w])")
 
 
 def redact_obj(value: Any) -> Any:
@@ -149,12 +150,25 @@ _QUOTED_CREDENTIAL = re.compile(
     r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)""")
 
 
+_QUOTED_KEY = re.compile(r"""(["'])([^"'\n\\]{1,512}+)\1(\s*+[:=]\s*+)("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|[^\s,;}\]]++)""")
+_KEY_CUE = re.compile(r"(?i)pass(?:word|wd|code)?|pwd|\bpin\b|_pin|pin_|otp|secret|token|api[_ -]?key|apikey|cookie|"
+                      r"session[_ -]?id|authorization|credential|private[_ -]?key")
+
+
+def _quoted_key(m: re.Match) -> str:
+    if not _KEY_CUE.search(m.group(2)):
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\""
+
+
 def redact(text: str | None) -> str:
     out = redact_text(text or "")
+    out = _QUOTED_KEY.sub(_quoted_key, out)
     out = _QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\"", out)
     out = _CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2) or ' '}<REDACTED>", out)
     out = _EMAIL.sub("<REDACTED_EMAIL>", out)
-    out = _SPACED_NUMBER.sub("<REDACTED_NUMBER>", out)
+    out = _SPACED_NUMBER.sub(lambda m: "<REDACTED_NUMBER>" if sum(ch.isdigit() for ch in m.group(0)) >= 9
+                             else m.group(0), out)
     return _LONG_DIGITS.sub("<REDACTED_NUMBER>", out)
 MAX_BEHAVIOR = 600
 MAX_PR_REFS = 5
@@ -324,9 +338,13 @@ def extract_feature_ids(*texts: str | None) -> list[str]:
     return found
 
 
-_CRIT_BULLET = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)]|AC\d*[:.)-])\s+(.{6,})$")
-_CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|required?|"
-                         r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam)\b")
+_CRIT_BULLET = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)]|AC\d*[:.)-])\s+(.{3,})$")
+_CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|required?|ensure|preserve|keep|"
+                         r"retain|do not|don't|support|"
+                         r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam|giữ|giu|đảm bảo|dam bao)\b")
+#: A heading that opens an acceptance list: every bullet under it is a criterion.
+_CRIT_SECTION = re.compile(r"(?i)^\s*(?:#+\s*|\*\*)?(?:acceptance(?:\s+criteria)?|AC|done when|definition of done|"
+                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)\b[^\n]{0,40}$")
 
 
 _WORD = re.compile(r"[\w]+", re.UNICODE)
@@ -363,15 +381,21 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
     # Obligations in the text are kept too (declared + bullets + prose): a
     # request mixing formats never loses the part in the other format.
     prose: list[str] = []
+    in_section = False
     for line in (text or "").splitlines():
+        if _CRIT_SECTION.match(line):
+            in_section = True
+            continue
         bullet = _CRIT_BULLET.match(line)
         if bullet:
-            if _CRIT_WORDS.search(bullet.group(1)):
+            if in_section or _CRIT_WORDS.search(bullet.group(1)):
                 items.append(bullet.group(1))
             continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            in_section = False
         prose.append(line)
     for sentence in re.split(r"(?<=[.!?;])\s+|\n", "\n".join(prose)):
-        if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 12:
+        if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 6:
             items.append(sentence)
     out, seen = [], set()
     for item in items:
@@ -2044,8 +2068,9 @@ class SpecSteward:
         """Daily backstop: every row of the last SWEEP_DAYS behind the scan
         cursor that SpecGuard never traced at its current version (a writer
         stamped `updated_at` before its commit and the scan had moved on) is
-        traced now. Only unseen rows cost work, so heavy inflow never stops
-        it reaching an old row."""
+        traced now, oldest first (the next to leave the window goes first).
+        Only unseen rows cost work, so heavy inflow never stops it reaching
+        an old row."""
         if db is None or not db.exists():
             return 0
         table, id_col = ("direct_tasks", "task_id") if source == "direct" else ("muse_tasks", "id")
@@ -2057,7 +2082,7 @@ class SpecSteward:
         try:
             # ids and stamps only (cheap): the whole window, never a capped head of it
             keys = connection.execute(f"SELECT {id_col}, updated_at FROM {table} WHERE updated_at > ? AND "
-                                      f"updated_at <= ? ORDER BY updated_at DESC", (floor, scan_ts)).fetchall()
+                                      f"updated_at <= ? ORDER BY updated_at", (floor, scan_ts)).fetchall()
         finally:
             connection.close()
         missing = self.store.unseen(source, [(ref, float(ts or 0)) for ref, ts in keys])

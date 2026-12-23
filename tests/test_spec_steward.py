@@ -1824,3 +1824,57 @@ def test_r6_feature_matrix_parsing_is_linear():
     assert time.monotonic() - start < 1
     got = S.parse_feature_matrix("| AB-F001 Title | Notes | VERIFIED |\n| AB-F0012 x | y |\n", "AB-F")
     assert got["AB-F001"].title == "Title" and got["AB-F001"].status_text == "VERIFIED"
+
+
+# =============================================================================
+# Independent review round 7 (Codex) regressions
+# =============================================================================
+
+def test_r7_any_length_quoted_token_key_is_redacted():
+    assert "hunter22" not in S.redact('{"' + "a" * 65 + 'token":"hunter22"}')
+    assert S.redact('{"title": "Album fix"}') == '{"title": "Album fix"}'
+
+
+@pytest.mark.parametrize("text", ["a." * 50_000, "a.a." * 20_000 + "@", "1 " * 50_000 + "x", "x@" * 30_000])
+def test_r7_redaction_is_linear(text):
+    start = time.monotonic()
+    S.redact(text)
+    assert time.monotonic() - start < 1.5
+
+
+def test_r7_redaction_still_catches_emails_and_numbers():
+    out = S.redact("mail a.b+c@shop.example.vn or call 0903 123 456, ref 12345")
+    assert "a.b+c@" not in out and "0903 123 456" not in out and "12345" in out
+
+
+def test_r7_acceptance_section_bullets_and_short_obligations_are_kept():
+    got = S.extract_criteria("Acceptance criteria:\n- Album attachments arrive whole\n- Original timestamps\n\n"
+                             "Context:\n- see PR 12\n")
+    assert got == ["Album attachments arrive whole", "Original timestamps"]
+    assert S.extract_criteria("- Preserve all album attachments\n- Keep original timestamps") == [
+        "Preserve all album attachments", "Keep original timestamps"]
+    assert S.extract_criteria("Must log.") == ["Must log."]
+
+
+def test_r7_sweep_serves_the_oldest_unseen_row_first(world):
+    steward = world["steward"]
+    steward.config.daily_batch_limit = 1
+    base = time.time() - 30 * 3600
+    seeds = [add_direct(world, f"s{n}", f"seed {n}") for n in range(4)]
+    connection = sqlite3.connect(world["direct"].path)
+    for n, ref in enumerate(seeds):
+        connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?", (base + n * 7200, ref))
+    connection.commit()
+    steward.run_cycle()
+    older = add_direct(world, "older", "older late")
+    connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?", (base + 1, older))
+    connection.commit()
+    for day in range(3):                       # a newer late row arrives before every sweep
+        newer = add_direct(world, f"newer{day}", "newer late")
+        connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?",
+                           (base + 3 * 7200 - 3600 + day, newer))
+        connection.commit()
+        steward.run_cycle(kind="daily")
+    connection.close()
+    untraced = {f["task_ref"] for f in steward.store.findings(limit=1000) if f["kind"] == "UNTRACED_TASK"}
+    assert older in untraced
