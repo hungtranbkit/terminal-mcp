@@ -331,6 +331,17 @@ accept-release --repo owner/name --ref R --by WHO` and `check-candidate
 
 ## 7. Known limitations
 
+- **Heuristic parts and how far they were reviewed.** Credential redaction
+  and the static test inspection (Python AST, lexical for other languages)
+  are best-effort heuristics. 41 rounds of independent review fixed each
+  reported form, but every round still found new, rarer forms:
+  - unusual quoting or delimiters inside secrets;
+  - new ways to disable a pytest test without a skip mark.
+
+  Treat both parts as a safety net, not a proof. The gates stay:
+  - QA evidence for the exact candidate (`qa_required`);
+  - the release owner's review.
+
 - Dedup and criterion matching are lexical, not semantic. A criterion
   restated in another language is kept twice (over-retention, never loss).
 - Admin chat history that never reached a durable task row (older chats,
