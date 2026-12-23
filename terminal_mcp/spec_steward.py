@@ -125,12 +125,12 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|(?:\bis\b|\blà\b|\bla\b)(?:[ \t]*[:=])?)"
-    r"[ \t]*|[ \t]+)(\"[^\"\n]*+(?:\"|(?=\n)|$)|'[^'\n]*+(?:'|(?=\n)|$)|“[^”\n]*+(?:”|(?=\n)|$)|"
-    r"‘[^’\n]*+(?:’|(?=\n)|$)|«[^»\n]*+(?:»|(?=\n)|$)|„[^“”\n]*+(?:[“”]|(?=\n)|$)|\d++(?:[ \t]\d++)++[^\s,;]*+(?:[,;][^\s,;]++)*+|[^\s,;]++(?:[,;][^\s,;]++)*+)")
+    r"[ \t]*|[ \t]+)(\"(?:[^\"\\\n]|\\.)*+(?:\"|(?=\n)|$)|'[^'\n]*+(?:'|(?=\n)|$)|“[^”\n]*+(?:”|(?=\n)|$)|"
+    r"‘[^’\n]*+(?:’|(?=\n)|$)|«[^»\n]*+(?:»|(?=\n)|$)|„[^“”\n]*+(?:[“”]|(?=\n)|$)|\d++(?:[ \t]\d++)++[^\s,;]*+(?:[,;]++[^\s,;]++)*+|[,;]*+[^\s,;]++(?:[,;]++[^\s,;]++)*+)")
 #   a , or ; glued inside a value (ab;CD!23) is part of it; ", " ends it;
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
-_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:(?:[ \t]++\d++)++[^\s,;]*+(?:[,;][^\s,;]++)*+|(?:[,;][^\s,;]++)++)")
+_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:(?:[ \t]++\d++)++[^\s,;]*+(?:[,;]++[^\s,;]++)*+|(?:[,;]++[^\s,;]++)++)")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
@@ -547,7 +547,7 @@ _CLOSING_WORDS = (r"context|background|notes?|references?|links?|out[ \t]+of[ \t
 _CLOSING_TITLE = re.compile(rf"(?i)(?:\*\*|__)?+(?:{_CLOSING_WORDS})(?:\*\*|__)?+[ \t]*+[:：]?[ \t#]*")
 _MD_HEADING = re.compile(r"^[ \t]*+(#{1,6})[ \t]")
 _RULE_LINE = re.compile(r"^[ \t]*+(?:=++|-{3,}+|\*{3,}+|_{3,}+)[ \t]*+$")
-_EMPTY_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)])\s*+$")
+_EMPTY_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)]|AC\d*[:.)-])\s*+$")
 _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|required?|ensure|preserve|keep|"
                          r"retain|do not|don't|support|"
                          r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam|giữ|giu|đảm bảo|dam bao)\b")
@@ -1054,10 +1054,20 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         return full in ("pytest.skip", "pytest.xfail", "pytest.importorskip") or full.endswith(".skipTest") \
             or full in imported_skips
 
+    skip_named_cache: dict[int, bool] = {}
+
     def skip_named(node: Any) -> bool:
         """A skip mark / decorator / call by its NAME (pytest.mark.skip,
         unittest.skipIf, pytest.skip, a list of marks): parameter values
-        such as parametrize("a", [Action.skip]) never count."""
+        such as parametrize("a", [Action.skip]) never count. Cached per node
+        (a chained assignment shares its value)."""
+        if node is None:
+            return False
+        if id(node) not in skip_named_cache:
+            skip_named_cache[id(node)] = skip_named_uncached(node)
+        return skip_named_cache[id(node)]
+
+    def skip_named_uncached(node: Any) -> bool:
         stack, steps = [node], 0
         while stack and steps < 512:
             item, steps = stack.pop(), steps + 1
@@ -1336,6 +1346,10 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                         isinstance(target.value, ast.Attribute) and target.value.attr == name and \
                         isinstance(target.value.value, ast.Name) and is_false(getattr(stmt, "value", None)):
                     member_off[target.value.value.id] = position   # TestA.test_a.__test__ = False
+                elif isinstance(target, ast.Attribute) and target.attr == "pytestmark" and \
+                        isinstance(target.value, ast.Attribute) and target.value.attr == name and \
+                        isinstance(target.value.value, ast.Name) and skip_named(getattr(stmt, "value", None)):
+                    member_off[target.value.value.id] = position   # TestA.test_a.pytestmark = [skip]
         for position, node in enumerate(statements):
             if isinstance(node, ast.ClassDef):
                 if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position \

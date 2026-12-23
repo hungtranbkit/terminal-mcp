@@ -3134,3 +3134,31 @@ def test_r36_function_pytestmark_and_chained_class_marks():
     start = time.monotonic()
     info(chained, "test_a")
     assert time.monotonic() - start < LINEAR_BUDGET_S / 2
+
+
+# =============================================================================
+# Independent review round 37 (Codex) regressions
+# =============================================================================
+
+def test_r37_leading_doubled_punctuation_and_escaped_quotes_stay_secret():
+    assert "abc123" not in S.redact("password: ,abc123")
+    assert "CD!23" not in S.redact("password: ab;;CD!23")
+    assert "def567" not in S.redact('password is "abc\\"def567"')
+
+
+def test_r37_ac_labels_with_text_on_the_next_line():
+    assert S.extract_criteria("Acceptance criteria:\nAC1:\n  Login works\nAC2:\n  CSV available") == [
+        "Login works", "CSV available"]
+
+
+def test_r37_method_pytestmark_and_chained_mark_lists():
+    text = ('import pytest\n\n\nclass TestExport:\n    def test_export(self):\n        assert 1\n\n\n'
+            'TestExport.test_export.pytestmark = [pytest.mark.skip(reason="offline")]\n')
+    assert info(text, "test_export")["skipped"]
+    n = 6000
+    marks = "[" + ", ".join("pytest.mark.integration" for _ in range(n)) + "]"
+    chained = ("import pytest\n" + " = ".join(f"T{i}.pytestmark" for i in range(n)) + f" = {marks}\n"
+               + "def test_a():\n    assert 1\n")
+    start = time.monotonic()
+    info(chained, "test_a")
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 2
