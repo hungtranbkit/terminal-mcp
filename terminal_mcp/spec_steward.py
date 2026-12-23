@@ -783,6 +783,7 @@ _LIST_ITEM = re.compile(r"^[ \t>]*(?:[-*+•]|\d{1,3}[.)])[ \t]+(.+)$")
 _NEGATED = re.compile(r"(?i)\b(?:not|never|without|no|unapproved|unauthori[sz]ed|denied|rejected|"
                       r"chưa|không)\b")
 MAX_ADDED_ITEMS = 20
+MAX_PR_BODY = 20000          # a body at this length was clipped by the resolver
 
 
 def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
@@ -2899,7 +2900,9 @@ class SpecSteward:
                         finding("SCOPE_DRIFT", {"declared_modules": declared["module"],
                                                 "actual_modules": actual["module"], "outside_scope": extra})
             uncovered = self._criteria_coverage(intent, corpus, prs, exempt, now, new)
-            self._added_behavior(intent, corpus, prs, now, new, complete=not unavailable)
+            self._added_behavior(intent, [reason, *(pr.get("body") for pr in prs)], prs, now, new,
+                                 complete=not unavailable and all(pr.get("body") is not None
+                                                                  and len(pr["body"]) < MAX_PR_BODY for pr in prs))
             if spec is not None:
                 merged = [pr for pr in prs if pr.get("merged")]
                 green = merged and all(pr.get("ci") in ("DONE", UNKNOWN) for pr in merged) and not uncovered
@@ -2961,7 +2964,7 @@ class SpecSteward:
                 new.append(key)
         return uncovered
 
-    def _added_behavior(self, intent: dict[str, Any], corpus: str, prs: list[dict[str, Any]],
+    def _added_behavior(self, intent: dict[str, Any], sources: list[str | None], prs: list[dict[str, Any]],
                         now: float, new: list[str], *, complete: bool = True) -> None:
         """Owner Requirement First: user-visible behavior the executor
         reported adding beyond the request is advisory unless it cites an
@@ -2970,14 +2973,26 @@ class SpecSteward:
         does not withhold the feature."""
         crits = self.store.criteria_of(intent["intent_id"])
         still: set[str] = set()
-        items, truncated = added_behavior_items(corpus)
-        for item in items:
+        items: list[str] = []
+        truncated = False
+        for source in sources:                   # each report/PR body parsed on its own
+            found, cut = added_behavior_items(source)
+            items += found
+            truncated |= cut
+        items = list(dict.fromkeys(items))
+        truncated |= len(items) > MAX_ADDED_ITEMS
+        patterns = [re.compile(r"(?<![\w.])" + re.escape(c["criterion_id"]) + r"(?![\w-]|\.[\w])")
+                    for c in crits]
+        patterns += [re.compile(r"(?<![\w.])ac:" + c["sha"][:8] + r"(?![\w-])") for c in crits]
+        patterns += [re.compile(r"(?<![\w.:/#-])" + re.escape(ref) + r"(?![\w:/-]|\.[\w.:/-])")
+                     for ref in intent["approvals"] if ref]
+        for item in items[:MAX_ADDED_ITEMS]:
             key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:{_added_key(item)}"
-            cited = any(re.search(re.escape(c["criterion_id"]) + r"(?![0-9])", item)
-                        or re.search(r"\bac:" + c["sha"][:8] + r"(?![0-9a-f])", item) for c in crits) \
-                or any(ref and re.search(r"(?<![\w.:/#-])" + re.escape(ref) + r"(?![\w:/-]|\.[\w.:/-])", item)
-                       for ref in intent["approvals"])
-            covered = cited and not _NEGATED.search(item)
+            # A citation counts unless a negation sits just before it
+            # ("not authorized by owner:x"); a negation elsewhere in the item
+            # ("PIN login without phone confirmation") does not cancel it.
+            covered = any(not _NEGATED.search(re.split(r"[(,;]", item[max(0, m.start() - 40):m.start()])[-1])
+                          for pattern in patterns for m in pattern.finditer(item))
             if covered:
                 self.store.resolve_finding(key, now)
                 continue
@@ -3617,7 +3632,7 @@ class GhPrResolver(GhCiResolver):
                 "head_sha": (pr.get("head") or {}).get("sha"), "merge_sha": pr.get("merge_commit_sha")
                 if pr.get("merged") or pr.get("merged_at") else None,
                 "files": [f.get("filename") for f in files if isinstance(f, dict) and f.get("filename")],
-                "body": str(pr.get("body") or "")[:20000]}
+                "body": str(pr.get("body") or "")[:MAX_PR_BODY]}
         self._cache[key] = (now, info)  # type: ignore[assignment]
         return info
 

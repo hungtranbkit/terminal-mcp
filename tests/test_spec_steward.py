@@ -3513,3 +3513,56 @@ def test_orf_r1_cosmetic_edit_keeps_the_same_finding(world):
     result = complete(steward, "dt_pin", "TMCP-DONE: #62 (typo fixed)")
     assert len(added_findings(steward)) == 1 and added_findings(steward)[0]["state"] == "proposed"
     assert not any(k.startswith("UNAPPROVED_ADDED_BEHAVIOR") for k in result.get("new_findings") or [])
+
+
+# --- Owner Requirement First: independent review round 2 (codex-review-orf-2) --
+
+def _pin_world(world, number, body):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]},
+                 approvals=["owner:2026-12-23/lockout"])
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[number] = {**merged_pr(number, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                      "body": f"Covers {ac1} {ac2}.\n" + body.format(ac1=ac1)}
+    complete(steward, "dt_pin", f"TMCP-DONE: #{number}")
+    return steward, gh, ac1
+
+
+def test_orf_r2_partial_citation_tokens_are_not_coverage(world):
+    steward, _, ac1 = _pin_world(world, 70, "Added behavior: phone confirmation ({ac1}-obsolete)\n"
+                                            "Added behavior: PIN expiry ({ac1}0)\n"
+                                            "Added behavior: SMS code (owner:2026-12-23/lockoutX)")
+    assert len(added_findings(steward, state="proposed")) == 3
+
+
+def test_orf_r2_negation_elsewhere_does_not_cancel_an_explicit_approval(world):
+    steward, _, ac1 = _pin_world(world, 71, "Added behavior: PIN login without phone confirmation "
+                                            "(approved by owner:2026-12-23/lockout)\n"
+                                            "Added behavior: no-reuse rule for old PINs, per {ac1}.\n"
+                                            "Added behavior: lockout banner (not approved: owner:2026-12-23/lockout)")
+    assert [f["detail"]["added"] for f in added_findings(steward, state="proposed")] == [
+        "lockout banner (not approved: owner:2026-12-23/lockout)"]
+
+
+def test_orf_r2_missing_or_clipped_pr_body_never_resolves(world):
+    steward, gh, _ = _pin_world(world, 72, "Added behavior: mandatory PIN rotation")
+    del gh.prs[72]["body"]                                   # resolver omitted the field
+    complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check)")
+    assert len(added_findings(steward, state="proposed")) == 1
+    gh.prs[72]["body"] = "x" * S.MAX_PR_BODY                 # clipped at the resolver limit
+    complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check 2)")
+    assert len(added_findings(steward, state="proposed")) == 1
+    gh.prs[72]["body"] = "Added behavior: none"              # full evidence, no longer reported
+    complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check 3)")
+    assert added_findings(steward, state="proposed") == []
+
+
+def test_orf_r2_a_list_never_crosses_from_one_pr_body_into_the_next(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[73] = {**merged_pr(73, ["app/routes/login.js"]), "body": f"Covers {ac1}.\nAdded behavior:"}
+    gh.prs[74] = {**merged_pr(74, ["docs/REQUIREMENTS.md"]),
+                  "body": f"- Preserve existing PIN and user data ({ac2})\n- keeps the lockout"}
+    complete(steward, "dt_pin", "TMCP-DONE: #73 #74")
+    assert added_findings(steward) == []
