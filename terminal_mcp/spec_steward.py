@@ -171,18 +171,80 @@ _QUOTED_CREDENTIAL = re.compile(
     r"""("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|[^\s,;}\]]++)""")
 
 
-_QUOTED_KEY = re.compile(r"""("(?:[^"\\\n]|\\.)++"|'(?:[^'\\\n]|\\.)++')([ \t]*+[:=])"""
-                         r"""(\s*+"(?:[^"\\]|\\.)*+"|\s*+'(?:[^'\\]|\\.)*+'|[ \t]*+[^\s,;{}\[\]"']++)""")
 _KEY_CUE = re.compile(r"(?i)pass(?:word|wd|code)?|pwd|\bpin\b|_pin|pin_|otp|secret|token|api[_ -]?key|apikey|cookie|"
                       r"session[_ -]?id|authorization|credential|private[_ -]?key")
+_UNQUOTED_VALUE = re.compile(r"[^\s,;{}\[\]\"'\\]++")
+_JSON_LITERAL = re.compile(r"-?\d[\d.eE+-]*+|true\b|false\b|null\b")
+# Escaped JSON inside a JSON string: {\"password\":\"x\"}
+_ESCAPED_PAIR = re.compile(r'\\"((?:[^"\\\n]|\\[^"\n])*+)\\"[ \t]*+:[ \t]*+'
+                           r'(\\"(?:[^"\\\n]|\\[^"\n])*+\\"|[^\s,;{}\[\]"\'\\]++)')
 
 
-def _quoted_key(m: re.Match) -> str:
+def _string_end(text: str, start: int, n: int) -> tuple[int, int]:
+    """(index after the closing quote, -1) or (-1, index of the line end)."""
+    quote, j = text[start], start + 1
+    while j < n:
+        ch = text[j]
+        if ch == "\\":
+            j += 2
+            continue
+        if ch == quote:
+            return j + 1, -1
+        if ch == "\n":
+            return -1, j
+        j += 1
+    return -1, n
+
+
+def _redact_quoted_pairs(text: str) -> str:
+    """Linear scanner for "key": value pairs (JSON and quoted forms). Every
+    unescaped quote may open a key; a scan from one quote ends at the next
+    same quote, so each stretch of text is read a bounded number of times.
+    Legal JSON whitespace (newlines too) may surround the colon; after a
+    newline only a quoted value or a JSON literal counts as the value."""
+    if '"' not in text and "'" not in text:
+        return text
+    n, out, last, i = len(text), [], 0, 0
+    dead_until = {'"': -1, "'": -1}       # no closing quote of that kind before this line end
+    while i < n:
+        ch = text[i]
+        if ch not in "\"'" or i < dead_until[ch] or (i and text[i - 1] == "\\") or i < last:
+            i += 1
+            continue
+        end, line_end = _string_end(text, i, n)
+        if end < 0:
+            dead_until[ch] = line_end
+            i += 1
+            continue
+        k = end
+        while k < n and text[k] in " \t\r\n":
+            k += 1
+        if k < n and text[k] in ":=" and _KEY_CUE.search(text[i + 1:end - 1]):
+            v = k + 1
+            while v < n and text[v] in " \t\r\n":
+                v += 1
+            crossed = "\n" in text[k + 1:v]
+            stop = None
+            if v < n and text[v] in "\"'":
+                value_end, value_line_end = _string_end(text, v, n)
+                stop = value_end if value_end >= 0 else value_line_end
+            else:
+                literal = (_JSON_LITERAL if crossed else _UNQUOTED_VALUE).match(text, v)
+                stop = literal.end() if literal and literal.end() > v else None
+            if stop is not None:
+                out.append(text[last:v])
+                out.append('"<REDACTED>"')
+                last = i = stop
+                continue
+        i += 1
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _escaped_pair(m: re.Match) -> str:
     if not _KEY_CUE.search(m.group(1)):
         return m.group(0)
-    value = m.group(3)
-    lead = value[:len(value) - len(value.lstrip())]
-    return f"{m.group(1)}{m.group(2)}{lead}\"<REDACTED>\""
+    return m.group(0)[:m.start(2) - m.start(0)] + '\\"<REDACTED>\\"'
 
 
 _PEM_BEGIN = re.compile(r"-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY)-----")
@@ -211,7 +273,9 @@ def _redact_pem(text: str) -> str:
 
 def redact(text: str | None) -> str:
     out = redact_text(_redact_pem(text or ""))
-    out = _QUOTED_KEY.sub(_quoted_key, out)
+    out = _redact_quoted_pairs(out)
+    if '\\"' in out:
+        out = _ESCAPED_PAIR.sub(_escaped_pair, out)
     out = _QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\"", out)
     out = _CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2) or ' '}<REDACTED>", out)
     out = _EMAIL.sub("<REDACTED_EMAIL>", out)
@@ -384,8 +448,8 @@ def extract_feature_ids(*texts: str | None) -> list[str]:
     return list(found)
 
 
-_CRIT_BULLET = re.compile(r"^\s*+(?:[-*•]|\d{1,4}[.)]|AC\d*[:.)-])\s++(\S.*)$")
-_EMPTY_BULLET = re.compile(r"^\s*+(?:[-*•]|\d{1,4}[.)])\s*+$")
+_CRIT_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)]|AC\d*[:.)-])\s++(\S.*)$")
+_EMPTY_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)])\s*+$")
 _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|required?|ensure|preserve|keep|"
                          r"retain|do not|don't|support|"
                          r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam|giữ|giu|đảm bảo|dam bao)\b")
@@ -437,7 +501,22 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
     # Obligations in the text are kept too (declared + acceptance sections +
     # bullets + prose): a request mixing formats never loses a part.
     in_section = False
+    pending: list[Any] | None = None     # [parts, in_section]: a bullet and its wrapped lines
+
+    def flush() -> None:
+        nonlocal pending
+        if pending is not None:
+            bullet_text = " ".join(pending[0])
+            if pending[1] or _CRIT_WORDS.search(bullet_text):
+                items.append((bullet_text, f"t:{doc}#{len(items)}"))
+            pending = None
+
     for line in redacted_text.splitlines():
+        if pending is not None and line[:1] in (" ", "\t") and line.strip() \
+                and not _CRIT_BULLET.match(line) and not _EMPTY_BULLET.match(line):
+            pending[0].append(line.strip())       # wrapped continuation of the bullet above
+            continue
+        flush()
         section = _CRIT_SECTION.match(line)
         if section:
             in_section = True
@@ -446,8 +525,7 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             continue
         bullet = _CRIT_BULLET.match(line)
         if bullet:
-            if in_section or _CRIT_WORDS.search(bullet.group(1)):
-                items.append((bullet.group(1), f"t:{doc}#{len(items)}"))
+            pending = [[bullet.group(1)], in_section]
             continue
         if not line.strip() or _EMPTY_BULLET.match(line):
             continue                     # never closes an acceptance section
@@ -455,6 +533,7 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         for sentence in re.split(r"(?<=[.!?;])\s++", line):
             if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 6:
                 items.append((sentence, f"t:{doc}#{len(items)}"))
+    flush()
     out, seen = [], set()
     for item, position in items:
         raw = item.strip()

@@ -2018,3 +2018,43 @@ def test_r11_test_source_lookup_is_linear():
     start = time.monotonic()
     block = S._test_block(deco, "test_x")
     assert time.monotonic() - start < 0.5 and block.startswith("@d\n@d")
+
+
+# =============================================================================
+# Independent review round 12 (Codex) regressions + scanner hardening
+# =============================================================================
+
+@pytest.mark.parametrize("text,secret", [
+    ('{"password"\n: "hunter22"}', "hunter22"),
+    ('{"pin":\n1234}', "1234"),
+    ('{"auth": {"api_key":   "hunter22"}}', "hunter22"),
+    ('payload "{\\"password\\":\\"hunter22\\"}"', "hunter22"),
+    ("don't send {\"password\":\"hunter22\"} it's secret", "hunter22"),
+    ("{'session_id': 'hunter22'}", "hunter22"),
+    ('{"token": "unterminated hunter22', "hunter22"),
+])
+def test_r12_json_credentials_in_legal_layouts_are_redacted(text, secret):
+    assert secret not in S.redact(text)
+
+
+def test_r12_ordinary_json_and_bullets_survive():
+    assert S.redact('{"title": "Album fix", "count": 3}') == '{"title": "Album fix", "count": 3}'
+    assert "Export CSV" in S.extract_criteria('Acceptance criteria:\n- "Refresh token":\n- Export CSV')
+
+
+@pytest.mark.parametrize("text", ['\\"' * 60_000, '"' * 60_000, "'" * 60_000, '"a": ' * 30_000,
+                                  '"token"' * 30_000, '"token":\n' * 30_000, 'x "' * 50_000 + "\n" * 5])
+def test_r12_quote_scanning_is_linear(text):
+    start = time.monotonic()
+    S.redact(text)
+    assert time.monotonic() - start < 1.5
+
+
+def test_r12_plus_bullets_and_wrapped_bullets_are_criteria():
+    assert S.extract_criteria("Acceptance criteria:\n+ Export CSV\n+ Import TSV") == ["Export CSV", "Import TSV"]
+    assert S.extract_criteria("Acceptance criteria:\n- Export CSV\n  with headers\n- Import TSV") == [
+        "Export CSV with headers", "Import TSV"]
+    wrapped = "\n".join(["- must keep albums"] + ["  more"] * 50_000)
+    start = time.monotonic()
+    S.extract_criteria(wrapped, limit=10**9)
+    assert time.monotonic() - start < 2
