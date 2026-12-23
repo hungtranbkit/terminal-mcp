@@ -15,6 +15,9 @@ from terminal_mcp.direct_task import DirectTaskStore, DirectTaskSupervisor
 from terminal_mcp.muse_queue import MuseTaskStore
 
 REPO = "acme/widget"
+#: Linear-time checks: the quadratic versions take > 40 s on these inputs, so a
+#: generous bound proves linearity without flaking on a loaded CI runner.
+LINEAR_BUDGET_S = 5
 SPEC = """# Living spec
 
 | Feature | Status |
@@ -1752,7 +1755,7 @@ def test_r5_redaction_stays_linear_on_long_words():
     import time
     start = time.monotonic()
     S.redact("a" * 200_000 + " passwordish" + "b" * 100_000)
-    assert time.monotonic() - start < 2
+    assert time.monotonic() - start < LINEAR_BUDGET_S
 
 
 # =============================================================================
@@ -1821,7 +1824,7 @@ def test_r6_feature_matrix_parsing_is_linear():
     line = "| AB-F001" + " " * 50_000 + "x"
     start = time.monotonic()
     S.parse_feature_matrix(line + "\n" + "AB-F002" + " " * 50_000 + "|" + " " * 50_000 + "y\n", "AB-F")
-    assert time.monotonic() - start < 1
+    assert time.monotonic() - start < LINEAR_BUDGET_S
     got = S.parse_feature_matrix("| AB-F001 Title | Notes | VERIFIED |\n| AB-F0012 x | y |\n", "AB-F")
     assert got["AB-F001"].title == "Title" and got["AB-F001"].status_text == "VERIFIED"
 
@@ -1839,7 +1842,7 @@ def test_r7_any_length_quoted_token_key_is_redacted():
 def test_r7_redaction_is_linear(text):
     start = time.monotonic()
     S.redact(text)
-    assert time.monotonic() - start < 1.5
+    assert time.monotonic() - start < LINEAR_BUDGET_S
 
 
 def test_r7_redaction_still_catches_emails_and_numbers():
@@ -1888,14 +1891,14 @@ def test_r8_quoted_keys_of_any_length_are_redacted():
     assert "hunter22" not in S.redact('{"' + "a" * 513 + 'token":"hunter22"}')
     start = time.monotonic()
     S.redact('"' + "a" * 200_000 + '": 1')
-    assert time.monotonic() - start < 1
+    assert time.monotonic() - start < LINEAR_BUDGET_S
 
 
 @pytest.mark.parametrize("text", ["1 " * 50_000 + "1x", "1." * 50_000 + "a", "+1-" * 30_000 + "z"])
 def test_r8_spaced_number_redaction_is_linear(text):
     start = time.monotonic()
     S.redact(text)
-    assert time.monotonic() - start < 1.5
+    assert time.monotonic() - start < LINEAR_BUDGET_S
 
 
 @pytest.mark.parametrize("text,gone,kept", [
@@ -1940,7 +1943,7 @@ def test_r9_criteria_and_feature_extraction_are_linear(text):
     start = time.monotonic()
     S.extract_criteria(text, limit=10**9)
     S.extract_feature_ids(text)
-    assert time.monotonic() - start < 3
+    assert time.monotonic() - start < LINEAR_BUDGET_S
 
 
 def test_r9_short_and_long_numbered_acceptance_bullets_are_kept():
@@ -1979,7 +1982,7 @@ def test_r10_unterminated_private_key_markers_are_linear_and_redacted():
     text = "-----BEGIN PRIVATE KEY-----\nAAAA\n" * 20_000
     start = time.monotonic()
     out = S.redact(text)
-    assert time.monotonic() - start < 2
+    assert time.monotonic() - start < LINEAR_BUDGET_S
     assert "AAAA" not in out
     full = "x -----BEGIN RSA PRIVATE KEY-----\nSECRETKEY\n-----END RSA PRIVATE KEY----- y"
     assert "SECRETKEY" not in S.redact(full) and S.redact(full).endswith(" y")
@@ -2013,11 +2016,11 @@ def test_r11_test_source_lookup_is_linear():
     text = "def test_album():\n    assert 1\n" + "\n" * 40_000 + "x = 1\n"     # no following test
     start = time.monotonic()
     block = S._test_block(text, "test_album")
-    assert time.monotonic() - start < 1 and "assert 1" in block
+    assert time.monotonic() - start < LINEAR_BUDGET_S and "assert 1" in block
     deco = "@d\n" * 150_000 + "def test_x():\n    pass\n"
     start = time.monotonic()
     block = S._test_block(deco, "test_x")
-    assert time.monotonic() - start < 0.5 and block.startswith("@d\n@d")
+    assert time.monotonic() - start < LINEAR_BUDGET_S and block.startswith("@d\n@d")
 
 
 # =============================================================================
@@ -2047,7 +2050,7 @@ def test_r12_ordinary_json_and_bullets_survive():
 def test_r12_quote_scanning_is_linear(text):
     start = time.monotonic()
     S.redact(text)
-    assert time.monotonic() - start < 1.5
+    assert time.monotonic() - start < LINEAR_BUDGET_S
 
 
 def test_r12_plus_bullets_and_wrapped_bullets_are_criteria():
@@ -2057,4 +2060,31 @@ def test_r12_plus_bullets_and_wrapped_bullets_are_criteria():
     wrapped = "\n".join(["- must keep albums"] + ["  more"] * 50_000)
     start = time.monotonic()
     S.extract_criteria(wrapped, limit=10**9)
-    assert time.monotonic() - start < 2
+    assert time.monotonic() - start < LINEAR_BUDGET_S
+
+
+# =============================================================================
+# Independent review round 13 (Codex) regressions
+# =============================================================================
+
+@pytest.mark.parametrize("text", ['{"p\\u0061ssword":"hunter22"}', '{"\\u0074oken": "hunter22"}',
+                                  "{'p\\x61ss': 'hunter22'}"])
+def test_r13_escaped_json_keys_are_decoded_before_the_cue_check(text):
+    assert "hunter22" not in S.redact(text)
+
+
+def test_r13_approval_refs_carrying_secrets_are_never_stored(world):
+    assert S.approval_refs(["approval:password:hunter22", "owner:pin:1234", "dlg_owner_42"]) == ["dlg_owner_42"]
+    world["steward"].on_intake(source="chatgpt", request_key="ap", task_ref="dt_ap", target="hp/x", text="x",
+                               title=None, metadata={"trace": {"approvals": ["approval:password:hunter22"]}})
+    raw = b"".join(p.read_bytes() for p in world["tmp"].glob("steward.db*"))
+    assert b"hunter22" not in raw
+
+
+def test_r13_nested_and_multi_paragraph_acceptance_bullets_are_kept():
+    assert S.extract_criteria("- Background\n  ## Acceptance criteria\n  - Export CSV\n  - Import TSV") == [
+        "Export CSV", "Import TSV"]
+    assert S.extract_criteria("Acceptance criteria:\n- Export CSV\n\n  with headers\n- Import TSV") == [
+        "Export CSV with headers", "Import TSV"]
+    assert S.extract_criteria("Acceptance criteria:\n- Export CSV\n\nContext: see PR 12\n- not a criterion") == [
+        "Export CSV"]

@@ -180,6 +180,18 @@ _ESCAPED_PAIR = re.compile(r'\\"((?:[^"\\\n]|\\[^"\n])*+)\\"[ \t]*+:[ \t]*+'
                            r'(\\"(?:[^"\\\n]|\\[^"\n])*+\\"|[^\s,;{}\[\]"\'\\]++)')
 
 
+_JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})|\\(.)")
+
+
+def _decode_key(key: str) -> str:
+    """JSON / JS escapes in a key (\\u0061 -> a): the cue check sees what a
+    parser would. Linear in the key length."""
+    if "\\" not in key:
+        return key
+    return _JSON_ESCAPE.sub(lambda m: chr(int(m.group(1) or m.group(2), 16)) if (m.group(1) or m.group(2))
+                            else m.group(3), key)
+
+
 def _string_end(text: str, start: int, n: int) -> tuple[int, int]:
     """(index after the closing quote, -1) or (-1, index of the line end)."""
     quote, j = text[start], start + 1
@@ -219,7 +231,7 @@ def _redact_quoted_pairs(text: str) -> str:
         k = end
         while k < n and text[k] in " \t\r\n":
             k += 1
-        if k < n and text[k] in ":=" and _KEY_CUE.search(text[i + 1:end - 1]):
+        if k < n and text[k] in ":=" and _KEY_CUE.search(_decode_key(text[i + 1:end - 1])):
             v = k + 1
             while v < n and text[v] in " \t\r\n":
                 v += 1
@@ -242,7 +254,7 @@ def _redact_quoted_pairs(text: str) -> str:
 
 
 def _escaped_pair(m: re.Match) -> str:
-    if not _KEY_CUE.search(m.group(1)):
+    if not _KEY_CUE.search(_decode_key(m.group(1))):
         return m.group(0)
     return m.group(0)[:m.start(2) - m.start(0)] + '\\"<REDACTED>\\"'
 
@@ -512,9 +524,11 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             pending = None
 
     for line in redacted_text.splitlines():
-        if pending is not None and line[:1] in (" ", "\t") and line.strip() \
-                and not _CRIT_BULLET.match(line) and not _EMPTY_BULLET.match(line):
-            pending[0].append(line.strip())       # wrapped continuation of the bullet above
+        if pending is not None and not line.strip():
+            continue                              # a blank line inside a bullet keeps it open
+        if pending is not None and line[:1] in (" ", "\t") and not _CRIT_BULLET.match(line) \
+                and not _EMPTY_BULLET.match(line) and not _CRIT_SECTION.match(line):
+            pending[0].append(line.strip())       # wrapped / next-paragraph continuation of the bullet
             continue
         flush()
         section = _CRIT_SECTION.match(line)
@@ -580,7 +594,10 @@ def _safe_key(key: str) -> str:
 def approval_refs(value: Any) -> list[str]:
     if not isinstance(value, (list, tuple)):
         value = [value] if isinstance(value, str) else []
-    return [v for v in value if isinstance(v, str) and _APPROVAL_REF.fullmatch(v.strip())][:10]
+    # A reference that redaction would change carries a secret: never stored
+    # (and never counted as an approval).
+    return [v for v in value if isinstance(v, str) and _APPROVAL_REF.fullmatch(v.strip())
+            and redact(v) == v and not _KEY_CUE.search(v)][:10]
 
 
 def _merge_acceptance(*values: Any, _depth: int = 0) -> list[str] | None:
