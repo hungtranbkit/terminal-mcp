@@ -3043,3 +3043,31 @@ def test_r33_pr_reference_dedupe_is_linear():
     start = time.monotonic()
     assert len(S.extract_pr_refs(text, "acme/x")) == 10
     assert time.monotonic() - start < 1.0
+
+
+# =============================================================================
+# Independent review round 34 (Codex) regressions
+# =============================================================================
+
+def test_r34_padded_credentials_and_attached_separators():
+    for raw in ("- Must use password Hunter2==", "token abc123==", "password Hunter2: x"):
+        assert "Hunter2" not in S.redact(raw) and "abc123" not in S.redact(raw), raw
+
+
+def test_r34_sub_headings_after_bullets_under_a_plain_label_and_closing_titles():
+    text = "Acceptance criteria:\n- Login works\n### Export\n- CSV available\n### Notes\n- see PR 12\n"
+    assert S.extract_criteria(text) == ["Login works", "CSV available"]
+
+
+def test_r34_long_if_guards_keep_a_full_digest():
+    plats = ", ".join(f'"p{i:03d}"' for i in range(40))
+    old = f'import sys, pytest\n\n\ndef test_a():\n    if sys.platform in [{plats}]:\n        pytest.skip("unsupported")\n    assert 1\n'
+    new = old.replace('"p039"]', '"p039", "linux"]')
+    assert set(info(new, "test_a")["skip_sig"]) - set(info(old, "test_a")["skip_sig"])
+
+
+def test_r34_an_import_rebinding_the_test_name_removes_it():
+    text = "def test_export():\n    assert result\n\n\nfrom app import test_export\n"
+    assert not info(text, "test_export")["found"]
+    cls = "class TestA:\n    def test_a(self):\n        assert 1\n\n\nfrom app import TestA\n"
+    assert not info(cls, "test_a")["found"]

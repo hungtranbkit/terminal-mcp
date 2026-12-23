@@ -310,10 +310,14 @@ def _credential(m: re.Match) -> str:
     separator, value = m.group(2) or " ", m.group(3)
     # Words between the noun and the separator ("password Hunter2 is ...")
     # are redacted when they look like a secret.
-    parts = re.split(r"([ \t]+)", separator)
-    for at, part in enumerate(parts[:-2] if len(parts) > 2 else []):
-        if part.strip() and not (part.isalpha() and (part.islower() or part.isupper() or part[1:].islower())):
-            parts[at] = "<REDACTED>"
+    parts = re.split(r"([\w-]+)", separator)
+    words = [at for at, part in enumerate(parts) if at % 2 == 1]
+    if words and parts[words[-1]].lower() in ("is", "là", "la"):
+        words = words[:-1]                       # the separator word itself
+    for at in words:
+        part = parts[at]
+        if not (part.isalpha() and (part.islower() or part.isupper() or part[1:].islower())):
+            parts[at] = "<REDACTED>"             # password Hunter2 is ... / password Hunter2==
     separator = "".join(parts)
     word = separator.strip().lower().split()[-1:]
     bare = value.rstrip(".,;:")       # "Password must expire." -- the period is not the value
@@ -535,6 +539,10 @@ _CLOSING_LABEL = re.compile(
     r"(?i)[ \t]*+(?:\*\*|__)?+(?:context|background|notes?|references?|links?|out[ \t]+of[ \t]+scope|"
     r"non[- ]goals?|open[ \t]+questions?|risks?|history|related|see[ \t]+also|ghi[ \t]+ch[úu]|"
     r"b[ốo]i[ \t]+c[ảa]nh|tham[ \t]+kh[ảa]o|ngo[àa]i[ \t]+ph[ạa]m[ \t]+vi)(?:\*\*|__)?+[ \t]*+[:：]")
+_CLOSING_WORDS = (r"context|background|notes?|references?|links?|out[ \t]+of[ \t]+scope|"
+                  r"non[- ]goals?|open[ \t]+questions?|risks?|history|related|see[ \t]+also|ghi[ \t]+ch[úu]|"
+                  r"b[ốo]i[ \t]+c[ảa]nh|tham[ \t]+kh[ảa]o|ngo[àa]i[ \t]+ph[ạa]m[ \t]+vi")
+_CLOSING_TITLE = re.compile(rf"(?i)(?:\*\*|__)?+(?:{_CLOSING_WORDS})(?:\*\*|__)?+[ \t]*+[:：]?[ \t#]*")
 _MD_HEADING = re.compile(r"^[ \t]*+(#{1,6})[ \t]")
 _RULE_LINE = re.compile(r"^[ \t]*+(?:=++|-{3,}+|\*{3,}+|_{3,}+)[ \t]*+$")
 _EMPTY_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)])\s*+$")
@@ -622,7 +630,10 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         flush()
         lazy = False
         heading = _MD_HEADING.match(line)
-        if in_section and heading and not section_level and not section_items and not _CRIT_SECTION.match(line):
+        if in_section and heading and _CLOSING_TITLE.fullmatch(line.lstrip().lstrip("#").strip()):
+            in_section = False                     # "## Notes" / "### Out of scope": not criteria
+            section_level = 0
+        elif in_section and heading and not section_level and not _CRIT_SECTION.match(line):
             section_level = len(heading.group(1)) - 1   # "Acceptance criteria:" then "### Export": a sub-heading
         if in_section and heading and section_level and len(heading.group(1)) > section_level:
             section_items = False        # a sub-heading (### Export): its intro prose is allowed again
@@ -1093,14 +1104,20 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             stack.extend(nested)
         return out
 
+    def clip(node: Any) -> str:
+        """Source text of a condition; when long, a prefix plus a digest of
+        the WHOLE text, so a change anywhere changes the signature."""
+        full = ast.unparse(node)
+        return full if len(full) <= 160 else f"{full[:120]}…#{hashlib.sha256(full.encode()).hexdigest()[:12]}"
+
     guarded: dict[int, str] = {}          # statement id -> the conditions it runs under
     inner_boolops: set[int] = set()       # and/or nested in another and/or
 
     def guard_text(node: Any) -> str:
         if isinstance(node, (ast.If, ast.While)):
-            return "if " + ast.unparse(node.test)[:160] + ";"
+            return "if " + clip(node.test) + ";"
         if isinstance(node, ast.IfExp):
-            return "ifexp " + ast.unparse(node.test)[:160] + ";"
+            return "ifexp " + clip(node.test) + ";"
         if isinstance(node, ast.BoolOp):
             # The whole condition, once per outermost and/or (nested ones are
             # covered by it, so the walk stays linear); long text keeps a digest.
@@ -1113,14 +1130,14 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             text = full if len(full) <= 200 else f"{full[:160]}…#{hashlib.sha256(full.encode()).hexdigest()[:12]}"
             return f"cond [{text}];"
         if isinstance(node, ast.Match):
-            return "match " + ast.unparse(node.subject)[:120] + ";"
+            return "match " + clip(node.subject) + ";"
         if isinstance(node, ast.match_case):
-            guard = (" if " + ast.unparse(node.guard)[:80]) if node.guard is not None else ""
-            return "case " + ast.unparse(node.pattern)[:120] + guard + ";"
+            guard = (" if " + clip(node.guard)) if node.guard is not None else ""
+            return "case " + clip(node.pattern) + guard + ";"
         if isinstance(node, ast.Try):
             return "try;"
         if isinstance(node, ast.ExceptHandler):
-            return "except " + (ast.unparse(node.type)[:120] if node.type is not None else "*") + ";"
+            return "except " + (clip(node.type) if node.type is not None else "*") + ";"
         return ""
 
     def operand(node: Any) -> str:
@@ -1130,7 +1147,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         if isinstance(node, ast.UnaryOp):
             return "not " + (dotted_full(node.operand) or type(node.operand).__name__)
         if isinstance(node, ast.Compare):
-            return ast.unparse(node)[:80]          # sys.version_info < (3, 12)
+            return clip(node)                      # sys.version_info < (3, 12)
         if isinstance(node, ast.Constant):
             return repr(node.value)[:40]
         return dotted_full(node) or type(node).__name__
@@ -1212,7 +1229,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 (k.value for k in decorator.keywords if k.arg == "argvalues"), None)
             names = decorator.args[0] if decorator.args else next(
                 (k.value for k in decorator.keywords if k.arg == "argnames"), None)
-            label = ast.unparse(names)[:80] if names is not None else "?"
+            label = clip(names) if names is not None else "?"
             if isinstance(values, ast.Name) and (values.id in (local or {}) or values.id in module_values):
                 values = value_at(values.id, decorator.lineno, local)
             if isinstance(values, (ast.List, ast.Tuple)) and not values.elts:
@@ -1283,6 +1300,9 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         for position, stmt in enumerate(statements):
             if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 last_def[stmt.name] = position
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for alias in stmt.names:
+                    last_bind[alias.asname or alias.name.split(".")[0]] = position
             for target in target_names(stmt) + (stmt.targets if isinstance(stmt, ast.Delete) else []):
                 if isinstance(target, ast.Name):
                     last_bind[target.id] = position     # rebound or `del Name`
@@ -1325,6 +1345,9 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             elif last is not None and isinstance(stmt, ast.Delete) and any(
                     isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
                 last = None                         # `del test_a`: no longer collected
+            elif last is not None and isinstance(stmt, (ast.Import, ast.ImportFrom)) and any(
+                    (alias.asname or alias.name.split(".")[0]) == name for alias in stmt.names):
+                last = None                         # `from app import test_export`: another object now
             elif last is not None:
                 for target in target_names(stmt):
                     if isinstance(target, ast.Name) and target.id == name:
