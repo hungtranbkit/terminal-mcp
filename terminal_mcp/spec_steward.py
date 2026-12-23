@@ -124,7 +124,7 @@ MAX_PREVIEW = 240
 #: (English + Vietnamese) never reach the steward store.
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
-    r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
+    r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|(?:\bis\b|\blà\b|\bla\b)(?:[ \t]*[:=])?)"
     r"[ \t]*|[ \t]+)(\"[^\"\n]*+(?:\"|(?=\n)|$)|'[^'\n]*+(?:'|(?=\n)|$)|“[^”\n]*+(?:”|(?=\n)|$)|"
     r"‘[^’\n]*+(?:’|(?=\n)|$)|«[^»\n]*+(?:»|(?=\n)|$)|„[^“”\n]*+(?:[“”]|(?=\n)|$)|\d++(?:[ \t]\d++)++[^\s,;]*+|[^\s,;]+)")
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
@@ -308,6 +308,13 @@ def _credential(m: re.Match) -> str:
     with a digit or symbol, mixed case, or 12+ letters -- so an obligation
     like "Password must expire after 30 days" stays readable."""
     separator, value = m.group(2) or " ", m.group(3)
+    # Words between the noun and the separator ("password Hunter2 is ...")
+    # are redacted when they look like a secret.
+    parts = re.split(r"([ \t]+)", separator)
+    for at, part in enumerate(parts[:-2] if len(parts) > 2 else []):
+        if part.strip() and not (part.isalpha() and (part.islower() or part.isupper() or part[1:].islower())):
+            parts[at] = "<REDACTED>"
+    separator = "".join(parts)
     word = separator.strip().lower().split()[-1:]
     bare = value.rstrip(".,;:")       # "Password must expire." -- the period is not the value
     state = value.rstrip(".!?:…,;")   # "A password is required!" -- only an exact state word qualifies
@@ -317,9 +324,9 @@ def _credential(m: re.Match) -> str:
     modal = bare.isalpha() and bare.lower() in _PROSE_AFTER_CREDENTIAL and \
         (bare.islower() or bare.isupper() or bare[1:].islower())
     if not word and (modal or plain):
-        return m.group(0)               # "Token REQUIRED for ...", "Password must ...": prose
+        return f"{m.group(1)}{separator}{m.group(3)}"   # "Token REQUIRED for ...", "Password must ...": prose
     if word in (["is"], ["là"], ["la"]) and state.isalpha() and _STATE_WORD.fullmatch(state.lower()):
-        return m.group(0)               # "A password is required", "token is expired": a state, not a value
+        return f"{m.group(1)}{separator}{m.group(3)}"               # "A password is required", "token is expired": a state, not a value
     return f"{m.group(1)}{separator}<REDACTED>"
 
 
@@ -615,6 +622,8 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         flush()
         lazy = False
         heading = _MD_HEADING.match(line)
+        if in_section and heading and not section_level and not section_items and not _CRIT_SECTION.match(line):
+            section_level = len(heading.group(1)) - 1   # "Acceptance criteria:" then "### Export": a sub-heading
         if in_section and heading and section_level and len(heading.group(1)) > section_level:
             section_items = False        # a sub-heading (### Export): its intro prose is allowed again
             title = line.lstrip().lstrip("#").strip()
@@ -730,11 +739,7 @@ def extract_pr_refs(text: str | None, default_repo: str | None) -> list[tuple[st
         stripped = _PR_URL.sub(" ", text or "")
         for number in _PR_SHORT.findall(stripped):
             refs.append((default_repo, int(number)))
-    seen: list[tuple[str, int]] = []
-    for ref in refs:
-        if ref not in seen:
-            seen.append(ref)
-    return seen[:10]
+    return list(dict.fromkeys(refs))[:10]      # ordered dedupe, linear
 
 
 def actual_impact(changed_paths: list[str], module_paths: dict[str, tuple[str, ...]],
@@ -1089,6 +1094,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         return out
 
     guarded: dict[int, str] = {}          # statement id -> the conditions it runs under
+    inner_boolops: set[int] = set()       # and/or nested in another and/or
 
     def guard_text(node: Any) -> str:
         if isinstance(node, (ast.If, ast.While)):
@@ -1096,9 +1102,16 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         if isinstance(node, ast.IfExp):
             return "ifexp " + ast.unparse(node.test)[:160] + ";"
         if isinstance(node, ast.BoolOp):
-            # the operands that are conditions, shallow (bounded, linear):
-            # `(win or linux) and pytest.skip()` differs from `win and ...`
-            return f"{type(node.op).__name__.lower()} [{', '.join(operand(v) for v in node.values)[:200]}];"
+            # The whole condition, once per outermost and/or (nested ones are
+            # covered by it, so the walk stays linear); long text keeps a digest.
+            for value in node.values:
+                if isinstance(value, ast.BoolOp):
+                    inner_boolops.add(id(value))
+            if id(node) in inner_boolops:
+                return ""
+            full = ast.unparse(node)
+            text = full if len(full) <= 200 else f"{full[:160]}…#{hashlib.sha256(full.encode()).hexdigest()[:12]}"
+            return f"cond [{text}];"
         if isinstance(node, ast.Match):
             return "match " + ast.unparse(node.subject)[:120] + ";"
         if isinstance(node, ast.match_case):

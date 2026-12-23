@@ -3006,3 +3006,40 @@ def test_r32_long_skip_signatures_keep_a_full_digest():
     base = f'import sys, pytest\npytestmark = [pytest.mark.skipif(sys.platform == "win32", reason="{reason}")]\n\n\ndef test_a():\n    assert 1\n'
     head = base.replace(")]\n", "), pytest.mark.skip]\n")
     assert set(info(head, "test_a")["skip_sig"]) - set(info(base, "test_a")["skip_sig"])
+
+
+# =============================================================================
+# Independent review round 33 (Codex) regressions
+# =============================================================================
+
+def test_r33_secrets_between_the_noun_and_the_separator_and_is_colon():
+    assert "Hunter2" not in S.redact("- Must use password Hunter2 is invalid")
+    assert "Hunter2" not in S.redact("password is: Hunter2")
+    assert S.extract_criteria("- A password is required.") == ["A password is required."]
+
+
+def test_r33_sub_headings_directly_under_a_plain_label():
+    assert S.extract_criteria("Acceptance criteria:\n### Export\n- CSV available\n### Import\n- TSV accepted\n") == [
+        "CSV available", "TSV accepted"]
+
+
+def test_r33_nested_boolean_guards_keep_their_comparisons():
+    old = ('import sys, pytest\n\n\ndef test_a():\n    (sys.platform == "win32" or sys.platform == "darwin") '
+           'and pytest.skip("unsupported")\n    assert 1\n')
+    new = old.replace('sys.platform == "win32"', 'sys.platform != "linux"')
+    assert set(info(new, "test_a")["skip_sig"]) - set(info(old, "test_a")["skip_sig"])
+
+
+def test_r33_deep_boolean_guards_stay_linear():
+    expr = " and ".join(f"(a{i} or b{i})" for i in range(3000))
+    text = f"import pytest\n\n\ndef test_a():\n    {expr} and pytest.skip('x')\n    assert 1\n"
+    start = time.monotonic()
+    assert info(text, "test_a")["skipped"]
+    assert time.monotonic() - start < LINEAR_BUDGET_S
+
+
+def test_r33_pr_reference_dedupe_is_linear():
+    text = " ".join(f"#{n}" for n in range(1, 40001))
+    start = time.monotonic()
+    assert len(S.extract_pr_refs(text, "acme/x")) == 10
+    assert time.monotonic() - start < 1.0
