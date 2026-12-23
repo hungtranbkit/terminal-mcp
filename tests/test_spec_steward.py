@@ -3180,3 +3180,29 @@ def test_r38_widened_method_pytestmark_and_dataclass_test_classes():
     dc = ("from dataclasses import dataclass\n\n\n@dataclass\nclass TestExport:\n    def test_export(self):\n"
           "        assert 1\n")
     assert info(dc, "test_export")["skipped"]
+
+
+# =============================================================================
+# Independent review round 39 (Codex) regressions
+# =============================================================================
+
+def test_r39_yaml_doubled_quotes_stay_secret():
+    assert "secret567" not in S.redact("password: 'it''s secret567'")
+
+
+def test_r39_dataclass_without_init_and_annotation_only_declarations():
+    keep = ("from dataclasses import dataclass\n\n\n@dataclass(init=False, eq=False)\nclass TestExport:\n"
+            "    def test_export(self):\n        assert 1\n")
+    assert not info(keep, "test_export")["skipped"]
+    gen = keep.replace("init=False", "init=True")
+    assert info(gen, "test_export")["skipped"]
+    ann = "from typing import Callable\n\n\ndef test_export():\n    assert 1\n\n\ntest_export: Callable[[], None]\n"
+    got = info(ann, "test_export")
+    assert got["found"] and not got["skipped"] and got["asserts"] == 1
+
+
+def test_r39_doubled_quote_pre_pass_is_linear():
+    text = "password: 'a'' " * 8000
+    start = time.monotonic()
+    S.redact(text)
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 5

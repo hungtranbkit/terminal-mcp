@@ -351,8 +351,15 @@ def _typo_quoted(m: re.Match) -> str:
     return f"{m.group(1)}{m.group(2)}{m.group(3)}{m.group(4)}<REDACTED>"
 
 
+_DOUBLED_QUOTE_CREDENTIAL = re.compile(
+    r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|[\w-]{0,40}?(?:secret|token|password))\b"
+    r"(['\"]?+[ \t]*+(?:[:=]|\bis\b)[ \t]*+)'(?:[^'\n]|'')*+(?:'|(?=\n)|$)")   # unterminated: to line end (linear)
+
+
 def redact(text: str | None) -> str:
     text = text or ""
+    if "''" in text:                              # YAML 'it''s secret567': one quoted value
+        text = _DOUBLED_QUOTE_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}<REDACTED>", text)
     if any(q in text for q in "“‘«„"):
         text = _TYPO_QUOTED_CREDENTIAL.sub(_typo_quoted, text)
     out = redact_text(_redact_pem(text))
@@ -1190,8 +1197,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
     def target_names(stmt: Any) -> list[Any]:
         if isinstance(stmt, ast.Assign):
             return stmt.targets
-        if isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
-            return [stmt.target]
+        if isinstance(stmt, ast.AugAssign) or (isinstance(stmt, ast.AnnAssign) and stmt.value is not None):
+            return [stmt.target]           # `test_x: Callable` alone binds nothing
         return []
 
     def skip_chain(node: Any) -> bool:
@@ -1240,8 +1247,11 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         unittest_case = any("TestCase" in dotted_last(b) for b in cls.bases)
         if unittest_case:
             return True
-        if any(dotted_last(d) in ("dataclass", "define", "frozen", "attrs", "s") for d in cls.decorator_list):
-            return False                  # @dataclass / attrs generate __init__: pytest skips the class
+        for d in cls.decorator_list:
+            if dotted_last(d) in ("dataclass", "define", "frozen", "attrs", "s"):
+                init = next((k.value for k in getattr(d, "keywords", ()) if k.arg == "init"), None)
+                if not is_false(init):
+                    return False          # @dataclass / attrs generate __init__: pytest skips the class
         has_init = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in ("__init__", "__new__")
                        for n in cls.body)
         return cls.name.startswith("Test") and not has_init    # pytest skips classes with __init__
@@ -1368,7 +1378,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 if member_off.get(node.name, (-1, ""))[0] > position:
                     extra.add(member_off[node.name][1])      # what exactly disabled the method
                 if not collected(node):
-                    extra.add(f"class {node.name} is not collected")   # TestExport -> ExportHelper
+                    decorators = ", ".join(sig(d) for d in node.decorator_list)
+                    extra.add(f"class {node.name} is not collected [{decorators}]")   # TestExport -> ExportHelper
                 if guarded.get(id(node)):
                     extra.add(f"class {node.name} defined under [{guarded[id(node)]}]")
                 inner = find(node.body, enclosing_skip | extra if extra else enclosing_skip)
