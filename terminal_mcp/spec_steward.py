@@ -125,7 +125,8 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
-    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|“[^”\n]*+”|‘[^’\n]*+’|«[^»\n]*+»|„[^“”\n]*+[“”]|\d++(?:[ \t]\d++)++[^\s,;]*+|[^\s,;]+)")
+    r"[ \t]*|[ \t]+)(\"[^\"\n]*+(?:\"|(?=\n)|$)|'[^'\n]*+(?:'|(?=\n)|$)|“[^”\n]*+(?:”|(?=\n)|$)|"
+    r"‘[^’\n]*+(?:’|(?=\n)|$)|«[^»\n]*+(?:»|(?=\n)|$)|„[^“”\n]*+(?:[“”]|(?=\n)|$)|\d++(?:[ \t]\d++)++[^\s,;]*+|[^\s,;]+)")
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
 _REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++[^\s,;]*+")
@@ -308,13 +309,14 @@ def _credential(m: re.Match) -> str:
     like "Password must expire after 30 days" stays readable."""
     separator, value = m.group(2) or " ", m.group(3)
     word = separator.strip().lower().split()[-1:]
-    value = value.rstrip(".!?:…,;")   # "A password is required." -- the period is not the value
-    if not value:
+    bare = value.rstrip(".,;:")       # "Password must expire." -- the period is not the value
+    state = value.rstrip(".!?:…,;")   # "A password is required!" -- only an exact state word qualifies
+    if not bare or not state:
         return f"{m.group(1)}{separator}<REDACTED>"
-    plain = value.isalpha() and len(value) < 16 and (value.islower() or value.isupper() or value[1:].islower())
-    if not word and value.isalpha() and (value.lower() in _PROSE_AFTER_CREDENTIAL or plain):
+    plain = bare.isalpha() and len(bare) < 16 and (bare.islower() or bare.isupper() or bare[1:].islower())
+    if not word and bare.isalpha() and (bare.lower() in _PROSE_AFTER_CREDENTIAL or plain):
         return m.group(0)               # "Token REQUIRED for ...", "Password must ...": prose
-    if word in (["is"], ["là"], ["la"]) and plain and _STATE_WORD.fullmatch(value.lower()):
+    if word in (["is"], ["là"], ["la"]) and state.isalpha() and _STATE_WORD.fullmatch(state.lower()):
         return m.group(0)               # "A password is required", "token is expired": a state, not a value
     return f"{m.group(1)}{separator}<REDACTED>"
 
@@ -1039,8 +1041,12 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                         and isinstance(getattr(stmt, field, None), list):
                     nested.extend(getattr(stmt, field))
             if isinstance(stmt, ast.Try):
-                for handler in stmt.handlers:
-                    nested.extend(handler.body)
+                outer = guarded.get(id(stmt), "")
+                for handler in stmt.handlers:     # except ImportError -> except Exception is a wider skip
+                    text = (outer + " " + guard_text(handler)).strip()[:2000]
+                    for n in handler.body:
+                        guarded[id(n)] = text
+                    stack.extend(handler.body)
             if isinstance(stmt, ast.Match):
                 outer = guarded.get(id(stmt), "")
                 for case in stmt.cases:          # match sys.platform: case "win32": pytest.skip(...)
@@ -1079,6 +1085,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             return "case " + ast.unparse(node.pattern)[:120] + guard + ";"
         if isinstance(node, ast.Try):
             return "try;"
+        if isinstance(node, ast.ExceptHandler):
+            return "except " + (ast.unparse(node.type)[:120] if node.type is not None else "*") + ";"
         return ""
 
     def operand(node: Any) -> str:
@@ -1108,6 +1116,20 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             return [stmt.target]
         return []
 
+    def skip_chain(node: Any) -> bool:
+        """importorskip(...), also reached through .attr / [i] / (...):
+        Client = pytest.importorskip("fast").Client"""
+        for _ in range(64):
+            if isinstance(node, ast.Call):
+                if runner_skip_call(node):
+                    return True
+                node = node.func
+            elif isinstance(node, (ast.Attribute, ast.Subscript)):
+                node = node.value
+            else:
+                return False
+        return False
+
     def marks_skip(body: list[Any], local: dict[str, list[tuple[int, Any]]] | None = None) -> set[str]:
         found: set[str] = set()
         for stmt in flat(body):
@@ -1123,8 +1145,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 if isinstance(target, ast.Name) and target.id == "__test__" and is_false(stmt.value):
                     found.add(sig(stmt, stmt))
             value = getattr(stmt, "value", None)
-            if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) and isinstance(value, ast.Call) \
-                    and runner_skip_call(value):
+            if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) and skip_chain(value):
                 found.add(sig(stmt, stmt))   # pytest.skip(..., allow_module_level=True) / pd = importorskip(..)
         return found
 
@@ -1184,7 +1205,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         """One token per case list (merging stays O(1) per use); its skipped
         cases are kept once in `case_sets`, so the release comparison can
         tell a re-enabled case (fewer skips) from a newly skipped one."""
-        cases = frozenset(f"{label}: {sig(sub)}" for sub in ast.walk(source) if isinstance(sub, ast.Call)
+        cases = frozenset(f"{label}: {case_text(sub)}" for sub in ast.walk(source) if isinstance(sub, ast.Call)
                           and dotted_last(sub) == "param"
                           and any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords))
         if not cases:
@@ -1192,6 +1213,10 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         digest = hashlib.sha256("\n".join(sorted(cases)).encode()).hexdigest()[:16]
         case_sets[digest] = cases
         return {f"param-cases:{digest}"}
+
+    def case_text(node: Any) -> str:
+        full = ast.unparse(node)
+        return full if len(full) <= 160 else f"{full[:120]}…#{hashlib.sha256(full.encode()).hexdigest()[:12]}"
 
     def value_at(named: str, line: int, local: dict[str, list[tuple[int, Any]]] | None = None) -> Any:
         import bisect

@@ -2914,3 +2914,38 @@ def test_r29_shared_lists_are_traversed_once_per_label_set():
     start = time.monotonic()
     assert info(text, "test_a")["skipped"]
     assert time.monotonic() - start < LINEAR_BUDGET_S
+
+
+# =============================================================================
+# Independent review round 30 (Codex) regressions
+# =============================================================================
+
+def test_r30_punctuated_values_and_separatorless_unterminated_quotes():
+    assert "Hunter!" not in S.redact("- Must use password Hunter! for login")
+    assert S.extract_criteria("- A password is required!") == ["A password is required!"]
+    text = "password “abc " * 6000
+    start = time.monotonic()
+    S.redact(text)
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 5
+
+
+def test_r30_importorskip_attribute_chain_and_widened_except():
+    chain = 'import pytest\nClient = pytest.importorskip("fast").Client\n\n\ndef test_a():\n    assert 1\n'
+    assert info(chain, "test_a")["skipped"]
+    narrow = ('import pytest\n\n\ndef test_a():\n    try:\n        import fast\n    except ImportError:\n'
+              '        pytest.skip("no fast")\n    assert fast\n')
+    wide = narrow.replace("except ImportError", "except Exception")
+    assert set(info(wide, "test_a")["skip_sig"]) - set(info(narrow, "test_a")["skip_sig"])
+    mod = 'import pytest\ntry:\n    import fast\nexcept ImportError:\n    pytest.skip("x", allow_module_level=True)\n\n\ndef test_a():\n    assert 1\n'
+    assert set(info(mod.replace("except ImportError", "except Exception"), "test_a")["skip_sig"]) - \
+        set(info(mod, "test_a")["skip_sig"])
+
+
+def test_r30_long_parameter_values_stay_distinct():
+    a, b = "x" * 300 + "A", "x" * 300 + "B"
+    one = (f'import pytest\n\n\n@pytest.mark.parametrize("p", [pytest.param("{a}", marks=pytest.mark.skip), "{b}"])\n'
+           'def test_a(p):\n    assert p\n')
+    two = one.replace(f'"{b}"', f'pytest.param("{b}", marks=pytest.mark.skip)')
+    head = {c for g in info(two, "test_a")["skip_cases"].values() for c in g}
+    base = {c for g in info(one, "test_a")["skip_cases"].values() for c in g}
+    assert head - base
