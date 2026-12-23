@@ -3225,3 +3225,35 @@ def test_r40_explicit_collection_and_qualified_acceptance_headings():
     assert info(off, "test_export")["skipped"]
     assert S.extract_criteria("## Acceptance criteria (required)\n- CSV available\n- PDF available") == [
         "CSV available", "PDF available"]
+
+
+# =============================================================================
+# Independent review round 41 (Codex) regressions
+# =============================================================================
+
+@pytest.mark.parametrize("raw,leak", [('password:\n  "alpha beta"', "beta"), ("password 'it''s abc567'", "abc567"),
+                                      ('access_token "alpha beta"', "beta")])
+def test_r41_next_line_unseparated_and_compound_quoted_credentials(raw, leak):
+    assert leak not in S.redact(raw)
+
+
+def test_r41_loose_quoted_pass_is_linear():
+    text = 'password "a ' * 8000
+    start = time.monotonic()
+    S.redact(text)
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 5
+
+
+@pytest.mark.parametrize("text,skipped", [
+    ("class ExportChecks:\n    __test__ = True\n\n    def __init__(self):\n        pass\n\n"
+     "    def test_export(self):\n        assert 1\n", True),
+    ("class ExportChecks:\n    __test__: bool = True\n\n    def test_export(self):\n        assert 1\n", False),
+    ("class ExportChecks:\n    def test_export(self):\n        assert 1\n", True),
+])
+def test_r41_collection_flags(text, skipped):
+    assert info(text, "test_export")["skipped"] is skipped
+
+
+def test_r41_formatted_qualified_acceptance_label():
+    assert S.extract_criteria("**Acceptance criteria** (required):\n- CSV available\n- PDF available") == [
+        "CSV available", "PDF available"]

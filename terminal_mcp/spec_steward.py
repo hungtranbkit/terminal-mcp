@@ -354,13 +354,21 @@ def _typo_quoted(m: re.Match) -> str:
 _DOUBLED_QUOTE_CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|secret|token|"
     r"api[_ -]?key|cookie|session[_ -]?id|[\w-]{0,40}?(?:secret|token|password|session[_-]?id))\b"
-    r"(['\"]?+[ \t]*+(?:[:=]|\bis\b|\blà\b|\bla\b)[ \t]*+)'(?:[^'\\\n]|\\.|'')*+(?:'|(?=\n)|$)")   # unterminated: to line end (linear)
+    r"(['\"]?+[ \t]*+(?:[:=]|\bis\b|\blà\b|\bla\b)[ \t]*+|[ \t]++)'(?:[^'\\\n]|\\.|'')*+(?:'|(?=\n)|$)")
+#: A quoted value with no separator or on the next indented line (YAML
+#: "password:\n  \"alpha beta\""), compound keys included (access_token).
+_LOOSE_QUOTED_CREDENTIAL = re.compile(
+    r"(?i)\b((?:[\w]{0,40}?[_-])?(?:pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|cookie|"
+    r"session[_ -]?id)|mã\s*pin|mật\s*khẩu)\b(['\"]?+(?:[ \t]*+[:=][ \t]*+\n[ \t]++|[ \t]++))"
+    r"(?:\"(?:[^\"\\\n]|\\.)*+(?:\"|(?=\n)|$)|'(?:[^'\\\n]|\\.|'')*+(?:'|(?=\n)|$)|“[^”\n]*+(?:”|(?=\n)|$))")   # unterminated: to line end (linear)
 
 
 def redact(text: str | None) -> str:
     text = text or ""
     if "''" in text:                              # YAML 'it''s secret567': one quoted value
         text = _DOUBLED_QUOTE_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}<REDACTED>", text)
+    if any(q in text for q in "\"'“"):
+        text = _LOOSE_QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}<REDACTED>", text)
     if any(q in text for q in "“‘«„"):
         text = _TYPO_QUOTED_CREDENTIAL.sub(_typo_quoted, text)
     out = redact_text(_redact_pem(text))
@@ -562,7 +570,7 @@ _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|re
 #: A heading that opens an acceptance list: every bullet under it is a criterion.
 _CRIT_SECTION = re.compile(r"(?i)^\s*+(?:#++\s*+)?(?:\*\*|__|\*|_)?(?:acceptance(?:\s+criteria)?|AC|done when|definition of done|"
                            r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)(?![^\W_])(?:[ \t]*+[(\[][^)\]\n]{0,60}+[)\]])?+"
-                           r"\s*+(?:\*\*|__|\*|_)?+\s*+(?:#++\s*+)?"
+                           r"\s*+(?:\*\*|__|\*|_)?+(?:[ \t]*+[(\[][^)\]\n]{0,60}+[)\]])?+\s*+(?:#++\s*+)?"
                            r"(?:[:：]\s*+(?:\*\*|__|\*|_)?+\s*+(.*))?$")
 
 
@@ -1249,9 +1257,15 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         unittest_case = any("TestCase" in dotted_last(b) for b in cls.bases)
         if unittest_case:
             return True
-        if any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__test__" for t in n.targets)
+        has_init = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in ("__init__", "__new__")
+                       for n in cls.body)
+        if has_init:
+            return False                  # pytest never collects a class with __init__, even with __test__
+        if any(isinstance(n, (ast.Assign, ast.AnnAssign))
+               and any(isinstance(t, ast.Name) and t.id == "__test__"
+                       for t in (n.targets if isinstance(n, ast.Assign) else [n.target]))
                and isinstance(n.value, ast.Constant) and n.value.value is True for n in cls.body):
-            return True                   # explicit __test__ = True: collected whatever the name
+            return True                   # explicit __test__ = True / __test__: bool = True
         for d in cls.decorator_list:
             if dotted_last(d) in ("dataclass", "define", "frozen", "attrs", "s"):
                 init = next((k.value for k in getattr(d, "keywords", ()) if k.arg == "init"), None)
