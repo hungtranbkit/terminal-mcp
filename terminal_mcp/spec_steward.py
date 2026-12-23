@@ -352,8 +352,9 @@ def _typo_quoted(m: re.Match) -> str:
 
 
 _DOUBLED_QUOTE_CREDENTIAL = re.compile(
-    r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|[\w-]{0,40}?(?:secret|token|password))\b"
-    r"(['\"]?+[ \t]*+(?:[:=]|\bis\b)[ \t]*+)'(?:[^'\n]|'')*+(?:'|(?=\n)|$)")   # unterminated: to line end (linear)
+    r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|secret|token|"
+    r"api[_ -]?key|cookie|session[_ -]?id|[\w-]{0,40}?(?:secret|token|password|session[_-]?id))\b"
+    r"(['\"]?+[ \t]*+(?:[:=]|\bis\b|\blà\b|\bla\b)[ \t]*+)'(?:[^'\\\n]|\\.|'')*+(?:'|(?=\n)|$)")   # unterminated: to line end (linear)
 
 
 def redact(text: str | None) -> str:
@@ -560,7 +561,8 @@ _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|re
                          r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam|giữ|giu|đảm bảo|dam bao)\b")
 #: A heading that opens an acceptance list: every bullet under it is a criterion.
 _CRIT_SECTION = re.compile(r"(?i)^\s*+(?:#++\s*+)?(?:\*\*|__|\*|_)?(?:acceptance(?:\s+criteria)?|AC|done when|definition of done|"
-                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)(?![^\W_])\s*+(?:\*\*|__|\*|_)?+\s*+(?:#++\s*+)?"
+                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)(?![^\W_])(?:[ \t]*+[(\[][^)\]\n]{0,60}+[)\]])?+"
+                           r"\s*+(?:\*\*|__|\*|_)?+\s*+(?:#++\s*+)?"
                            r"(?:[:：]\s*+(?:\*\*|__|\*|_)?+\s*+(.*))?$")
 
 
@@ -1247,6 +1249,9 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         unittest_case = any("TestCase" in dotted_last(b) for b in cls.bases)
         if unittest_case:
             return True
+        if any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__test__" for t in n.targets)
+               and isinstance(n.value, ast.Constant) and n.value.value is True for n in cls.body):
+            return True                   # explicit __test__ = True: collected whatever the name
         for d in cls.decorator_list:
             if dotted_last(d) in ("dataclass", "define", "frozen", "attrs", "s"):
                 init = next((k.value for k in getattr(d, "keywords", ()) if k.arg == "init"), None)

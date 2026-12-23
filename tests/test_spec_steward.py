@@ -3206,3 +3206,22 @@ def test_r39_doubled_quote_pre_pass_is_linear():
     start = time.monotonic()
     S.redact(text)
     assert time.monotonic() - start < LINEAR_BUDGET_S / 5
+
+
+# =============================================================================
+# Independent review round 40 (Codex) regressions
+# =============================================================================
+
+@pytest.mark.parametrize("raw", ["session_id: 'it''s abc567'", "mật khẩu là 'it''s abc567'",
+                                 "password: 'it\\'s abc567' and label: ''"])
+def test_r40_doubled_and_escaped_quotes_in_all_credential_forms(raw):
+    assert "abc567" not in S.redact(raw)
+
+
+def test_r40_explicit_collection_and_qualified_acceptance_headings():
+    on = "class ExportChecks:\n    __test__ = True\n\n    def test_export(self):\n        assert 1\n"
+    assert not info(on, "test_export")["skipped"]
+    off = on.replace("    __test__ = True\n\n", "")
+    assert info(off, "test_export")["skipped"]
+    assert S.extract_criteria("## Acceptance criteria (required)\n- CSV available\n- PDF available") == [
+        "CSV available", "PDF available"]
