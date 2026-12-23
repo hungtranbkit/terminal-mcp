@@ -3648,8 +3648,29 @@ def test_orf_r5_wrapped_items_are_joined_and_a_vanished_report_never_clears(worl
 
 
 def test_orf_r5_key_is_the_behavior_not_its_citation_or_comment():
-    assert S._added_key("Lock the app after 5 wrong PINs") == \
-        S._added_key("lock the app after 5 wrong PINs (int_0e58d31eb2904bc9.ac3).") == \
-        S._added_key("Lock the app after 5 wrong PINs, per owner:2026-12-23/lockout") == \
-        S._added_key("Lock the app after 5 wrong PINs [approved by owner:2026-12-23/lockout]")
-    assert S._added_key("Lock the app after 5 wrong PINs") != S._added_key("Lock the app after 3 wrong PINs")
+    import re
+    cite = re.compile(r"int_0e58d31eb2904bc9\.ac3|owner:2026-12-23/lockout")
+    assert S._added_key("Lock the app after 5 wrong PINs", cite) == \
+        S._added_key("lock the app after 5 wrong PINs (int_0e58d31eb2904bc9.ac3).", cite) == \
+        S._added_key("Lock the app after 5 wrong PINs, per owner:2026-12-23/lockout", cite) == \
+        S._added_key("Lock the app after 5 wrong PINs [approved by owner:2026-12-23/lockout]", cite)
+    assert S._added_key("Lock the app after 5 wrong PINs", cite) != S._added_key("Lock the app after 3 wrong PINs", cite)
+
+
+# --- Owner Requirement First: independent review round 6 (codex-review-orf-6) --
+
+def test_orf_r6_identifiers_and_plain_remarks_keep_behaviors_distinct(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]},
+                 approvals=["owner:public-name"])
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[96] = {**merged_pr(96, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}.\nAdded behavior:\n- Expose owner_email in public profiles\n"
+                          "- Show customer data (emails)"}
+    complete(steward, "dt_pin", "TMCP-DONE: #96")
+    assert len(added_findings(steward, state="proposed")) == 2
+    gh.prs[96]["body"] = (f"Covers {ac1} {ac2}.\nAdded behavior:\n- Expose owner_name in public profiles "
+                          "(owner:public-name)\n- Show customer data (names) (owner:public-name)")
+    complete(steward, "dt_pin", "TMCP-DONE: #96 (re-check)")
+    assert sorted(f["detail"]["added"] for f in added_findings(steward, state="proposed")) == [
+        "Expose owner_email in public profiles", "Show customer data (emails)"]

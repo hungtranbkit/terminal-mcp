@@ -815,17 +815,18 @@ def extract_added_behavior(text: str | None) -> list[str]:
     return added_behavior_items(text)[0]
 
 
-_CITATION_TOKEN = re.compile(r"\b(?:int_[0-9a-f]+\.ac\d+|ac:[0-9a-f]{8,})\b|\b(?:dlg_|(?:delegation|scope|approval|owner"
-                             r"|grant)[:_])[\w.:/-]+", re.IGNORECASE)
-
-
-def _added_key(item: str) -> str:
-    """The behavior itself, so a later report that only adds a citation or
-    a comment is the same finding: parenthetical/bracketed remarks and
-    citation tokens are dropped, then case, spacing and final punctuation."""
-    text = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", unicodedata.normalize("NFC", item))
-    text = re.sub(r"[,;]?\s*(?:per|see|via|approved by|by)?\s*(?:" + _CITATION_TOKEN.pattern + ")", " ", text,
-                  flags=re.IGNORECASE)
+def _added_key(item: str, citation: re.Pattern[str] | None = None) -> str:
+    """The behavior itself, so a later report that only adds a citation is
+    the same finding. Only this intent's own citations (``citation``: its
+    criterion IDs, ac-hashes and recorded approval refs) are dropped, with a
+    bracketed remark holding one; other text, identifiers and remarks stay,
+    then case, spacing and final punctuation are normalized."""
+    text = unicodedata.normalize("NFC", item)
+    if citation is not None:
+        text = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", lambda m: " " if citation.search(m.group(0)) else m.group(0),
+                      text)
+        text = re.sub(r"[,;]?\s*(?:per|see|via|approved by|by)?\s*(?:" + citation.pattern + ")", " ", text,
+                      flags=re.IGNORECASE)
     norm = re.sub(r"\s+", " ", text).strip().rstrip(".;,!:-— ").casefold()
     return hashlib.sha256((norm or item.casefold()).encode()).hexdigest()[:12]
 
@@ -3004,8 +3005,9 @@ class SpecSteward:
         # One decision per normalized key: open if ANY report of it is
         # uncovered, whatever order the sources came in.
         by_key: dict[str, tuple[str, bool]] = {}
+        citation = re.compile("|".join(p.pattern for p in patterns), re.IGNORECASE) if patterns else None
         for item in items[:MAX_ADDED_ITEMS]:
-            key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:{_added_key(item)}"
+            key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:{_added_key(item, citation)}"
             # A citation counts unless a negation sits just before it
             # ("not authorized by owner:x"); a negation elsewhere in the item
             # ("PIN login without phone confirmation") does not cancel it.
