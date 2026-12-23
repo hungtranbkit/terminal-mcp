@@ -1983,3 +1983,38 @@ def test_r10_unterminated_private_key_markers_are_linear_and_redacted():
     assert "AAAA" not in out
     full = "x -----BEGIN RSA PRIVATE KEY-----\nSECRETKEY\n-----END RSA PRIVATE KEY----- y"
     assert "SECRETKEY" not in S.redact(full) and S.redact(full).endswith(" y")
+
+
+# =============================================================================
+# Independent review round 11 (Codex) regressions
+# =============================================================================
+
+def test_r11_a_trailing_colon_never_swallows_the_next_bullet():
+    got = S.extract_criteria("Acceptance criteria:\n- Refresh token:\n- Export CSV\n- Import TSV")
+    assert got[1:] == ["Export CSV", "Import TSV"] and len(got) == 3
+    got = S.extract_criteria('Acceptance criteria:\n- "Refresh token":\n- Export CSV')
+    assert "Export CSV" in got
+
+
+def test_r11_escaped_quotes_inside_json_keys_do_not_hide_credentials():
+    assert "hunter22" not in S.redact('{"token\\"label":"hunter22"}')
+    assert "hunter22" not in S.redact('{"password":\n  "hunter22"}')
+
+
+def test_r11_redaction_happens_before_clipping(world):
+    secret = '{"password":"alpha hunter22 ' + "z" * 600 + '"}'
+    out = world["steward"].on_intake(source="chatgpt", request_key="clip", task_ref="dt_clip", target="hp/x",
+                                     text=secret, title=None, metadata={"trace": {"repo": REPO}})
+    raw = b"".join(p.read_bytes() for p in world["tmp"].glob("steward.db*"))
+    assert out["recorded"] and b"hunter22" not in raw
+
+
+def test_r11_test_source_lookup_is_linear():
+    text = "def test_album():\n    assert 1\n" + "\n" * 40_000 + "x = 1\n"     # no following test
+    start = time.monotonic()
+    block = S._test_block(text, "test_album")
+    assert time.monotonic() - start < 1 and "assert 1" in block
+    deco = "@d\n" * 150_000 + "def test_x():\n    pass\n"
+    start = time.monotonic()
+    block = S._test_block(deco, "test_x")
+    assert time.monotonic() - start < 0.5 and block.startswith("@d\n@d")

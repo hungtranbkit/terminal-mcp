@@ -167,12 +167,12 @@ def redact_obj(value: Any) -> Any:
 # JSON / quoted form: "password": "x", 'pin': 1234, token="x"
 _QUOTED_CREDENTIAL = re.compile(
     r"""(?i)(["']?)(\b[\w.-]{0,64}?(?:pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|apikey|"""
-    r"""cookie|session[_ -]?id|authorization|credential|private[_ -]?key)[\w.-]{0,64})\1(\s*[:=]\s*)"""
-    r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)""")
+    r"""cookie|session[_ -]?id|authorization|credential|private[_ -]?key)[\w.-]{0,64})\1([ \t]*+[:=][ \t]*+)"""
+    r"""("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|[^\s,;}\]]++)""")
 
 
-_QUOTED_KEY = re.compile(r"""("[^"\n\\]++"|'[^'\n\\]++')(\s*+[:=]\s*+)("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|"""
-                         r"""[^\s,;{}\[\]"']++)""")
+_QUOTED_KEY = re.compile(r"""("(?:[^"\\\n]|\\.)++"|'(?:[^'\\\n]|\\.)++')([ \t]*+[:=])"""
+                         r"""(\s*+"(?:[^"\\]|\\.)*+"|\s*+'(?:[^'\\]|\\.)*+'|[ \t]*+[^\s,;{}\[\]"']++)""")
 _KEY_CUE = re.compile(r"(?i)pass(?:word|wd|code)?|pwd|\bpin\b|_pin|pin_|otp|secret|token|api[_ -]?key|apikey|cookie|"
                       r"session[_ -]?id|authorization|credential|private[_ -]?key")
 
@@ -180,7 +180,9 @@ _KEY_CUE = re.compile(r"(?i)pass(?:word|wd|code)?|pwd|\bpin\b|_pin|pin_|otp|secr
 def _quoted_key(m: re.Match) -> str:
     if not _KEY_CUE.search(m.group(1)):
         return m.group(0)
-    return f"{m.group(1)}{m.group(2)}\"<REDACTED>\""
+    value = m.group(3)
+    lead = value[:len(value) - len(value.lstrip())]
+    return f"{m.group(1)}{m.group(2)}{lead}\"<REDACTED>\""
 
 
 _PEM_BEGIN = re.compile(r"-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY)-----")
@@ -638,8 +640,8 @@ INVENTORY_SCHEMA = "tmcp-feature-inventory/1"
 _SKIP = re.compile(r"(@pytest\.mark\.(skip|xfail)|pytest\.skip\(|\b(?:it|test|describe)\.(?:skip|todo)\(|"
                    r"\bx(?:it|test|describe)\(|@Disabled\b|@Ignore\b|\bt\.skip\(|\{\s*skip\s*:\s*true)")
 _ASSERT = re.compile(r"\b(assert\w*|expect\s*\(|should\.|check\w*\(|verify\w*\()")
-_TEST_START = re.compile(r"^\s*(?:async\s+)?(?:def\s+test_|(?:it|test|describe)\s*\(|@Test\b|"
-                         r"(?:public\s+)?void\s+test)", re.M)
+_TEST_START = re.compile(r"^[ \t]*+(?:async[ \t]++)?(?:def[ \t]++test_|(?:it|test|describe)[ \t]*+\(|@Test\b|"
+                         r"(?:public[ \t]++)?void[ \t]++test)", re.M)
 
 
 class GitReadError(RuntimeError):
@@ -710,9 +712,10 @@ def _test_block(text: str, name: str) -> str | None:
     decorators: list[str] = []
     for line in reversed(text[:line_start].splitlines()):
         if line.strip().startswith("@"):
-            decorators.insert(0, line)
+            decorators.append(line)
         else:
             break
+    decorators.reverse()
     return "\n".join(decorators + [text[line_start:end]])
 
 
@@ -1571,9 +1574,9 @@ class SpecSteward:
             # From the REDACTED text: a credential value never becomes a feature id.
             feature_ids = list(dict.fromkeys(feature_ids + extract_feature_ids(redact(title), redact(text))))
         feature_ids = feature_ids[:20]
-        behavior = str(trace.get("intended_behavior") or title or (text or "")[:MAX_BEHAVIOR])
-        behavior = redact(behavior)[:MAX_BEHAVIOR]
-        safe_text = redact((text or "")[:2000])
+        # Redact BEFORE clipping: a clip must never cut a secret off from its key.
+        behavior = redact(str(trace.get("intended_behavior") or title or text or ""))[:MAX_BEHAVIOR]
+        safe_text = redact(text or "")[:2000]
         impact = normalize_impact(trace.get("impact"))
         exempt = str(trace.get("docs_exempt") or "").lower()
         change_kind = exempt if exempt in {"refactor", "chore", "read_only"} else \
