@@ -2703,7 +2703,8 @@ def test_r24_chained_case_lists_are_read_once():
 def test_r25_uppercase_obligations_survive_and_wrapped_pins_are_redacted():
     assert S.extract_criteria("- Password MUST expire daily.\n- Token MUST rotate.") == [
         "Password MUST expire daily.", "Token MUST rotate."]
-    assert "ABCDEFGH" not in S.redact("token ABCDEFGH")
+    assert "ABCDEFGHIJKLMNOPQR" not in S.redact("token ABCDEFGHIJKLMNOPQR")
+    assert "AbCdEfGh" not in S.redact("token AbCdEfGh")
     assert "34" not in S.redact("**PIN: 12 34**")
 
 
@@ -2724,3 +2725,44 @@ def test_r25_shared_skipped_case_lists_merge_once():
     start = time.monotonic()
     assert info(text, "test_a")["skipped"]
     assert time.monotonic() - start < 1.5
+
+
+# =============================================================================
+# Independent review round 26 (Codex) regressions
+# =============================================================================
+
+def test_r26_uppercase_required_obligations_survive():
+    assert S.extract_criteria("- Token REQUIRED for every request.\n- Password REQUIRED on login.") == [
+        "Token REQUIRED for every request.", "Password REQUIRED on login."]
+
+
+def test_r26_moving_a_skip_to_the_else_branch_is_new():
+    body = 'import sys, pytest\n\n\ndef test_a():\n    if sys.platform == "win32":\n        {a}\n    else:\n        {b}\n    assert 1\n'
+    old = body.format(a='pytest.skip("unsupported")', b="pass")
+    new = body.format(a="pass", b='pytest.skip("unsupported")')
+    assert set(info(new, "test_a")["skip_sig"]) - set(info(old, "test_a")["skip_sig"])
+    mod = 'import sys, pytest\nif WIN:\n    {a}\nelse:\n    {b}\n\n\ndef test_a():\n    assert 1\n'
+    old = mod.format(a='pytest.skip("x", allow_module_level=True)', b="pass")
+    new = mod.format(a="pass", b='pytest.skip("x", allow_module_level=True)')
+    assert set(info(new, "test_a")["skip_sig"]) - set(info(old, "test_a")["skip_sig"])
+
+
+def test_r26_rebinding_a_test_to_a_non_wrapper_removes_it():
+    assert not info("def test_a():\n    exercise_export()\n\n\ntest_a = None\n", "test_a")["found"]
+    assert info("def test_a():\n    exercise_export()\n\n\ntest_a = retry(test_a)\n", "test_a")["found"]
+
+
+def test_r26_spaced_pins_before_any_punctuation_are_redacted():
+    for raw in ("- Must use PIN: 12 34…", "PIN: 12 34”", "pin: 12 34-x"):
+        assert "34" not in S.redact(raw), raw
+
+
+def test_r26_shared_skipped_lists_across_classes_stay_linear():
+    n = 4000
+    cases = ", ".join(f"pytest.param({i}, marks=pytest.mark.skip)" for i in range(n))
+    classes = "".join(f'@pytest.mark.parametrize("x", CASES)\nclass TestC{i}:\n    pass\n\n\n' for i in range(n))
+    text = f"import pytest\nCASES = [{cases}]\n\n\n" + classes + \
+        '@pytest.mark.parametrize("x", CASES)\nclass TestA:\n    def test_a(self, x):\n        assert x\n'
+    start = time.monotonic()
+    assert info(text, "test_a")["skipped"]
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 2

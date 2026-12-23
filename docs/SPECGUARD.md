@@ -354,9 +354,10 @@ accept-release --repo owner/name --ref R --by WHO` and `check-candidate
   `token is x`, `mật khẩu là x`) is always redacted, and so is a quoted or
   spaced value (`"alpha beta"`, `12 34`). Without a separator, only a value
   that looks like a secret is redacted: one with a digit or a symbol, mixed
-  case, or 12 or more letters. That keeps obligations such as "Password
-  must expire after 30 days" readable. A plain lowercase word written right
-  after the noun with no separator (`password hunter`) is not redacted.
+  case, or 16 or more letters. That keeps obligations such as "Password
+  must expire after 30 days" readable. A plain word (one case) written right
+  after the noun with no separator (`password hunter`, `token REQUIRED`) is
+  not redacted.
   Caller-supplied labels
   (`source`, `change_kind`) are stored only if they are plain labels;
   otherwise only their hash is kept.

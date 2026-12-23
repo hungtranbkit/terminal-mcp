@@ -125,10 +125,10 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
-    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++(?=[.!?:)\]\"'>*_~`]*+(?:[\s,;]|$))|[^\s,;]+)")
+    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++[^\s,;]*+|[^\s,;]+)")
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
-_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?=[.!?:)\]\"'>*_~`]*+(?:[\s,;]|$))")
+_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++[^\s,;]*+")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
@@ -301,8 +301,8 @@ def _credential(m: re.Match) -> str:
     separator, value = m.group(2) or " ", m.group(3)
     if not separator.strip() and value.isalpha() and (
             value.lower() in _PROSE_AFTER_CREDENTIAL
-            or (len(value) < 12 and (value.islower() or value[1:].islower()))):
-        return m.group(0)
+            or (len(value) < 16 and (value.islower() or value.isupper() or value[1:].islower()))):
+        return m.group(0)               # "Token REQUIRED for ...", "Password must ...": prose
     return f"{m.group(1)}{separator}<REDACTED>"
 
 
@@ -1013,8 +1013,11 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 outer = guarded.get(id(stmt), "")
                 own = guard_text(stmt)
                 if outer or own:
+                    orelse = {id(n) for n in getattr(stmt, "orelse", None) or ()} \
+                        if isinstance(stmt, (ast.If, ast.While)) else set()
                     for n in nested:
-                        guarded[id(n)] = (outer + " " + own).strip()
+                        branch = ("else of " + own) if id(n) in orelse else own
+                        guarded[id(n)] = (outer + " " + branch).strip()[:2000]
             stack.extend(nested)
         return out
 
@@ -1109,8 +1112,15 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
     param_cache: dict[int, set[str]] = {}
 
     def param_marks(source: Any) -> set[str]:
-        return {sig(sub) for sub in ast.walk(source) if isinstance(sub, ast.Call) and dotted_last(sub) == "param"
-                and any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords)}
+        """One signature per case list: a digest of its skipped cases, so
+        adding a skipped case changes it, and merging stays O(1) per use."""
+        cases = sorted(sig(sub) for sub in ast.walk(source) if isinstance(sub, ast.Call)
+                       and dotted_last(sub) == "param"
+                       and any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords))
+        if not cases:
+            return set()
+        digest = hashlib.sha256("\n".join(cases).encode()).hexdigest()[:16]
+        return {f"{len(cases)} skipped case(s) [{digest}]: {cases[0][:120]}"}
 
     def find(body: list[Any], enclosing_skip: set[str]) -> tuple[Any, set[str], bool] | None:
         """The binding Python ends up with: the LAST definition in a scope,
@@ -1167,10 +1177,16 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             elif last is not None:
                 for target in target_names(stmt):
                     if isinstance(target, ast.Name) and target.id == name:
-                        if skip_named(stmt.value):
+                        value = getattr(stmt, "value", None)
+                        wraps = isinstance(value, ast.Call) and any(
+                            isinstance(n, ast.Name) and n.id == name for n in ast.walk(value))
+                        if skip_named(value):
                             skipped.add(sig(stmt, stmt))
+                        elif wraps:
+                            rebound = True          # test_a = wrap(test_a): still a test, assertions unknown
                         else:
-                            rebound = True          # replaced by something that is not this test
+                            last = None             # test_a = None: no longer collected
+                            break
                     if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
                             target.value.id == name and target.attr == "__test__" and is_false(stmt.value):
                         skipped.add(sig(stmt, stmt))
@@ -1195,9 +1211,16 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         if cond:
             guarded[id(node)] = cond
         own = guard_text(node)
-        inner = (cond + " " + own).strip() if own else cond
-        if len(inner) > 2000:
-            inner = inner[:2000]          # bounded: deep nesting never grows the text without limit
+        inner = ((cond + " " + own).strip() if own else cond)[:2000]   # bounded text, linear walk
+        if isinstance(node, (ast.If, ast.While, ast.IfExp)):
+            # the else branch is a different condition: moving a skip from
+            # `if win:` to its `else:` is a new skip
+            other = ((cond + " else of " + own).strip())[:2000]
+            orelse = node.orelse if isinstance(node.orelse, list) else [node.orelse]
+            walk_stack.append((node.test, cond))
+            walk_stack.extend((child, inner) for child in (node.body if isinstance(node.body, list) else [node.body]))
+            walk_stack.extend((child, other) for child in orelse)
+            continue
         walk_stack.extend((child, inner) for child in ast.iter_child_nodes(node))
     asserts = 0
     for node in ast.walk(func):
