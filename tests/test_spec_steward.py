@@ -2832,3 +2832,44 @@ def test_r27_an_unknown_enabled_value_is_a_config_error():
     from terminal_mcp.config import _load_spec_steward_config
     with pytest.raises(ValueError):
         _load_spec_steward_config({"enabled": "sometimes"})
+
+
+# =============================================================================
+# Independent review round 28 (Codex) regressions
+# =============================================================================
+
+def test_r28_state_words_before_punctuation_and_compound_typographic_keys():
+    assert S.extract_criteria("- A password is required.") == ["A password is required."]
+    assert "beta" not in S.redact('- Must use "client_secret": “alpha beta”')
+    assert "honeyseed" not in S.redact("- Must use password is honeyseed")
+    assert "x" in S.redact("note: “x”")          # a non-credential key keeps its quote
+
+
+@pytest.mark.parametrize("text,skipped", [
+    ('import pytest\npd = pytest.importorskip("pandas")\n\n\ndef test_a():\n    assert 1\n', True),
+    ("import pytest\n\n\nclass TestExport:\n    CASES = []\n\n    @pytest.mark.parametrize(\"x\", CASES)\n"
+     "    def test_a(self, x):\n        assert x\n", True),
+    ("import pytest\n\n\nclass TestExport:\n    CASES = [1]\n\n    @pytest.mark.parametrize(\"x\", CASES)\n"
+     "    def test_a(self, x):\n        assert x\n", False),
+])
+def test_r28_assigned_module_skips_and_class_local_case_lists(text, skipped):
+    assert info(text, "test_a")["skipped"] is skipped
+
+
+def test_r28_stacked_parametrize_skips_are_told_apart():
+    one = ('import pytest\n\n\n@pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.skip), 2])\n'
+           '@pytest.mark.parametrize("y", [1, 2])\ndef test_a(x, y):\n    assert x\n')
+    two = one.replace('"y", [1, 2]', '"y", [pytest.param(1, marks=pytest.mark.skip), 2]')
+    assert info(two, "test_a")["skip_cases"] != info(one, "test_a")["skip_cases"]
+    head = {c for g in info(two, "test_a")["skip_cases"].values() for c in g}
+    base = {c for g in info(one, "test_a")["skip_cases"].values() for c in g}
+    assert head - base
+
+
+def test_r28_binding_lookup_stays_linear():
+    n = 4000
+    pairs = "".join('CASES = [1]\npytestmark = pytest.mark.parametrize("x", CASES)\n' for _ in range(n))
+    text = "import pytest\n" + pairs + "def test_a(x):\n    assert x\n"
+    start = time.monotonic()
+    info(text, "test_a")
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 2
