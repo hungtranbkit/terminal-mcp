@@ -2198,3 +2198,65 @@ def test_r14_a_duplicate_handoff_carries_the_inherited_parent_criteria(world):
     assert child.get("duplicate_of") == root["intent_id"]
     texts = [c["text"] for c in steward.store.criteria_of(root["intent_id"])]
     assert any("keep favourites" in t for t in texts) and parent["intent_id"] != root["intent_id"]
+
+
+# =============================================================================
+# Independent review round 15 (Codex) regressions
+# =============================================================================
+
+PY_PAIR = '''import pytest
+import unittest
+
+
+def test_a():
+    assert one() == 1
+
+
+def test_b():
+    assert two() == 2
+'''
+
+
+def test_r15_a_multiline_skip_belongs_to_the_test_below_it():
+    text = PY_PAIR.replace("def test_b", "@pytest.mark.skipif(\n    True,\n    reason='later',\n)\ndef test_b")
+    assert S._SKIP.search(S._test_block(text, "test_b"))
+    assert not S._SKIP.search(S._test_block(text, "test_a"))
+
+
+def test_r15_a_commented_out_test_is_removed():
+    text = PY_PAIR.replace("def test_a():\n    assert one() == 1", "# def test_a():\n#     assert one() == 1")
+    text += "\n\ndef helper():\n    '''see test_a'''\n"
+    assert S._test_block(text, "test_a") is None
+
+
+def test_r15_class_level_and_describe_skips_count():
+    text = ('@unittest.skip("later")\nclass TestAlbums(unittest.TestCase):\n'
+            '    def test_album(self):\n        self.assertTrue(ok())\n')
+    assert S._SKIP.search(S._test_block(text, "test_album"))
+    js = "describe.skip('albums', () => {\n  test('album stays', () => {\n    expect(x).toBe(1);\n  });\n});\n"
+    assert S._SKIP.search(S._test_block(js, "album stays"))
+
+
+def test_r15_one_skipped_js_test_does_not_implicate_its_neighbours():
+    js = ("test('album', () => {\n  expect(a).toBe(1);\n});\n"
+          "test.skip('other', () => {\n  expect(b).toBe(2);\n});\n")
+    block = S._test_block(js, "album")
+    assert not S._SKIP.search(block) and not S._FILE_SKIP.search(js)
+    assert "expect(a)" in block and "expect(b)" not in block
+
+
+def test_r15_no_length_cutoff_hides_a_late_assertion():
+    body = "def test_last():\n" + "    x = 1\n" * 2000 + "    assert x == 1\n"
+    assert len(S._ASSERT.findall(S._test_block(body, "test_last"))) == 1
+
+
+def test_r15_multiline_python_signatures_keep_their_body():
+    text = "def test_sig(\n    a,\n    b,\n):\n    assert a == b\n\n\ndef test_other():\n    pass\n"
+    block = S._test_block(text, "test_sig")
+    assert "assert a == b" in block and "test_other" not in block
+
+
+def test_r15_the_zgh_and_py_release_checks_still_hold(pyrepo):
+    root, steward = pyrepo
+    head = py_candidate(root, "skipclass", PY_TESTS)
+    assert py_kinds(steward, head) == set()

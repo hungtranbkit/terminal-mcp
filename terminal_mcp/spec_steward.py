@@ -736,9 +736,11 @@ INVENTORY_SCHEMA = "tmcp-feature-inventory/1"
 _SKIP = re.compile(r"(@pytest\.mark\.(skip|xfail)|pytest\.skip\(|\b(?:it|test|describe)\.(?:skip|todo)\(|"
                    r"\bx(?:it|test|describe)\(|@Disabled\b|@Ignore\b|\bt\.skip\(|\{\s*+skip\s*+:\s*+true|"
                    r"@unittest\.(?:skip|expectedFailure)|\bskipTest\(|@(?:skip|skipIf|skipUnless)\b)")
-#: Skips that disable every test of a file.
+#: Skips that disable every test of a file (enclosing classes / describes
+#: are checked separately, per test).
 _FILE_SKIP = re.compile(r"^(?:pytestmark[ \t]*+=.*\b(?:skip|xfail)|__test__[ \t]*+=[ \t]*+False|"
-                        r"[ \t]*+pytest\.skip\(.*allow_module_level|(?:describe|test|it)\.skip\b)", re.M)
+                        r"[ \t]*+pytest\.skip\(.*allow_module_level)", re.M)
+_COMMENT_PREFIXES = ("#", "//", "/*", "*", "<!--", "--")
 _ASSERT = re.compile(r"\b(assert\w*|expect\s*\(|should\.|check\w*\(|verify\w*\()")
 _TEST_START = re.compile(r"^[ \t]*+(?:async[ \t]++)?(?:def[ \t]++test_|(?:it|test|describe)[ \t]*+\(|@Test\b|"
                          r"(?:public[ \t]++)?void[ \t]++test)", re.M)
@@ -798,34 +800,104 @@ def git_rev(repo_root: str | Path, ref: str) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def _line_at(text: str, start: int) -> tuple[str, int]:
+    """(line text without newline, index of the next line start)."""
+    end = text.find("\n", start)
+    end = len(text) if end < 0 else end
+    return text[start:end], end + 1
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _is_comment(stripped: str) -> bool:
+    return stripped.startswith(_COMMENT_PREFIXES)
+
+
+def _balance(line: str) -> int:
+    return sum(line.count(c) for c in ")]}") - sum(line.count(c) for c in "([{")
+
+
+def _decorator_start(text: str, line_start: int, limit: int = 200) -> int:
+    """Start of the decorator / annotation group directly above a line,
+    multi-line decorators included (`@pytest.mark.skipif(\n  ...,\n)`)."""
+    committed, pos, pending, steps = line_start, line_start, 0, 0
+    while pos > 0 and steps < limit:
+        steps += 1
+        prev_start = text.rfind("\n", 0, pos - 1) + 1
+        line = text[prev_start:pos - 1]
+        stripped = line.strip()
+        if stripped.startswith("@"):
+            pending += _balance(line)
+            if pending <= 0:
+                pending, committed = 0, prev_start
+            pos = prev_start
+            continue
+        if pending > 0 or (stripped and _balance(line) > 0):
+            pending += _balance(line)          # perhaps inside a multi-line decorator
+            pos = prev_start
+            continue
+        break
+    return committed
+
+
+def _block_end(text: str, decl_start: int) -> int:
+    """End of the test that starts at `decl_start`: the first later line,
+    not blank or a comment, indented no deeper than the declaration (a
+    closing-bracket line such as `});` still belongs to it). No length cap."""
+    decl, pos = _line_at(text, decl_start)
+    base = _indent(decl)
+    while pos < len(text):
+        line, nxt = _line_at(text, pos)
+        stripped = line.strip()
+        if stripped and not _is_comment(stripped) and _indent(line) <= base:
+            if stripped[0] in ")]}":
+                if not stripped.endswith(":"):
+                    return nxt                  # JS/Java closer: part of the test
+            else:
+                return pos
+        pos = nxt
+    return len(text)
+
+
+def _enclosing_headers(text: str, decl_start: int) -> list[str]:
+    """Enclosing class / describe header lines with their decorators."""
+    decl, _ = _line_at(text, decl_start)
+    level, pos, out = _indent(decl), decl_start, []
+    while level > 0 and pos > 0:
+        prev_start = text.rfind("\n", 0, pos - 1) + 1
+        line = text[prev_start:pos - 1]
+        stripped = line.strip()
+        pos = prev_start
+        if stripped and not _is_comment(stripped) and _indent(line) < level:
+            level = _indent(line)
+            out.append(text[_decorator_start(text, prev_start):pos + len(line)])
+    return out
+
+
 def _test_block(text: str, name: str) -> str | None:
-    """The named test's source: decorator/annotation lines directly above it,
-    its own line, and everything up to the next test declaration."""
+    """The named test's source: its decorator group, its declaration and
+    body (structure-aware, no length cap), plus the headers of enclosing
+    classes / describes so a skip there counts."""
     index = _find_test(text, name)
     if index < 0:
         return None
     line_start = text.rfind("\n", 0, index) + 1
-    line_end = text.find("\n", index)
-    line_end = len(text) if line_end < 0 else line_end + 1
-    following = _TEST_START.search(text, line_end)
-    end = following.start() if following else min(len(text), index + 6000)
-    decorators: list[str] = []
-    for line in reversed(text[:line_start].splitlines()):
-        if line.strip().startswith("@"):
-            decorators.append(line)
-        else:
-            break
-    decorators.reverse()
-    body = text[line_start:end].split("\n")
-    while len(body) > 1 and (not body[-1].strip() or body[-1].strip().startswith("@")):
-        body.pop()            # the NEXT test's decorators / blank lines are not this test's
-    return "\n".join(decorators + body)
+    start = _decorator_start(text, line_start)
+    end = _block_end(text, line_start)
+    headers = _enclosing_headers(text, line_start)
+    return "\n".join([*headers, text[start:end]])
+
+
+_DECL_PREFIX = re.compile(r"\b(?:def|fun|func|fn|void|function|sub|proc)[ \t]++$")
 
 
 def _find_test(text: str, name: str) -> int:
     """Index of the named test's declaration: the name must start at a
     word boundary (`disabled_test_x` is not `test_x`) and, for an identifier,
-    end at one; a declaration line is preferred over a mention."""
+    end at one; mentions in comments never count (a commented-out test is
+    removed); a declaration line is preferred over any other mention."""
     identifier = bool(re.fullmatch(r"\w+", name))
     first, pos, seen = -1, 0, 0
     while seen < 1000:
@@ -840,11 +912,13 @@ def _find_test(text: str, name: str) -> int:
                 (identifier and after and (after.isalnum() or after == "_")):
             continue
         line_start = text.rfind("\n", 0, index) + 1
-        if _TEST_START.match(text, line_start) or re.match(r"[ \t]*+(?:async[ \t]++)?def[ \t]", text[line_start:index]):
+        if _is_comment(text[line_start:index].strip() or text[line_start:index + 1].strip()):
+            continue
+        if _TEST_START.match(text, line_start) or _DECL_PREFIX.search(text[line_start:index]):
             return index
-        if first < 0:
-            first = index
-    return first
+        if first < 0 and not identifier:
+            first = index      # a title in a multi-line call: test(\n  'title', ...)
+    return first           # an identifier needs a declaration: a mere mention is not the test
 
 
 def _qa_names_candidate(repo_root: str | Path, ref: str, head_sha: str, inventory_path: str) -> bool:

@@ -154,14 +154,26 @@ told from paths and is never inferred from the diff.
 protected behavior per feature: owner, expected behavior, tests (path +
 name), code markers (`contains`, plus optional `disabled_if`: a literal
 substring or list of substrings, never a regex), and `qa_required`. At most
-200 tests/markers per feature; a larger inventory is refused, not
-truncated. `check-candidate` compares a candidate with the **last
+200 tests, markers or `disabled_if` conditions per feature; a larger
+inventory is refused, not truncated. `check-candidate` compares a candidate with the **last
 accepted release's own inventory** (`accept-release`, by the release
 owner, stored as the resolved commit SHA so a moving branch can never
 become its own baseline), not with what the candidate says about itself.
 All reads use resolved SHAs; a ref that does not resolve, or any git read
 failure (timeout, oversize > 4 MiB, bad object), is an error and never a
-"removed" verdict. Bounded: ≤500 features, ≤50 tests/markers each, 120 s:
+"removed" verdict. Bounded: ≤500 features, ≤200 items each, 120 s.
+
+A named test is found by exact identity: the name must start at a word
+boundary, and an identifier name must also end at one. So
+`disabled_test_x` or `test_x_old` counts as the removal of `test_x`, and a
+declaration line wins over a mere mention. Its block ends before the next
+test's decorators. Skips that count: pytest `skip`/`skipif`/`xfail`,
+`unittest.skip*`/`expectedFailure`/`skipTest`, JS `.skip`/`.todo`/`x…`,
+JUnit `@Disabled`/`@Ignore`, and file-level skips (`pytestmark = …skip`,
+`__test__ = False`, `pytest.skip(…, allow_module_level=True)`). These
+checks are lexical heuristics over the named tests and markers, not a test
+runner. A skip spelled some other way, or a deliberately obfuscated
+disable, needs a marker or a `disabled_if` condition in the inventory:
 
 | finding | trigger |
 |---|---|
