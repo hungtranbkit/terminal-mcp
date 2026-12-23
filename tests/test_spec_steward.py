@@ -2873,3 +2873,44 @@ def test_r28_binding_lookup_stays_linear():
     start = time.monotonic()
     info(text, "test_a")
     assert time.monotonic() - start < LINEAR_BUDGET_S / 2
+
+
+# =============================================================================
+# Independent review round 29 (Codex) regressions
+# =============================================================================
+
+def test_r29_keyword_stacked_parametrize_and_class_pytestmark_lists():
+    one = ('import pytest\n\n\n@pytest.mark.parametrize(argnames="x", argvalues=[pytest.param(1, marks=pytest.mark.skip), 2])\n'
+           '@pytest.mark.parametrize(argnames="y", argvalues=[1, 2])\ndef test_a(x, y):\n    assert x\n')
+    two = one.replace('argvalues=[1, 2]', 'argvalues=[pytest.param(1, marks=pytest.mark.skip), 2]')
+    head = {c for g in info(two, "test_a")["skip_cases"].values() for c in g}
+    base = {c for g in info(one, "test_a")["skip_cases"].values() for c in g}
+    assert head - base
+    cls = ('import pytest\n\n\nclass TestExport:\n    CASES = []\n    pytestmark = pytest.mark.parametrize("x", CASES)\n\n'
+           '    def test_a(self, x):\n        assert x\n')
+    assert info(cls, "test_a")["skipped"]
+
+
+def test_r29_module_level_skiptest_raise():
+    text = 'import unittest\nraise unittest.SkipTest("requires Linux")\n\n\ndef test_a():\n    assert 1\n'
+    assert info(text, "test_a")["skipped"]
+
+
+def test_r29_spaced_keys_trailing_symbols_and_unterminated_quotes():
+    assert "beta" not in S.redact("- Must use api key: “alpha beta”")
+    assert "hunter_" not in S.redact("- Must use password hunter_")
+    assert "secret" not in S.redact("password: “secret words to the end")
+    text = "password: “abc " * 6000
+    start = time.monotonic()
+    S.redact(text)
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 5
+
+
+def test_r29_shared_lists_are_traversed_once_per_label_set():
+    n = 1000
+    cases = ", ".join(f"pytest.param({i}, marks=pytest.mark.skip)" for i in range(n))
+    decorators = "".join(f'@pytest.mark.parametrize("a{i}", CASES)\n' for i in range(n))
+    text = f"import pytest\nCASES = [{cases}]\n\n\n" + decorators + "def test_a(**k):\n    assert k\n"
+    start = time.monotonic()
+    assert info(text, "test_a")["skipped"]
+    assert time.monotonic() - start < LINEAR_BUDGET_S

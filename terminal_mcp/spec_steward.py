@@ -308,7 +308,7 @@ def _credential(m: re.Match) -> str:
     like "Password must expire after 30 days" stays readable."""
     separator, value = m.group(2) or " ", m.group(3)
     word = separator.strip().lower().split()[-1:]
-    value = value.rstrip(".!?:…)\"'”’»*_")   # "A password is required." -- the period is not the value
+    value = value.rstrip(".!?:…,;")   # "A password is required." -- the period is not the value
     if not value:
         return f"{m.group(1)}{separator}<REDACTED>"
     plain = value.isalpha() and len(value) < 16 and (value.islower() or value.isupper() or value[1:].islower())
@@ -320,8 +320,10 @@ def _credential(m: re.Match) -> str:
 
 
 _TYPO_QUOTED_CREDENTIAL = re.compile(
-    r"(?i)(?<![\w-])([\"']?+)((?:mã|mật)[ \t]++\w++|[\w-]{1,48}+)(\1)"
-    r"([ \t]*+(?:[:=]|\bis\b|\blà\b)[ \t]*+)(?:“[^”\n]*+”|‘[^’\n]*+’|«[^»\n]*+»|„[^“”\n]*+[“”])")
+    r"(?i)(?<![\w-])([\"']?+)([\w-]{1,48}+(?:[ \t][\w-]{1,48}+){0,2}+)(\1)"
+    r"([ \t]*+(?:[:=]|\bis\b|\blà\b)[ \t]*+)"
+    r"(?:“[^”\n]*+(?:”|(?=\n)|$)|‘[^’\n]*+(?:’|(?=\n)|$)|«[^»\n]*+(?:»|(?=\n)|$)|„[^“”\n]*+(?:[“”]|(?=\n)|$))")
+#   an unterminated quote is redacted to the end of its line (never rescanned: linear)
 _CREDENTIAL_CUE = re.compile(r"(?i)pass(?:word|wd|code)?|pwd|\bpin\b|_pin\b|\botp\b|secret|token|api[_ -]?key|"
                              r"private[_ -]?key|cookie|session[_ -]?id|mã[ \t]+pin|mật[ \t]+khẩu")
 
@@ -347,6 +349,7 @@ def redact(text: str | None) -> str:
     out = _SPACED_NUMBER.sub(_spaced_number, out)
     return _LONG_DIGITS.sub("<REDACTED_NUMBER>", out)
 MAX_BEHAVIOR = 600
+MAX_SKIP_CASES = 2000      # skipped parametrize cases listed per test (beyond: compared by digest)
 MAX_PR_REFS = 5
 
 
@@ -1105,15 +1108,18 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             return [stmt.target]
         return []
 
-    def marks_skip(body: list[Any]) -> set[str]:
+    def marks_skip(body: list[Any], local: dict[str, list[tuple[int, Any]]] | None = None) -> set[str]:
         found: set[str] = set()
         for stmt in flat(body):
+            if isinstance(stmt, ast.Raise) and stmt.exc is not None and \
+                    _PY_SKIP_NAME.fullmatch(dotted_last(stmt.exc) or ""):
+                found.add(sig(stmt, stmt))   # raise unittest.SkipTest(...) at module / class level
             for target in target_names(stmt):
                 if isinstance(target, ast.Name) and target.id == "pytestmark":
                     if skip_named(stmt.value):
                         found.add(sig(stmt, stmt))
                     marks = stmt.value.elts if isinstance(stmt.value, (ast.List, ast.Tuple)) else [stmt.value]
-                    found |= param_skips(marks)      # pytestmark = pytest.mark.parametrize(...)
+                    found |= param_skips(marks, local)   # pytestmark = pytest.mark.parametrize(...)
                 if isinstance(target, ast.Name) and target.id == "__test__" and is_false(stmt.value):
                     found.add(sig(stmt, stmt))
             value = getattr(stmt, "value", None)
@@ -1140,7 +1146,9 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 continue
             values = decorator.args[1] if len(decorator.args) > 1 else next(
                 (k.value for k in decorator.keywords if k.arg == "argvalues"), None)
-            label = ast.unparse(decorator.args[0])[:80] if decorator.args else "?"
+            names = decorator.args[0] if decorator.args else next(
+                (k.value for k in decorator.keywords if k.arg == "argnames"), None)
+            label = ast.unparse(names)[:80] if names is not None else "?"
             if isinstance(values, ast.Name) and (values.id in (local or {}) or values.id in module_values):
                 values = value_at(values.id, decorator.lineno, local)
             if isinstance(values, (ast.List, ast.Tuple)) and not values.elts:
@@ -1151,13 +1159,25 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 if isinstance(n, ast.Name) and (n.id in (local or {}) or n.id in module_values):
                     value = value_at(n.id, decorator.lineno, local)   # the binding the decorator sees
                     lists[id(value)] = value
-            for key, value in lists.items():       # each case list (node) read and merged once: linear
-                if (key, label) not in param_cache:
-                    param_cache[(key, label)] = param_marks(value, label)
-                found |= param_cache[(key, label)]
+            for key, value in lists.items():       # each case list (node) read once, whatever the label
+                if key not in param_cache:
+                    param_cache[key] = param_marks(value, "")
+                found |= {labelled(token, label) for token in param_cache[key]}
         return found
 
-    param_cache: dict[tuple[int, str], set[str]] = {}
+    param_cache: dict[int, set[str]] = {}
+
+    def labelled(token: str, label: str) -> str:
+        """param-cases:<digest> for the list, keyed by the argument names
+        too, so stacked parametrizations over one list are told apart."""
+        digest = token[len("param-cases:"):]
+        key = hashlib.sha256(f"{label}\n{digest}".encode()).hexdigest()[:16]
+        if key not in case_sets:
+            case_labels[key] = (label, digest)
+            case_sets[key] = case_sets[digest]
+        return f"param-cases:{key}"
+
+    case_labels: dict[str, tuple[str, str]] = {}
     case_sets: dict[str, frozenset[str]] = {}
 
     def param_marks(source: Any, label: str) -> set[str]:
@@ -1216,7 +1236,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 if id(node) not in relevant:
                     continue                      # holds no definition of the test
                 extra = {sig(d) for d in node.decorator_list if skip_named(d)} \
-                    | marks_skip(node.body) | param_skips(node.decorator_list)
+                    | marks_skip(node.body, bindings_of(node.body)) | param_skips(node.decorator_list)
                 if test_off.get(node.name, -1) > position:
                     extra.add(f"{node.name}.__test__ = False")
                 if member_off.get(node.name, -1) > position:
@@ -1324,8 +1344,18 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             skipped.add(sig(node, node))              # raise unittest.SkipTest(...)
     if rebound:
         asserts = 0                                   # the name no longer refers to this test
-    cases = {key[len("param-cases:"):]: sorted(case_sets[key[len("param-cases:"):]])
-             for key in skipped if key.startswith("param-cases:")}
+    cases: dict[str, list[str] | None] = {}
+    budget = MAX_SKIP_CASES
+    for key in sorted(skipped):
+        if key.startswith("param-cases:"):
+            digest = key[len("param-cases:"):]
+            label = case_labels.get(digest, ("", ""))[0]
+            group = case_sets[digest]
+            if len(group) > budget:
+                cases[digest] = None             # too many to list: compared by digest (a change is flagged)
+                continue
+            budget -= len(group)
+            cases[digest] = sorted((f"{label}: {case}" if label else case) for case in group)
     return {"found": True, "skipped": bool(skipped), "asserts": asserts, "skip_sig": sorted(skipped),
             "skip_cases": cases}
 
@@ -1569,10 +1599,11 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
                 flag("TEST_REMOVED", item, {"test": test})
                 continue
             widened = set(head_info.get("skip_sig") or ()) - set(base_info.get("skip_sig") or ())
-            base_cases = {case for group in (base_info.get("skip_cases") or {}).values() for case in group}
+            base_cases = {case for group in (base_info.get("skip_cases") or {}).values() for case in group or ()}
             for token in [t for t in widened if t.startswith("param-cases:")]:
                 # a case list that only lost skips (a case re-enabled) is not new
-                if set((head_info.get("skip_cases") or {}).get(token[len("param-cases:"):], ())) <= base_cases:
+                listed = (head_info.get("skip_cases") or {}).get(token[len("param-cases:"):])
+                if listed is not None and set(listed) <= base_cases:
                     widened.discard(token)
             if head_info["skipped"] and (not base_info["skipped"] or widened):
                 # Newly skipped against the accepted release (a skip the
