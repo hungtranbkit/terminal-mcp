@@ -142,8 +142,15 @@ def redact_obj(value: Any) -> Any:
     return value
 
 
+# JSON / quoted form: "password": "x", 'pin': 1234, token="x"
+_QUOTED_CREDENTIAL = re.compile(
+    r"""(?i)(["']?)(pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|cookie|session[_ -]?id|"""
+    r"""access[_ -]?token|refresh[_ -]?token|authorization)\1(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)""")
+
+
 def redact(text: str | None) -> str:
     out = redact_text(text or "")
+    out = _QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\"", out)
     out = _CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2) or ' '}<REDACTED>", out)
     out = _EMAIL.sub("<REDACTED_EMAIL>", out)
     out = _SPACED_NUMBER.sub("<REDACTED_NUMBER>", out)
@@ -186,8 +193,8 @@ def parse_feature_matrix(text: str, prefix: str) -> dict[str, Feature]:
     """Feature rows of a markdown table whose first cell starts with an ID
     `<prefix>NNN`. The row's last cell is its status, as written."""
     features: dict[str, Feature] = {}
-    # Leading pipe required; trailing pipe optional (both are valid markdown).
-    pattern = re.compile(r"^\|\s*(" + re.escape(prefix) + r"\d{3,4})\b\s*(.*?)\s*\|(.*?)\|?\s*$")
+    # Outer pipes are optional in markdown tables; an inner pipe is required.
+    pattern = re.compile(r"^\|?\s*(" + re.escape(prefix) + r"\d{3,4})\b\s*(.*?)\s*\|(.*?)\|?\s*$")
     for line in text.splitlines():
         match = pattern.match(line)
         if not match:
@@ -323,6 +330,13 @@ MAX_CRITERIA = 5000
 MAX_CRITERION_CHARS = 1000
 
 
+_SALT = uuid.uuid4().bytes
+
+
+def _salted(text: str) -> str:
+    return hashlib.sha256(_SALT + text.encode()).hexdigest()[:10]
+
+
 def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CRITERIA) -> list[str]:
     """Acceptance criteria, deterministic: the declared list wins; else
     bullet lines and sentences that state an obligation. Redacted, clipped,
@@ -347,7 +361,13 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             items.append(sentence)
     out, seen = [], set()
     for item in items:
-        clean = redact(item.strip())
+        raw = item.strip()
+        clean = redact(raw)
+        if clean != raw:
+            # Redaction can make distinct obligations look equal ("token
+            # refresh" / "token revocation"): keep them apart with a salted
+            # digest of the original (the secret itself is never stored).
+            clean += f" [ac:{_salted(raw)}]"
         sha = criterion_sha(clean)
         if len(clean) > MAX_CRITERION_CHARS:      # clipped text carries the full text's hash: stays distinct
             clean = clean[:MAX_CRITERION_CHARS - 20] + f" …[ac:{sha[:12]}]"
@@ -394,6 +414,9 @@ def approval_refs(value: Any) -> list[str]:
 def _merge_acceptance(*values: Any) -> list[str] | None:
     out: list[str] = []
     for value in values:
+        if isinstance(value, str) and value.strip().startswith("["):
+            parsed = _safe_json_list(value)
+            value = parsed if isinstance(parsed, list) else value
         if isinstance(value, str) and value.strip():
             out.append(value)
         elif isinstance(value, (list, tuple)):
@@ -1398,9 +1421,11 @@ class SpecSteward:
             context.get("trace") if isinstance(context.get("trace"), dict) else metadata)
         # Acceptance given beside the trace (Muse's own column, or inside a
         # JSON context string) counts too.
+        context_trace = context.get("trace") if isinstance(context.get("trace"), dict) else {}
         acceptance = _merge_acceptance(trace.get("acceptance"),
                                        metadata.get("acceptance") if trace is not metadata else None,
-                                       context.get("acceptance"))
+                                       context.get("acceptance"),
+                                       context_trace.get("acceptance") if context_trace is not trace else None)
         full = "\n".join(part for part in (title, text) if part)
         key = _safe_key(request_key or (f"task:{task_ref}" if task_ref else
                                         "sha:" + hashlib.sha256(full.encode()).hexdigest()[:32]))
@@ -1513,12 +1538,13 @@ class SpecSteward:
                     detail={"with": other_id}, now=now)
         spec = self.spec(repo)
         if spec is not None:
-            for fid in stored["feature_ids"]:
-                if fid not in spec.features:
-                    self.store.upsert_finding(f"UNKNOWN_FEATURE:{repo}:{fid}", "UNKNOWN_FEATURE",
-                                              intent_id=stored["intent_id"], task_ref=task_ref, feature_id=fid,
-                                              repo=repo, detail={"proposal": "add a feature row, status "
-                                                                 "REQUESTED, before verified closure"}, now=now)
+            unknown = [fid for fid in stored["feature_ids"] if fid not in spec.features]
+            if unknown:      # one finding per intake, one write
+                self.store.upsert_finding(f"UNKNOWN_FEATURE:{stored['intent_id']}", "UNKNOWN_FEATURE",
+                                          intent_id=stored["intent_id"], task_ref=task_ref, feature_id=unknown[0],
+                                          repo=repo, detail={"features": unknown, "proposal": "add a feature "
+                                                             "row, status REQUESTED, before verified closure"},
+                                          now=now)
         if stored["change_kind"] == "retire":
             # Never honoured automatically: the release owner records a
             # retirement explicitly (terminal-mcp-specguard retire).
@@ -1834,7 +1860,13 @@ class SpecSteward:
                 break
             item = dict(row)
             ref = item[id_col]
-            ok, got = self._process_row(source, item, id_col, lease_holder)
+            try:
+                ok, got = self._process_row(source, item, id_col, lease_holder)
+            except _LeaseLost:
+                raise
+            except Exception:  # noqa: BLE001 -- counted like any failure, never an endless stall
+                _log.exception("SpecGuard could not process %s row", source)
+                ok, got = False, 0
             found += got
             if not ok:
                 failures = int(self.store.cursor(f"fail:{source}:{ref}").get("n", 0)) + 1
@@ -1856,7 +1888,7 @@ class SpecSteward:
         return scanned, found
 
     ROW_FAILURE_BUDGET = 3
-    LOOKBACK_SECONDS = 120.0
+    LOOKBACK_SECONDS = 600.0
 
     def _process_row(self, source: str, item: dict[str, Any], id_col: str,
                      lease_holder: str | None) -> tuple[bool, int]:
@@ -1916,20 +1948,71 @@ class SpecSteward:
         a short window; processing is idempotent and the cursor is not moved."""
         if not after_ts:
             return 0
+        found = 0
+        page_ts, page_id = after_ts - self.LOOKBACK_SECONDS, ""
+        rows: list[Any] = []
+        while self.clock() <= budget_end:
+            connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            connection.row_factory = sqlite3.Row
+            try:
+                page = connection.execute(
+                    f"SELECT * FROM {table} WHERE (updated_at > ? OR (updated_at = ? AND {id_col} > ?)) "
+                    f"AND updated_at <= ? ORDER BY updated_at, {id_col} LIMIT 200",
+                    (page_ts, page_ts, page_id, after_ts)).fetchall()
+            finally:
+                connection.close()
+            if not page:
+                break
+            rows.extend(page)
+            page_ts, page_id = float(page[-1]["updated_at"] or 0), page[-1][id_col]
+            if len(page) < 200 or len(rows) >= 2000:
+                break
+        for row in rows:
+            if self.clock() > budget_end:
+                break
+            try:
+                ok, got = self._process_row(source, dict(row), id_col, lease_holder)
+            except _LeaseLost:
+                raise
+            except Exception:  # noqa: BLE001 -- the main pass accounts for persistent failures
+                continue
+            found += got
+        return found
+
+    def _sweep(self, source: str, db: Path | None, budget_end: float, limit: int, holder: str | None) -> int:
+        """Daily: a paginated pass over EVERY row (rotating cursor), so a row
+        committed behind the scan cursor outside the look-back window is
+        still traced within days, never lost."""
+        if db is None or not db.exists():
+            return 0
+        table, id_col = ("direct_tasks", "task_id") if source == "direct" else ("muse_tasks", "id")
+        position = self.store.cursor(f"sweep:{source}")
+        after_ts, after_id = float(position.get("ts", 0.0)), str(position.get("id", ""))
         connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         connection.row_factory = sqlite3.Row
         try:
-            rows = connection.execute(f"SELECT * FROM {table} WHERE updated_at > ? AND updated_at <= ? "
-                                      f"ORDER BY updated_at, {id_col} LIMIT 200",
-                                      (after_ts - self.LOOKBACK_SECONDS, after_ts)).fetchall()
+            rows = connection.execute(f"SELECT * FROM {table} WHERE updated_at > ? OR (updated_at = ? AND "
+                                      f"{id_col} > ?) ORDER BY updated_at, {id_col} LIMIT ?",
+                                      (after_ts, after_ts, after_id, limit)).fetchall()
         finally:
             connection.close()
+        if not rows and position:
+            self.store.set_cursor(f"sweep:{source}", {}, lease=("reconcile", holder) if holder else None,
+                                  now=self.clock())
         found = 0
         for row in rows:
             if self.clock() > budget_end:
                 break
-            ok, got = self._process_row(source, dict(row), id_col, lease_holder)
+            item = dict(row)
+            try:
+                ok, got = self._process_row(source, item, id_col, holder)
+            except _LeaseLost:
+                raise
+            except Exception:  # noqa: BLE001
+                ok, got = True, 0          # the main pass owns failure accounting
             found += got
+            self.store.set_cursor(f"sweep:{source}", {"ts": float(item["updated_at"] or 0), "id": item[id_col]},
+                                  lease=("reconcile", holder) if holder else None, now=self.clock())
         return found
 
     LEASE_MIN_TTL = 600.0
@@ -2061,6 +2144,8 @@ class SpecSteward:
         never dropped -- survives restart/compact/handoff because it reads
         only the durable stores."""
         found = 0
+        for source, db in (("direct", self.direct_db), ("muse", self.muse_db)):
+            found += self._sweep(source, db, budget_end, limit, holder)
         rows = self._page("audit:orphans", "SELECT intent_id, task_ref, repo, owner, request_preview, created_at "
                           "FROM intents WHERE state IN ('open', 'duplicate') AND created_at < ?", (now - 3600,), limit,
                           holder)
@@ -2217,6 +2302,13 @@ def _pr_ref(pr: dict[str, Any]) -> dict[str, Any]:
 
 
 def _safe_json_list(value: Any) -> list[Any] | None:
+    try:
+        return _safe_json_list_inner(value)
+    except Exception:  # noqa: BLE001
+        return [value] if isinstance(value, str) else None
+
+
+def _safe_json_list_inner(value: Any) -> list[Any] | None:
     if isinstance(value, list):
         return value
     if isinstance(value, str) and value.strip():
@@ -2229,6 +2321,14 @@ def _safe_json_list(value: Any) -> list[Any] | None:
 
 
 def _safe_json(value: Any) -> dict:
+    """Never raises (RecursionError, huge numbers, bad types...)."""
+    try:
+        return _safe_json_inner(value)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _safe_json_inner(value: Any) -> dict:
     if isinstance(value, dict):
         return value
     try:

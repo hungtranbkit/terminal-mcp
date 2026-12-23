@@ -1563,3 +1563,132 @@ def test_r3_a_retired_criterion_asked_for_again_is_reinstated(world):
                                  text="- picker must be searchable")
     assert again["criteria"] == out["criteria"]
     assert [c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"])] == out["criteria"]
+
+
+# =============================================================================
+# Independent review round 4 (Codex) regressions
+# =============================================================================
+
+def test_r4_json_quoted_credentials_are_redacted():
+    for text in ('{"password":"hunter22"}', "{'pin': 4321}", 'token="abcd1234efgh"', '"api_key": "zzzsecret"'):
+        out = S.redact(text)
+        for needle in ("hunter22", "4321", "abcd1234efgh", "zzzsecret"):
+            assert needle not in out, (text, out)
+
+
+def test_r4_redaction_does_not_merge_distinct_criteria():
+    got = S.extract_criteria("", ["Support token refresh", "Support token revocation"])
+    assert len(got) == 2 and all("refresh" not in g and "revocation" not in g for g in got)
+
+
+def test_r4_deeply_nested_muse_context_cannot_stall_the_scan(world):
+    steward, muse = world["steward"], world["muse"]
+    bad = muse.submit("x", title="bad", source="chatgpt", idempotency_key="m-deep",
+                      context="[" * 1100 + "]" * 1100)
+    good = muse.submit("Fix WGT-F003 albums", title="good", source="chatgpt", idempotency_key="m-ok")
+    for _ in range(4):
+        steward.run_cycle()
+    assert steward.store.intent_by_task(good["id"]) is not None
+    assert steward.store.intent_by_task(bad["id"]) is not None or "INTAKE_FAILED" in kinds(steward)
+
+
+def test_r4_json_list_acceptance_strings_become_separate_criteria(world):
+    steward = world["steward"]
+    out = steward.on_intake(source="chatgpt->muse", request_key="m1", task_ref="muse_1", target="muse/1",
+                            text="Fix WGT-F003", title=None,
+                            metadata={"acceptance": '["Preserve albums", "Preserve favorites"]'})
+    texts = sorted(c["text"] for c in steward.store.criteria_of(out["intent_id"]))
+    assert texts == ["Preserve albums", "Preserve favorites"]
+
+
+def test_r4_nested_context_trace_acceptance_is_merged_with_a_top_level_trace(world):
+    steward = world["steward"]
+    out = steward.on_intake(source="chatgpt->muse", request_key="m2", task_ref="muse_2", target="muse/2",
+                            text="Fix WGT-F003", title=None,
+                            metadata={"trace": {"repo": REPO},
+                                      "context": json.dumps({"trace": {"acceptance": ["Preserve albums"]}})})
+    assert [c["text"] for c in steward.store.criteria_of(out["intent_id"])] == ["Preserve albums"]
+
+
+def test_r4_outer_pipes_are_optional_in_the_matrix():
+    a = S.parse_feature_matrix("| WGT-F001 Picker | VERIFIED |\n", "WGT-F")
+    b = S.parse_feature_matrix("WGT-F001 Picker | VERIFIED\n", "WGT-F")
+    assert a["WGT-F001"].status_text == b["WGT-F001"].status_text == "VERIFIED"
+    assert S.parse_feature_matrix("WGT-F001 is mentioned in prose\n", "WGT-F") == {}
+
+
+def test_r4_lookback_pages_through_a_busy_window(world):
+    steward = world["steward"]
+    add_direct(world, "seed", "seed")
+    steward.run_cycle()
+    cursor_ts = steward.store.cursor("scan:direct")["ts"]
+    late = [add_direct(world, f"late{n}", f"thing {n}") for n in range(260)]
+    connection = sqlite3.connect(world["direct"].path)
+    for n, task_id in enumerate(late):          # committed behind the cursor
+        connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?",
+                           (cursor_ts - 100 + n * 0.01, task_id))
+    connection.commit()
+    connection.close()
+    steward.config.budget_seconds = 300
+    steward.run_cycle()
+    untraced = {f["task_ref"] for f in steward.store.findings(limit=1000) if f["kind"] == "UNTRACED_TASK"}
+    assert set(late) <= untraced
+
+
+def test_r4_daily_sweep_traces_a_row_far_behind_the_cursor(world):
+    steward, muse = world["steward"], world["muse"]
+    muse.submit("seed", title="s", source="chatgpt", idempotency_key="seed2")
+    steward.run_cycle()
+    late = muse.submit("Fix WGT-F002 picker", title="late", source="chatgpt", idempotency_key="far")
+    connection = sqlite3.connect(muse.path)
+    connection.execute("UPDATE muse_tasks SET updated_at = ? WHERE id = ?",
+                       (steward.store.cursor("scan:muse")["ts"] - 86400, late["id"]))
+    connection.commit()
+    connection.close()
+    steward.run_cycle()
+    assert steward.store.intent_by_task(late["id"]) is None          # outside the look-back window
+    steward.run_cycle(kind="daily")
+    assert steward.store.intent_by_task(late["id"]) is not None
+
+
+def test_r4_real_supervise_call_passes_every_step_to_specguard(world):
+    from tests.test_issue118_durable_start import build
+    tools, controller, _ = build(world["tmp"] / "ingress-steps")
+    controller.statuses["codex"] = [{"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "macbook"}]
+    controller.tails["codex"] = "› "
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True,
+                              "agent_type": "codex", "enter_count": 1, "submission_id": "sub-1"}
+    tools.spec_steward = world["steward"]
+    out = tools.turn(action="supervise", target="codex", text="Fix WGT-F002 picker", idempotency_key="steps1",
+                     args={"steps": ["- the picker must scroll on mobile"], "trace": {"repo": REPO}})
+    texts = [c["text"] for c in world["steward"].store.criteria_of(out["steward"]["intent_id"])]
+    assert any("scroll on mobile" in t for t in texts)
+
+
+def test_r4_a_real_takeover_stops_the_slow_run(world):
+    import threading
+    steward, gh, clock = world["steward"], world["gh"], world["clock"]
+    tid = add_direct(world, "slow", "WGT-F002 picker", reason="TMCP-DONE #41")
+    intake(steward, key="slow", text="WGT-F002 picker", task_ref=tid)
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    entered, release = threading.Event(), threading.Event()
+    real = gh.__call__
+
+    def slow(repo, number):
+        entered.set()
+        release.wait(5)
+        return real(repo, number)
+    steward.pr_resolver = slow
+    result = {}
+    worker = threading.Thread(target=lambda: result.setdefault("a", steward.run_cycle()))
+    worker.start()
+    assert entered.wait(5)
+    clock.now += steward._lease_ttl() + 1           # run A's lease expires while it waits on GitHub
+    other = S.SpecSteward(steward.store, steward.config, direct_db=steward.direct_db, muse_db=steward.muse_db,
+                          pr_resolver=real, clock=clock)
+    assert other.run_cycle()["status"] == "ok"      # B takes over and finishes
+    cursor_b = steward.store.cursor("scan:direct")
+    release.set()
+    worker.join(10)
+    assert result["a"]["status"] in ("lease_lost", "ok")
+    assert steward.store.cursor("scan:direct") == cursor_b   # A never moved B's progress back
