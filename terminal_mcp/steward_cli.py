@@ -5,7 +5,7 @@
         [--trace-since EPOCH] [--cycles N] [--batch-limit N] [--daily]
     terminal-mcp-steward check-candidate --db STEWARD.db --repo owner/name=/abs/checkout
         --head REF [--base REF]       (base default: last accepted release)
-    terminal-mcp-steward accept-release --db STEWARD.db --repo owner/name --ref REF --by WHO
+    terminal-mcp-steward accept-release --db STEWARD.db --repo owner/name=/abs/checkout --ref REF --by WHO
     terminal-mcp-steward report --db STEWARD.db
     terminal-mcp-steward health --db STEWARD.db
 
@@ -81,10 +81,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
         return 2 if result.get("error") else (1 if result.get("findings") else 0)
     if args.cmd == "accept-release":
-        import time
-        store = StewardStore(args.db)
-        store.accept_release(args.repo, args.ref, args.by, time.time())
-        print(json.dumps({"accepted": args.ref, "repo": args.repo, "by": args.by}))
+        repos = _pairs([args.repo], "repo")
+        steward = SpecSteward(StewardStore(args.db), StewardConfig(enabled=True, repos=repos))
+        repo = next(iter(repos))
+        try:
+            sha = steward.accept_release(repo, args.ref, args.by)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}))
+            return 2
+        print(json.dumps({"accepted": sha, "ref": args.ref, "repo": repo, "by": args.by}))
         return 0
     steward = SpecSteward(StewardStore(args.db), StewardConfig(enabled=True))
     print(json.dumps(steward.report() if args.cmd == "report" else steward.health(), indent=2,

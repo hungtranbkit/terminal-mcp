@@ -453,11 +453,13 @@ def build_mcp(service: TerminalService | None = None,
                 ci_resolver=make_ci_resolver(os.environ),
                 muse_submit=_steward_muse_submit)
             if direct_tasks is not None:
-                direct_tasks.on_settled = lambda task: spec_steward.on_task_settled(
+                # O(1) enqueue on the supervisor tick; evidence is fetched on
+                # SpecGuard's own worker thread, never inside the tick.
+                direct_tasks.on_settled = lambda task: spec_steward.settle_async(
                     task["task_id"], outcome=str(task.get("state")), completed_at=task.get("completed_at"),
                     reason=task.get("reason"))
         except Exception:  # noqa: BLE001 -- traceability must never block startup
-            _LOGGER.exception("spec steward unavailable")
+            _LOGGER.exception("SpecGuard V1 unavailable")
             spec_steward = None
     compact_tools.spec_steward = spec_steward
     recovery = recovery or RecoveryEngine(terminal.session_registry, controller, terminal.leases,

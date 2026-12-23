@@ -593,13 +593,16 @@ def main() -> None:
     # when configured; bounded, non-overlapping, dry_run unless propose.
     steward = getattr(server, "spec_steward", None)
     if steward is not None:
-        from .spec_steward import SpecStewardLoop
+        try:
+            from .spec_steward import SpecStewardLoop
 
-        steward_loop = SpecStewardLoop(steward)
-        steward_loop.start()
-        atexit.register(steward_loop.stop)
-        _log.info("Terminal MCP – SpecGuard V1 started (mode=%s, interval=%ss)",
-                  steward.config.mode, steward.config.interval_seconds)
+            steward_loop = SpecStewardLoop(steward)
+            steward_loop.start()
+            atexit.register(steward_loop.stop)
+            _log.info("Terminal MCP – SpecGuard V1 started (mode=%s, interval=%ss)",
+                      steward.config.mode, steward.config.interval_seconds)
+        except Exception:  # noqa: BLE001 -- an optional feature never stops the controller
+            _log.exception("SpecGuard V1 timer could not start; controller continues without it")
 
     # Agent-session lifecycle reconciler (session_reconciler.py). Opt-in per
     # host; with dry_run it only logs what it would close.

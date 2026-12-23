@@ -176,7 +176,7 @@ def test_feature_not_in_spec_becomes_a_proposal(world):
 
 def test_intake_never_raises_into_the_caller(world, monkeypatch):
     steward = world["steward"]
-    monkeypatch.setattr(steward.store, "insert_intent", lambda record: 1 / 0)
+    monkeypatch.setattr(steward.store, "insert_intent", lambda record, criteria=None: 1 / 0)
     out = intake(steward, key="k1", text="anything")
     assert out == {"recorded": False, "error": "ZeroDivisionError"}
 
@@ -765,7 +765,7 @@ def zgh(tmp_path):
     git(root, "tag", "vc380")
     steward = S.SpecSteward(S.StewardStore(tmp_path / "zs.db"),
                             S.StewardConfig(enabled=True, repos={"acme/zgh": str(root)}), clock=Clock())
-    steward.store.accept_release("acme/zgh", "vc380", "release-owner", steward.clock())
+    steward.accept_release("acme/zgh", "vc380", "release-owner")
     return root, steward
 
 
@@ -796,7 +796,7 @@ def test_zgh_dropping_the_same_group_album_is_caught_while_forward_still_passes(
     by_kind = {(f["kind"], f["feature_id"]) for f in result["findings"]}
     assert ("BEHAVIOR_REMOVED", "ZGH-F004") in by_kind
     assert not any(f["feature_id"] == "ZGH-F001" for f in result["findings"])   # forward is fine
-    assert result["withheld"] == ["ZGH-F004"] and result["base"] == "vc380"
+    assert result["withheld"] == ["ZGH-F004"] and result["base_sha"] == git(root, "rev-parse", "vc380")
     routed = [f for f in steward.store.findings() if f["kind"] == "BEHAVIOR_REMOVED"][0]
     assert routed["detail"]["route_to"] == "muse:zgh-release" and routed["action"] == "ask_muse"
 
@@ -868,6 +868,7 @@ def test_zgh_recovery_resolves_findings_and_retirement_needs_approval(zgh):
     assert steward.check_release("acme/zgh", gone)["withheld"] == ["ZGH-F004"]          # no approval yet
     steward.on_intake(source="chatgpt", request_key="retire-2", task_ref="dt_r2", target="hp/zgh",
                       text="Retire ZGH-F004", metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire",
+                                                                  "feature": "ZGH-F004",
                                                                   "approvals": ["dlg_owner_42"]}})
     retired = steward.check_release("acme/zgh", gone)
     assert retired["withheld"] == [] and "ZGH-F004" in retired["retired"]
@@ -963,3 +964,262 @@ def test_zgh_an_unresolvable_candidate_ref_is_an_error_not_a_mass_removal(zgh):
     result = steward.check_release("acme/zgh", "no-such-branch")
     assert result["error"] == "HEAD_REF_UNRESOLVED" and result["findings"] == []
     assert steward.store.findings() == []
+
+
+# =============================================================================
+# Independent review round 1 (Codex) regressions
+# =============================================================================
+
+def test_r1_settlement_hook_is_async_and_never_blocks_the_tick(world):
+    import threading
+    steward = world["steward"]
+    gate = threading.Event()
+    calls = []
+
+    def slow(task_ref, **kw):
+        calls.append(task_ref)
+        gate.wait(5)
+    steward.on_task_settled = slow
+    started = time.monotonic()
+    assert steward.settle_async("dt_x", outcome="DONE", completed_at=1.0, reason="r") is True
+    assert time.monotonic() - started < 0.2          # the tick does not wait for evidence
+    gate.set()
+    for _ in range(50):
+        if calls:
+            break
+        time.sleep(0.02)
+    assert calls == ["dt_x"]
+
+
+def test_r1_settle_queue_full_falls_back_to_the_timer(world):
+    steward = world["steward"]
+    import queue
+    steward._settle_queue = queue.Queue(maxsize=1)
+    steward._worker = type("Alive", (), {"is_alive": lambda self: True})()
+    assert steward.settle_async("a", outcome="DONE", completed_at=1, reason="") is True
+    assert steward.settle_async("b", outcome="DONE", completed_at=1, reason="") is False
+
+
+def test_r1_reversed_criteria_are_distinct():
+    a = "Copy invoices from staging to production"
+    b = "Copy invoices from production to staging"
+    assert S.criterion_sha(a) != S.criterion_sha(b)
+    assert len(S.extract_criteria("", [a, b])) == 2
+    assert S.criterion_sha("Must  keep, the PIN!") == S.criterion_sha("must keep the pin")
+
+
+def test_r1_mixed_bullets_and_prose_keep_both():
+    text = "The picker must stay searchable.\n- the list must scroll on mobile"
+    got = S.extract_criteria(text)
+    assert any("searchable" in c for c in got) and any("scroll" in c for c in got)
+
+
+def test_r1_citing_ac10_does_not_cover_ac1(world):
+    steward, gh = world["steward"], world["gh"]
+    body = "WGT-F002 picker.\n" + "\n".join(f"- the picker must do thing number {w}" for w in
+                                              "one two three four five six seven eight nine ten".split())
+    out = intake(steward, key="k1", text=body)
+    assert len(out["criteria"]) == 10
+    ac10 = [c for c in out["criteria"] if c.endswith(".ac10")][0]
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = ac10
+    complete(steward, "dt_k1", "done #41")
+    uncovered = {f["detail"]["criterion"] for f in steward.store.findings() if f["kind"] == "CRITERION_UNCOVERED"}
+    assert out["criteria"][0] in uncovered and ac10 not in uncovered and len(uncovered) == 9
+
+
+def test_r1_approvals_must_be_explicit_references():
+    assert S.approval_refs([True, "yes", "no", 1, "dlg_abc123", "scope:zgh.release"]) == ["dlg_abc123",
+                                                                                          "scope:zgh.release"]
+    assert S.approval_refs("no") == [] and S.approval_refs(True) == []
+
+
+def test_r1_retirement_covers_only_declared_features(zgh):
+    root, steward = zgh
+    gone = candidate(root, "retire2", {"tests/album.test.cjs": None, "tests/forward.test.cjs": None})
+    steward.on_intake(source="chatgpt", request_key="r", task_ref="dt_r", target="hp/zgh",
+                      text="Retire ZGH-F004 but keep ZGH-F001 exactly as is",
+                      metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire", "feature": "ZGH-F004",
+                                          "approvals": ["dlg_owner_42"]}})
+    result = steward.check_release("acme/zgh", gone)
+    assert "ZGH-F004" in result["retired"] and "ZGH-F001" in result["withheld"]
+    steward.on_intake(source="chatgpt", request_key="r2", task_ref="dt_r2", target="hp/zgh",
+                      text="Retire ZGH-F001", metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire",
+                                                                  "feature": "ZGH-F001", "approvals": [True]}})
+    assert "ZGH-F001" in steward.check_release("acme/zgh", gone)["withheld"]
+
+
+def test_r1_reflog_style_refs_resolve_instead_of_mass_removal(zgh):
+    root, steward = zgh
+    candidate(root, "c1", {"README.md": "x\n"})
+    result = steward.check_release("acme/zgh", "c1@{0}")
+    assert result.get("error") is None
+    assert [f["kind"] for f in result["findings"]] == ["MISSING_QA_EVIDENCE"]
+
+
+def test_r1_git_read_failure_is_an_error_not_a_verdict(zgh, monkeypatch):
+    root, steward = zgh
+    head = candidate(root, "c2", {"README.md": "y\n"})
+
+    def broken(*a, **k):
+        raise S.GitReadError("timeout")
+    monkeypatch.setattr(S, "git_show", broken)
+    result = steward.check_release("acme/zgh", head)
+    assert result["error"] == "CHECK_FAILED" and result["findings"] == []
+
+
+def test_r1_a_recurring_regression_reopens(zgh):
+    root, steward = zgh
+    broken = candidate(root, "b1", {"tests/album.test.cjs": None})
+    steward.check_release("acme/zgh", broken)
+    fixed = candidate(root, "f1", {"README.md": "z\n"})
+    steward.check_release("acme/zgh", fixed)
+    assert "TEST_REMOVED" not in kinds(steward, "proposed")
+    steward.check_release("acme/zgh", broken)
+    assert "TEST_REMOVED" in kinds(steward, "proposed")
+    assert "ZGH-F004" in steward.report()["withheld_features"]
+
+
+def test_r1_accepted_release_is_pinned_to_a_sha(zgh):
+    root, steward = zgh
+    git(root, "branch", "-f", "rel", "vc380")
+    steward.accept_release("acme/zgh", "rel", "owner")
+    git(root, "checkout", "-q", "rel")
+    (root / "tests/album.test.cjs").unlink()
+    git(root, "commit", "-qam", "advance the branch, dropping the test")
+    result = steward.check_release("acme/zgh", "rel")      # base is the pinned SHA, not the moved branch
+    assert "TEST_REMOVED" in {f["kind"] for f in result["findings"]}
+    with pytest.raises(ValueError):
+        steward.store.accept_release("acme/zgh", "main", "owner", 0)
+
+
+def test_r1_pr_bodies_never_reach_findings_and_oversize_detail_stays_json(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F002 picker")
+    gh.prs[41] = {"state": "closed", "merged": False, "head_sha": "b" * 40, "merge_sha": None,
+                  "files": ["app/routes/picker.js"], "body": "customer Nguyen PIN: 4321 " + "x" * 20000}
+    complete(steward, "dt_k1", "done #41")
+    raw = b"".join(p.read_bytes() for p in world["tmp"].glob("steward.db*"))
+    assert b"4321" not in raw and b"Nguyen" not in raw
+    assert all(isinstance(f["detail"], dict) for f in steward.store.findings())
+    huge = S._finding_body({"a": "y" * 20000, "b": 1})
+    assert json.loads(huge)["truncated"] is True and json.loads(huge)["b"] == 1
+
+
+def test_r1_redaction_catches_words_between_keyword_and_value():
+    assert "4321" not in S.redact("PIN code: 4321")
+    assert "hunter2" not in S.redact("the admin password is hunter2")
+
+
+def test_r1_receipt_and_criteria_are_atomic(world, monkeypatch):
+    steward = world["steward"]
+    intake(steward, key="k1", text="WGT-F002 picker.\n- picker must be searchable")
+    real = S.StewardStore._criteria_tx
+
+    def boom(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(S.StewardStore, "_criteria_tx", staticmethod(boom))
+    with pytest.raises(sqlite3.OperationalError):
+        steward.store.add_receipt(steward.store.intent_by_task("dt_k1")["intent_id"], source="chatgpt",
+                                  request_key="f1", task_ref=None, preview="p", sha="s", kind="amendment",
+                                  now=1.0, criteria=["- must scroll"])
+    monkeypatch.setattr(S.StewardStore, "_criteria_tx", staticmethod(real))
+    # nothing half-written: the retry is NOT treated as a replay
+    out = steward.on_amendment(source="chatgpt", request_key="f1", amends="dt_k1",
+                               text="- the picker must scroll")
+    assert out.get("replayed") is None and len(out["criteria"]) == 1
+
+
+def test_r1_amendment_during_evaluation_keeps_it_pending(world, monkeypatch):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="k1", text="WGT-F002 picker.\n- picker must be searchable")
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = out["criteria"][0]
+    real = steward._criteria_coverage
+
+    def racing(*a, **k):
+        steward.on_amendment(source="chatgpt", request_key="late", amends="dt_k1",
+                             text="- the picker must remember the last group")
+        return real(*a, **k)
+    monkeypatch.setattr(steward, "_criteria_coverage", racing)
+    result = complete(steward, "dt_k1", "done #41")
+    assert result.get("superseded") is True
+    assert steward.store.intent_by_task("dt_k1")["evaluated_at"] is None
+    monkeypatch.setattr(steward, "_criteria_coverage", real)
+    steward.run_cycle()
+    assert "CRITERION_UNCOVERED" in kinds(steward)
+
+
+def test_r1_orphan_keeps_its_declared_acceptance(world):
+    steward = world["steward"]
+    steward.on_intake(source="chatgpt", request_key="o1", task_ref=None, target="hp/x",
+                      text="Additional requirements",
+                      metadata={"trace": {"amends": "dt_none", "acceptance": ["album must keep all photos",
+                                                                              "caption must stay"]}})
+    orphan = [f for f in steward.store.findings() if f["kind"] == "ORPHAN_REQUEST"][0]
+    assert orphan["detail"]["criteria"] == ["album must keep all photos", "caption must stay"]
+
+
+def test_r1_amending_task_evidence_is_used(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="k1", text="WGT-F002 picker.\n- picker must be searchable")
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = out["criteria"][0]
+    complete(steward, "dt_k1", "done #41")
+    follow = steward.on_amendment(source="chatgpt", request_key="f", amends="dt_k1",
+                                  text="- picker must remember the group", task_ref="dt_k2")
+    complete(steward, "dt_k1", "done #41")
+    assert "CRITERION_UNCOVERED" in kinds(steward, "proposed")
+    complete(steward, "dt_k2", f"done; {follow['criteria'][0]} covered by tests/picker.test.js")
+    assert "CRITERION_UNCOVERED" not in kinds(steward, "proposed")
+
+
+def test_r1_lease_has_no_reentry_and_stale_runs_cannot_move_cursors(world):
+    steward, clock = world["steward"], world["clock"]
+    assert steward.store.acquire_lease("reconcile", "h1", 60, clock())
+    assert not steward.store.acquire_lease("reconcile", "h1", 60, clock())     # same holder: no re-entry
+    assert steward.run_cycle()["status"] == "skipped_overlap"
+    assert steward.store.set_cursor("scan:direct", {"ts": 1}, lease=("reconcile", "other")) is False
+    assert steward.store.set_cursor("scan:direct", {"ts": 1}, lease=("reconcile", "h1")) is True
+
+
+def test_r1_scanner_does_not_advance_past_a_failed_settlement(world, monkeypatch):
+    steward = world["steward"]
+    tid = add_direct(world, "k1", "Fix WGT-F002 picker")
+    intake(steward, key="k1", text="WGT-F002 picker", task_ref=tid)
+    monkeypatch.setattr(steward, "on_task_settled", lambda *a, **k: {"failed": True})
+    steward.run_cycle()
+    assert steward.store.cursor("scan:direct") == {}
+    monkeypatch.undo()
+    steward.run_cycle()
+    assert steward.store.cursor("scan:direct").get("id") == tid
+
+
+def test_r1_supervise_intake_sees_every_step(world):
+    steward = world["steward"]
+    out = steward.on_intake(source="mcp:supervise", request_key="s", task_ref="dt_s", target="hp/x",
+                            text="\n".join(["Fix WGT-F002", "- picker must scroll", "- picker must search"]),
+                            title=None, metadata={})
+    assert len(out["criteria"]) == 2
+
+
+def test_r1_invalid_specguard_config_never_stops_the_controller(caplog):
+    from terminal_mcp.config import _safe_specguard_config
+    cfg = _safe_specguard_config({"specguard": {"enabled": True, "interval_seconds": 0}})
+    assert cfg.enabled is False
+
+
+def test_r1_dispatch_attempts_are_bounded_even_when_submit_fails(world):
+    steward = world["steward"]
+    steward.config.mode = "propose"
+    for n in range(30):
+        steward.store.upsert_finding(f"MISSED_SPEC_UPDATE:x{n}", "MISSED_SPEC_UPDATE", intent_id=None,
+                                     task_ref=None, feature_id=None, repo=None, detail={}, now=1.0)
+    attempts = []
+
+    def failing(**kw):
+        attempts.append(kw)
+        raise RuntimeError("down")
+    steward.muse_submit = failing
+    steward._dispatch_gaps(limit=20)
+    assert len(attempts) == 20

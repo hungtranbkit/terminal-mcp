@@ -1922,7 +1922,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         browser=_load_browser_gateway_config(raw.get("browser", {})),
         ui_workflow=_load_ui_workflow_config(raw.get("ui_workflow", {})),
         worktree_janitor=_load_worktree_janitor_config(raw.get("worktree_janitor", {})),
-        spec_steward=_load_spec_steward_config(_specguard_section(raw)),
+        spec_steward=_safe_specguard_config(raw),
         prompt_delivery=_load_prompt_delivery_config(raw.get("prompt_delivery", {})),
         work=_load_work_config(raw.get("work", {})),
         session_lifecycle=_load_session_lifecycle_config(raw.get("session_lifecycle", {})),
@@ -2424,6 +2424,17 @@ def _specguard_section(raw: dict) -> object:
     if "specguard" in raw and "spec_steward" in raw:
         raise ValueError("configure either specguard or its alias spec_steward, not both")
     return raw.get("specguard", raw.get("spec_steward", {}))
+
+
+def _safe_specguard_config(raw: dict) -> SpecStewardConfig:
+    """An invalid optional SpecGuard section never stops the controller: it
+    is logged and SpecGuard stays OFF (the default)."""
+    try:
+        return _load_spec_steward_config(_specguard_section(raw))
+    except ValueError as exc:
+        import logging
+        logging.getLogger(__name__).error("specguard config invalid, SpecGuard stays disabled: %s", exc)
+        return SpecStewardConfig()
 
 
 def _load_spec_steward_config(raw: object) -> SpecStewardConfig:

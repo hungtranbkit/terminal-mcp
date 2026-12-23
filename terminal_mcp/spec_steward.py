@@ -123,8 +123,20 @@ MAX_PREVIEW = 240
 #: (English + Vietnamese) never reach the steward store.
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
-    r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b(\s*(?:[:=]|is|là|la)?\s*)([^\s,;]+)")
+    r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:\s+[\w-]{1,12}){0,2}?\s*(?:[:=]|\bis\b|\blà\b|\bla\b)\s*|\s+)"
+    r"([^\s,;]+)")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
+
+
+def redact_obj(value: Any) -> Any:
+    """Recursive redact for JSON-shaped values stored in findings."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {k: redact_obj(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_obj(v) for v in value]
+    return value
 
 
 def redact(text: str | None) -> str:
@@ -289,28 +301,41 @@ _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|re
                          r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam)\b")
 
 
+_WORD = re.compile(r"[\w]+", re.UNICODE)
+
+
 def criterion_sha(text: str) -> str:
-    return hashlib.sha256(" ".join(sorted(intent_tokens(text))).encode()).hexdigest()[:16]
+    """Order-preserving: 'copy A to B' and 'copy B to A' stay distinct; only
+    case, accents, punctuation and spacing are normalised."""
+    words = _WORD.findall(_fold(text or "").lower())
+    return hashlib.sha256(" ".join(words).encode()).hexdigest()[:16]
 
 
-def extract_criteria(text: str | None, declared: Any = None, limit: int = 50) -> list[str]:
+MAX_CRITERIA = 200
+
+
+def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CRITERIA) -> list[str]:
     """Acceptance criteria, deterministic: the declared list wins; else
     bullet lines and sentences that state an obligation. Redacted, clipped,
     distinct by normalised wording (reworded duplicates collapse)."""
     items: list[str] = []
     if isinstance(declared, str):
         declared = [declared]
-    if isinstance(declared, (list, tuple)) and declared:
-        items = [str(x) for x in declared if str(x).strip()]
-    else:
-        for line in (text or "").splitlines():
-            bullet = _CRIT_BULLET.match(line)
-            if bullet and _CRIT_WORDS.search(bullet.group(1)):
+    if isinstance(declared, (list, tuple)):
+        items = [str(x) for x in declared if isinstance(x, (str, int, float)) and str(x).strip()]
+    # Obligations in the text are kept too (declared + bullets + prose): a
+    # request mixing formats never loses the part in the other format.
+    prose: list[str] = []
+    for line in (text or "").splitlines():
+        bullet = _CRIT_BULLET.match(line)
+        if bullet:
+            if _CRIT_WORDS.search(bullet.group(1)):
                 items.append(bullet.group(1))
-        if not items:
-            for sentence in re.split(r"(?<=[.!?;])\s+|\n", text or ""):
-                if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 12:
-                    items.append(sentence)
+            continue
+        prose.append(line)
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n", "\n".join(prose)):
+        if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 12:
+            items.append(sentence)
     out, seen = [], set()
     for item in items:
         clean = redact(item.strip())[:300]
@@ -319,6 +344,28 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = 50) ->
             seen.add(sha)
             out.append(clean)
     return out[:limit]
+
+
+#: An approval is a reference to an EXISTING approval/scope/delegation
+#: record ("dlg_…", "delegation:…", "scope:…", "approval:…", "owner:…"), never
+#: a boolean, a bare word or a character of a string.
+_APPROVAL_REF = re.compile(r"^(?:dlg_[A-Za-z0-9_]{4,64}|(?:delegation|scope|approval|owner|grant)[:_][\w.:/-]{3,80})$")
+
+
+def approval_refs(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        value = [value] if isinstance(value, str) else []
+    return [v for v in value if isinstance(v, str) and _APPROVAL_REF.fullmatch(v.strip())][:10]
+
+
+def _merge_acceptance(*values: Any) -> list[str] | None:
+    out: list[str] = []
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            out.append(value)
+        elif isinstance(value, (list, tuple)):
+            out += [str(v) for v in value if isinstance(v, (str, int, float)) and str(v).strip()]
+    return out or None
 
 
 def extract_pr_refs(text: str | None, default_repo: str | None) -> list[tuple[str, int]]:
@@ -436,22 +483,51 @@ _TEST_START = re.compile(r"^\s*(?:async\s+)?(?:def\s+test_|(?:it|test|describe)\
                          r"(?:public\s+)?void\s+test)", re.M)
 
 
+class GitReadError(RuntimeError):
+    """A read failed for a reason other than 'this path is not in that commit'."""
+
+
+MAX_GIT_BYTES = 4 * 1024 * 1024
+
+
 def git_show(repo_root: str | Path, ref: str, path: str, *, runner: Callable[..., Any] | None = None) -> str | None:
-    """File content at a ref without touching the working tree; None if absent."""
+    """File content at a commit SHA without touching the working tree.
+    None only when the path is absent from that commit; any other failure
+    (timeout, bad object, oversize) raises GitReadError -- never 'removed'."""
     import subprocess
     run = runner or subprocess.run
-    if not re.fullmatch(r"[\w./@^~:-]{1,200}", ref) or ".." in path or path.startswith("/"):
-        return None
+    if not re.fullmatch(r"[0-9a-f]{40}", ref or ""):
+        raise GitReadError(f"git_show needs a resolved commit sha, got {ref!r}")
+    if not path or ".." in path.split("/") or path.startswith(("/", "-")) or "\x00" in path:
+        raise GitReadError(f"unsafe path {path!r}")
     try:
+        done = run(["git", "-C", str(repo_root), "cat-file", "-e", f"{ref}:{path}"], capture_output=True,
+                   text=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
+        if done.returncode != 0:
+            exists = run(["git", "-C", str(repo_root), "cat-file", "-e", f"{ref}^{{commit}}"],
+                         capture_output=True, text=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
+            if exists.returncode == 0:
+                return None
+            raise GitReadError(f"commit {ref[:12]} unreadable")
+        size = run(["git", "-C", str(repo_root), "cat-file", "-s", f"{ref}:{path}"], capture_output=True,
+                   text=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
+        if size.returncode != 0 or int(size.stdout.strip() or 0) > MAX_GIT_BYTES:
+            raise GitReadError(f"{path} unreadable or larger than {MAX_GIT_BYTES} bytes")
         done = run(["git", "-C", str(repo_root), "show", f"{ref}:{path}"], capture_output=True, text=True,
                    timeout=30, check=False, stdin=subprocess.DEVNULL)
-    except Exception:  # noqa: BLE001
-        return None
-    return done.stdout if getattr(done, "returncode", 1) == 0 else None
+    except GitReadError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- timeout, OSError: unknown, never "absent"
+        raise GitReadError(f"git read failed: {type(exc).__name__}") from exc
+    if done.returncode != 0:
+        raise GitReadError(f"git show failed for {path}")
+    return done.stdout
 
 
 def git_rev(repo_root: str | Path, ref: str) -> str | None:
     import subprocess
+    if not ref or ref.startswith("-") or len(ref) > 200 or any(ch in ref for ch in "\x00\n\r "):
+        return None
     try:
         done = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", f"{ref}^{{commit}}"],
                               capture_output=True, text=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
@@ -498,7 +574,8 @@ def _qa_names_candidate(repo_root: str | Path, ref: str, head_sha: str, inventor
 
 
 def check_candidate(repo_root: str | Path, base_ref: str, head_ref: str, *,
-                    approved_retirements: dict[str, str] | None = None) -> dict[str, Any]:
+                    approved_retirements: dict[str, str] | None = None,
+                    budget_seconds: float = 120.0) -> dict[str, Any]:
     """Compare a candidate with the LAST ACCEPTED release's own inventory.
 
     The base inventory is the contract: entries the candidate deleted from
@@ -508,27 +585,46 @@ def check_candidate(repo_root: str | Path, base_ref: str, head_ref: str, *,
     explicit, approved retirement exempts a feature; deletion approval is
     never inferred."""
     approved_retirements = approved_retirements or {}
-    # An unresolvable ref reads as "every file missing": that must be an
-    # error, never a verdict that every feature was removed.
-    for label, ref in (("BASE", base_ref), ("HEAD", head_ref)):
-        if git_rev(repo_root, ref) is None:
+    # Refs are resolved to commit SHAs once; every read uses the SHA. An
+    # unresolvable ref or any read failure is an error, never a verdict
+    # that features were removed.
+    base_sha, head_sha = git_rev(repo_root, base_ref), git_rev(repo_root, head_ref)
+    for label, ref, sha in (("BASE", base_ref, base_sha), ("HEAD", head_ref, head_sha)):
+        if sha is None:
             return {"error": f"{label}_REF_UNRESOLVED", "ref": ref, "findings": [], "withheld": []}
-    manifest_text = git_show(repo_root, base_ref, MANIFEST_PATH)
+    try:
+        return _check_candidate(repo_root, base_ref, base_sha, head_sha, approved_retirements,
+                                time.monotonic() + budget_seconds)
+    except (GitReadError, ValueError, KeyError, TypeError) as exc:
+        return {"error": "CHECK_FAILED", "detail": redact(str(exc))[:300], "findings": [], "withheld": []}
+
+
+MAX_INVENTORY_FEATURES, MAX_ITEMS_PER_FEATURE = 500, 50
+
+
+def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_sha: str,
+                     approved_retirements: dict[str, str], deadline: float) -> dict[str, Any]:
+    manifest_text = git_show(repo_root, base_sha, MANIFEST_PATH)
     if manifest_text is None:
         return {"error": "BASE_MANIFEST_MISSING", "findings": [], "withheld": []}
     manifest = json.loads(manifest_text)
     inventory_path = manifest.get("inventory")
-    base_inv = json.loads(git_show(repo_root, base_ref, inventory_path) or "{}") if inventory_path else {}
+    base_inv = json.loads(git_show(repo_root, base_sha, inventory_path) or "{}") if inventory_path else {}
     if base_inv.get("schema") != INVENTORY_SCHEMA:
         return {"error": "BASE_INVENTORY_MISSING", "findings": [], "withheld": []}
-    head_inv = json.loads(git_show(repo_root, head_ref, inventory_path) or "{}")
+    if len(base_inv.get("features") or {}) > MAX_INVENTORY_FEATURES:
+        return {"error": "INVENTORY_TOO_LARGE", "findings": [], "withheld": []}
+    head_inv = json.loads(git_show(repo_root, head_sha, inventory_path) or "{}")
     head_features = head_inv.get("features") or {}
-    base_spec = parse_feature_matrix(git_show(repo_root, base_ref, manifest["spec"]) or "", manifest["feature_prefix"])
-    head_spec = parse_feature_matrix(git_show(repo_root, head_ref, manifest["spec"]) or "", manifest["feature_prefix"])
-    head_sha = git_rev(repo_root, head_ref) or head_ref
+    base_spec = parse_feature_matrix(git_show(repo_root, base_sha, manifest["spec"]) or "", manifest["feature_prefix"])
+    head_spec = parse_feature_matrix(git_show(repo_root, head_sha, manifest["spec"]) or "", manifest["feature_prefix"])
+    base_ref_label = base_ref
+    base_ref = base_sha
     findings: list[dict[str, Any]] = []
     retired: dict[str, str] = {}
     for fid, feature in sorted((base_inv.get("features") or {}).items()):
+        if time.monotonic() > deadline:
+            return {"error": "CHECK_BUDGET_EXCEEDED", "findings": [], "withheld": []}
         if fid in approved_retirements:
             retired[fid] = approved_retirements[fid]
             continue
@@ -537,7 +633,7 @@ def check_candidate(repo_root: str | Path, base_ref: str, head_ref: str, *,
         def flag(kind: str, item: str, detail: dict[str, Any]) -> None:
             findings.append({"kind": kind, "feature_id": fid, "item": item, "route_to": owner,
                              "detail": {**detail, "expected": redact(str(feature.get("expected") or ""))[:300],
-                                        "base": base_ref, "head": head_sha}})
+                                        "base": base_ref_label, "base_sha": base_sha, "head": head_sha}})
 
         if fid not in head_features:
             flag("INVENTORY_ENTRY_REMOVED", "inventory", {"why": "the candidate dropped this feature's "
@@ -547,10 +643,10 @@ def check_candidate(repo_root: str | Path, base_ref: str, head_ref: str, *,
             if row is None or row.status_text.upper().startswith(("DEPRECATED", "RETIRED", "REMOVED")):
                 flag("FEATURE_REMOVED_UNAPPROVED", "spec", {"base_status": base_spec[fid].status_text,
                                                             "head_status": row.status_text if row else None})
-        for test in feature.get("tests") or []:
+        for test in (feature.get("tests") or [])[:MAX_ITEMS_PER_FEATURE]:
             path, name = test.get("path"), test.get("name")
             item = f"test:{path}::{name}"
-            head_text = git_show(repo_root, head_ref, path)
+            head_text = git_show(repo_root, head_sha, path)
             head_block = _test_block(head_text, name) if head_text and name else None
             if head_block is None:
                 flag("TEST_REMOVED", item, {"test": test})
@@ -561,21 +657,25 @@ def check_candidate(repo_root: str | Path, base_ref: str, head_ref: str, *,
             if len(_ASSERT.findall(head_block)) < len(_ASSERT.findall(base_block)):
                 flag("TEST_WEAKENED", item, {"test": test, "base_assertions": len(_ASSERT.findall(base_block)),
                                              "head_assertions": len(_ASSERT.findall(head_block))})
-        for marker in feature.get("markers") or []:
+        for marker in (feature.get("markers") or [])[:MAX_ITEMS_PER_FEATURE]:
             path, needle = marker.get("path"), marker.get("contains")
             item = f"marker:{path}::{needle}"
-            text = git_show(repo_root, head_ref, path)
+            text = git_show(repo_root, head_sha, path)
             if text is None or not needle or needle not in text:
                 flag("BEHAVIOR_REMOVED", item, {"marker": marker})
-            elif marker.get("disabled_if") and re.search(marker["disabled_if"], text):
-                flag("BEHAVIOR_DISABLED", item, {"marker": marker})
+            elif marker.get("disabled_if"):
+                pattern = str(marker["disabled_if"])
+                if len(pattern) > 200:
+                    raise ValueError(f"disabled_if pattern too long for {fid}")
+                if re.search(pattern, text):
+                    flag("BEHAVIOR_DISABLED", item, {"marker": marker})
         if feature.get("qa_required"):
             qa = (head_inv.get("qa_evidence") or {}).get(fid) or {}
             ref = str(qa.get("ref") or "")
             if not _qa_names_candidate(repo_root, ref, head_sha, inventory_path):
                 flag("MISSING_QA_EVIDENCE", "qa", {"qa_evidence": qa or None,
                                                    "why": "QA evidence must name this exact candidate"})
-    return {"base": base_ref, "head": head_sha, "findings": findings, "retired": retired,
+    return {"base": base_ref_label, "base_sha": base_sha, "head": head_sha, "findings": findings, "retired": retired,
             "withheld": sorted({f["feature_id"] for f in findings}),
             "checked_features": len(base_inv.get("features") or {})}
 
@@ -690,8 +790,31 @@ CREATE TABLE IF NOT EXISTS lease (
 """
 
 
+#: Busy timeout for every store transaction. SpecGuard sits beside ingress
+#: and the supervisor tick, so a locked store costs at most this, then the
+#: caller's fault guard drops the advisory (the timer reconciles later).
+STORE_BUSY_TIMEOUT = 1.5
+
+
+MAX_FINDING_BYTES = 8000
+
+
+def _finding_body(detail: dict[str, Any]) -> str:
+    """Redacted, and always valid JSON: an oversize detail is replaced by a
+    bounded summary instead of being sliced mid-string."""
+    safe = redact_obj(detail)
+    body = json.dumps(safe, sort_keys=True, ensure_ascii=False, default=str)
+    if len(body) <= MAX_FINDING_BYTES:
+        return body
+    small = {k: (v if len(json.dumps(v, ensure_ascii=False, default=str)) <= 400 else "<truncated>")
+             for k, v in safe.items()} if isinstance(safe, dict) else {}
+    body = json.dumps({**small, "truncated": True}, sort_keys=True, ensure_ascii=False, default=str)
+    return body if len(body) <= MAX_FINDING_BYTES else json.dumps({"truncated": True, "keys": sorted(small)[:50]})
+
+
 class StewardStore:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, busy_timeout: float = STORE_BUSY_TIMEOUT) -> None:
+        self.busy_timeout = busy_timeout
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=10)
@@ -706,11 +829,11 @@ class StewardStore:
             pass
 
     @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+    def _tx(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None)
         connection.row_factory = sqlite3.Row
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield connection
             connection.execute("COMMIT")
         except BaseException:
@@ -732,13 +855,13 @@ class StewardStore:
 
     # -- intents -------------------------------------------------------------
     def intent_by_request(self, source: str, request_key: str) -> dict[str, Any] | None:
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             row = c.execute("SELECT i.* FROM intent_requests r JOIN intents i ON i.intent_id = r.intent_id "
                             "WHERE r.source = ? AND r.request_key = ?", (source, request_key)).fetchone()
         return self._intent(row)
 
     def intent_by_task(self, task_ref: str) -> dict[str, Any] | None:
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             row = c.execute("SELECT * FROM intents WHERE task_ref = ? ORDER BY created_at LIMIT 1",
                             (task_ref,)).fetchone()
             if row is None:
@@ -747,12 +870,13 @@ class StewardStore:
         return self._intent(row)
 
     def open_intents(self, repo: str, limit: int = 500) -> list[dict[str, Any]]:
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             rows = c.execute("SELECT * FROM intents WHERE state = 'open' AND repo = ? "
                              "ORDER BY created_at LIMIT ?", (repo, limit)).fetchall()
         return [self._intent(r) for r in rows]
 
-    def insert_intent(self, record: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def insert_intent(self, record: dict[str, Any], criteria: list[str] | None = None
+                      ) -> tuple[dict[str, Any], bool]:
         """Idempotent per (source, request_key): a replay returns the stored
         intent unchanged and records nothing new."""
         with self._tx() as c:
@@ -776,8 +900,24 @@ class StewardStore:
                       (record["intent_id"], record["source"], record["request_key"], record.get("task_ref"),
                        record["created_at"], record["request_preview"], "rcp_" + record["intent_id"][4:],
                        record["request_sha256"]))
+            self._criteria_tx(c, record["intent_id"], 1, criteria or [], "rcp_" + record["intent_id"][4:],
+                              record["created_at"])
             stored = c.execute("SELECT * FROM intents WHERE intent_id = ?", (record["intent_id"],)).fetchone()
         return self._intent(stored), True
+
+    def finish_evaluation(self, intent_id: str, read_version: int, read_criteria: int, **fields: Any) -> bool:
+        """Commit an evaluation only if no amendment/criterion arrived since it
+        read the intent; otherwise leave it pending for the next sweep."""
+        with self._tx() as c:
+            row = c.execute("SELECT version, (SELECT COUNT(*) FROM criteria WHERE intent_id = ?) AS n "
+                            "FROM intents WHERE intent_id = ?", (intent_id, intent_id)).fetchone()
+            if row is None or row["version"] != read_version or row["n"] != read_criteria:
+                return False
+            sets = ", ".join(f"{k} = ?" for k in fields)
+            values = [json.dumps(v, sort_keys=True, ensure_ascii=False, default=str)
+                      if k in ("evidence", "overlaps", "feature_ids", "impact") else v for k, v in fields.items()]
+            c.execute(f"UPDATE intents SET {sets} WHERE intent_id = ?", (*values, intent_id))
+        return True
 
     def update_intent(self, intent_id: str, **fields: Any) -> None:
         if not fields:
@@ -791,42 +931,54 @@ class StewardStore:
                       (*fields.values(), intent_id))
 
     def add_receipt(self, intent_id: str, *, source: str, request_key: str, task_ref: str | None,
-                    preview: str, sha: str, kind: str, now: float) -> tuple[str | None, int]:
+                    preview: str, sha: str, kind: str, now: float,
+                    criteria: list[str] | None = None) -> tuple[str | None, int, list[str]]:
         """Record one more request against an intent and bump its version.
         Idempotent per (source, request_key): (None, version) on replay."""
         with self._tx() as c:
             row = c.execute("SELECT receipt_id, version FROM intent_requests WHERE source = ? AND "
                             "request_key = ?", (source, request_key)).fetchone()
             if row is not None:
-                return None, row["version"]
+                return None, row["version"], []
             version = c.execute("SELECT version FROM intents WHERE intent_id = ?", (intent_id,)).fetchone()[0] + 1
             receipt = "rcp_" + uuid.uuid4().hex[:12]
             c.execute("UPDATE intents SET version = ?, updated_at = ? WHERE intent_id = ?", (version, now, intent_id))
             c.execute("INSERT INTO intent_requests (intent_id, source, request_key, task_ref, received_at, "
                       "request_preview, receipt_id, version, kind, request_sha256) VALUES (?,?,?,?,?,?,?,?,?,?)",
                       (intent_id, source, request_key, task_ref, now, preview, receipt, version, kind, sha))
-        return receipt, version
+            added = self._criteria_tx(c, intent_id, version, criteria or [], receipt, now)
+        return receipt, version, added
 
     def add_criteria(self, intent_id: str, version: int, items: list[str], receipt_id: str,
                      now: float) -> list[str]:
         """Distinct criteria only (by normalised wording); returns new IDs."""
-        added: list[str] = []
         with self._tx() as c:
-            count = c.execute("SELECT COUNT(*) FROM criteria WHERE intent_id = ?", (intent_id,)).fetchone()[0]
-            for text in items:
-                sha = criterion_sha(text)
-                if c.execute("SELECT 1 FROM criteria WHERE intent_id = ? AND sha = ?", (intent_id, sha)).fetchone():
-                    continue
-                count += 1
-                cid = f"{intent_id}.ac{count}"
-                c.execute("INSERT INTO criteria (criterion_id, intent_id, version, sha, text, receipt_id, "
-                          "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (cid, intent_id, version, sha, text,
-                                                                       receipt_id, now))
-                added.append(cid)
+            return self._criteria_tx(c, intent_id, version, items, receipt_id, now)
+
+    @staticmethod
+    def _criteria_tx(c: sqlite3.Connection, intent_id: str, version: int, items: list[str], receipt_id: str,
+                     now: float) -> list[str]:
+        added: list[str] = []
+        count = c.execute("SELECT COUNT(*) FROM criteria WHERE intent_id = ?", (intent_id,)).fetchone()[0]
+        for text in items:
+            sha = criterion_sha(text)
+            if c.execute("SELECT 1 FROM criteria WHERE intent_id = ? AND sha = ?", (intent_id, sha)).fetchone():
+                continue
+            count += 1
+            cid = f"{intent_id}.ac{count}"
+            c.execute("INSERT INTO criteria (criterion_id, intent_id, version, sha, text, receipt_id, "
+                      "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (cid, intent_id, version, sha, text,
+                                                                   receipt_id, now))
+            added.append(cid)
+        if added:
+            # New criteria always re-open evaluation, in the same transaction
+            # (an evaluation that read the old set cannot close it: see
+            # finish_evaluation's version check).
+            c.execute("UPDATE intents SET evaluated_at = NULL, eval_attempts = 0 WHERE intent_id = ?", (intent_id,))
         return added
 
     def criteria_of(self, intent_id: str, *, active_only: bool = True) -> list[dict[str, Any]]:
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             rows = c.execute("SELECT * FROM criteria WHERE intent_id = ?" +
                              (" AND state = 'active'" if active_only else "") + " ORDER BY created_at, "
                              "criterion_id", (intent_id,)).fetchall()
@@ -841,18 +993,22 @@ class StewardStore:
         return cur.rowcount == 1
 
     def accept_release(self, repo: str, ref: str, by: str, now: float) -> None:
+        """Stores an immutable commit SHA: a branch name would move and make
+        later candidates compare against themselves."""
+        if not re.fullmatch(r"[0-9a-f]{40}", ref or ""):
+            raise ValueError("accept_release needs a resolved 40-hex commit sha")
         with self._tx() as c:
             c.execute("INSERT OR IGNORE INTO releases (repo, ref, accepted_at, accepted_by) VALUES (?, ?, ?, ?)",
                       (repo, ref, now, by))
 
     def last_release(self, repo: str) -> str | None:
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             row = c.execute("SELECT ref FROM releases WHERE repo = ? ORDER BY accepted_at DESC LIMIT 1",
                             (repo,)).fetchone()
         return row["ref"] if row else None
 
     def requests_of(self, intent_id: str) -> list[dict[str, Any]]:
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             rows = c.execute("SELECT * FROM intent_requests WHERE intent_id = ? ORDER BY received_at",
                              (intent_id,)).fetchall()
         return [dict(r) for r in rows]
@@ -863,10 +1019,16 @@ class StewardStore:
                        now: float) -> bool:
         """One row per finding_key forever; returns True only when new."""
         action = "ask_owner" if kind in OWNER_KINDS else ("ask_muse" if kind in ASK_KINDS else "none")
-        body = json.dumps(detail, sort_keys=True, ensure_ascii=False, default=str)[:8000]
+        body = _finding_body(detail)
         with self._tx() as c:
             row = c.execute("SELECT state FROM findings WHERE finding_key = ?", (key,)).fetchone()
             if row is not None:
+                if row["state"] == "resolved":
+                    # Detected again after it was resolved: a recurring
+                    # regression is open again (and routed again).
+                    c.execute("UPDATE findings SET updated_at = ?, detail = ?, state = 'proposed', "
+                              "dispatched_ref = NULL WHERE finding_key = ?", (now, body, key))
+                    return True
                 c.execute("UPDATE findings SET updated_at = ?, detail = ? WHERE finding_key = ?", (now, body, key))
                 return False
             c.execute("INSERT INTO findings (finding_key, created_at, updated_at, kind, severity, action, "
@@ -901,27 +1063,40 @@ class StewardStore:
         query = "SELECT * FROM findings" + (" WHERE " + " AND ".join(clauses) if clauses else "")
         query += " ORDER BY created_at LIMIT ?"
         params.append(limit)
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             rows = c.execute(query, params).fetchall()
         return [{**dict(r), "detail": json.loads(r["detail"])} for r in rows]
 
     # -- cursors, runs, lease -------------------------------------------------
     def cursor(self, name: str) -> dict[str, Any]:
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             row = c.execute("SELECT position FROM cursors WHERE name = ?", (name,)).fetchone()
         return json.loads(row["position"]) if row else {}
 
-    def set_cursor(self, name: str, position: dict[str, Any]) -> None:
+    def set_cursor(self, name: str, position: dict[str, Any], *, lease: tuple[str, str] | None = None) -> bool:
+        """With `lease=(name, holder)` the write happens only while that
+        holder still owns the lease (a stale run never overwrites progress)."""
         with self._tx() as c:
+            if lease is not None:
+                row = c.execute("SELECT holder, expires_at FROM lease WHERE name = ?", (lease[0],)).fetchone()
+                if row is None or row["holder"] != lease[1] or row["expires_at"] <= time.time():
+                    return False
             c.execute("INSERT INTO cursors (name, position, updated_at) VALUES (?, ?, ?) "
                       "ON CONFLICT(name) DO UPDATE SET position = excluded.position, "
                       "updated_at = excluded.updated_at", (name, json.dumps(position), time.time()))
+        return True
+
+    def renew_lease(self, name: str, holder: str, ttl: float, now: float) -> bool:
+        with self._tx() as c:
+            cur = c.execute("UPDATE lease SET expires_at = ? WHERE name = ? AND holder = ? AND expires_at > ?",
+                            (now + ttl, name, holder, now))
+        return cur.rowcount == 1
 
     def acquire_lease(self, name: str, holder: str, ttl: float, now: float) -> bool:
         with self._tx() as c:
             row = c.execute("SELECT holder, expires_at FROM lease WHERE name = ?", (name,)).fetchone()
-            if row is not None and row["holder"] != holder and row["expires_at"] > now:
-                return False
+            if row is not None and row["expires_at"] > now:
+                return False            # held -- by anyone, including this holder (no re-entry)
             c.execute("INSERT INTO lease (name, holder, expires_at) VALUES (?, ?, ?) ON CONFLICT(name) "
                       "DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at",
                       (name, holder, now + ttl))
@@ -940,7 +1115,7 @@ class StewardStore:
                       "ORDER BY started_at DESC LIMIT 500)")
 
     def last_runs(self, limit: int = 10) -> list[dict[str, Any]]:
-        with self._tx() as c:
+        with self._tx(write=False) as c:
             rows = c.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
@@ -1000,6 +1175,10 @@ class SpecSteward:
         self._specs: dict[str, tuple[float, RepoSpec | None, str | None]] = {}
         self.clock = clock
         self.holder = uuid.uuid4().hex
+        import queue as _queue
+        self._settle_queue: Any = _queue.Queue(maxsize=256)
+        self._worker_lock = threading.Lock()
+        self._worker: threading.Thread | None = None
 
     # -- spec access (cached per cycle, bounded) ------------------------------
     def spec(self, repo: str) -> RepoSpec | None:
@@ -1037,25 +1216,32 @@ class SpecSteward:
             return self._intake(source=source, request_key=request_key, task_ref=task_ref, target=target,
                                 text=text, title=title, metadata=metadata or {}, started_at=started_at)
         except Exception as exc:  # noqa: BLE001 -- advisory path must not break delegation
-            _log.exception("spec steward intake failed")
+            _log.exception("SpecGuard intake failed")
             return {"recorded": False, "error": type(exc).__name__}
 
     def _intake(self, *, source, request_key, task_ref, target, text, title, metadata, started_at):
         now = self.clock()
         trace = metadata.get("trace") if isinstance(metadata.get("trace"), dict) else metadata
+        # Acceptance given beside the trace (e.g. Muse's own column) counts too.
+        acceptance = _merge_acceptance(trace.get("acceptance"), metadata.get("acceptance")
+                                       if trace is not metadata else None)
         full = "\n".join(part for part in (title, text) if part)
         key = request_key or (f"task:{task_ref}" if task_ref else
                               "sha:" + hashlib.sha256(full.encode()).hexdigest()[:32])
         if trace.get("amends"):
             return self.on_amendment(source=source, request_key=key, amends=str(trace["amends"]),
-                                     text=full, task_ref=task_ref, acceptance=trace.get("acceptance"))
+                                     text=full, task_ref=task_ref, acceptance=acceptance)
         repo = self._repo_for(target, trace.get("repo"))
         declared = trace.get("feature") or trace.get("features") or []
         declared = [declared] if isinstance(declared, str) else list(declared or [])
         feature_ids = [f for f in declared if isinstance(f, str) and FEATURE_ID.fullmatch(f)]
-        for fid in extract_feature_ids(title, text):
-            if fid not in feature_ids:
-                feature_ids.append(fid)
+        retire = str(trace.get("change_kind") or "").lower() == "retire"
+        if not retire:
+            # A retirement covers ONLY the features it declares: an ID merely
+            # mentioned in its prose ("keep ABC-F002") is never retired.
+            for fid in extract_feature_ids(title, text):
+                if fid not in feature_ids:
+                    feature_ids.append(fid)
         behavior = str(trace.get("intended_behavior") or title or (text or "")[:MAX_BEHAVIOR])
         behavior = redact(behavior)[:MAX_BEHAVIOR]
         safe_text = redact((text or "")[:2000])
@@ -1063,12 +1249,13 @@ class SpecSteward:
         exempt = str(trace.get("docs_exempt") or "").lower()
         change_kind = exempt if exempt in {"refactor", "chore", "read_only"} else \
             str(trace.get("change_kind") or ("unknown" if not feature_ids else "behavior"))
-        approvals = [str(a)[:80] for a in (trace.get("approvals") or []) if a][:10]
+        approvals = approval_refs(trace.get("approvals"))
         record = {
             "intent_id": "int_" + uuid.uuid4().hex[:16], "created_at": now, "updated_at": now,
             "source": str(source or UNKNOWN)[:40], "request_key": str(key)[:200],
-            "task_ref": task_ref, "parent_ref": str(trace.get("parent") or UNKNOWN)[:120],
-            "owner": str(trace.get("owner") or target or UNKNOWN)[:160], "target": target or UNKNOWN,
+            "task_ref": task_ref, "parent_ref": redact(str(trace.get("parent") or UNKNOWN))[:120],
+            "owner": redact(str(trace.get("owner") or target or UNKNOWN))[:160],
+            "target": redact(target or UNKNOWN)[:160],
             "repo": repo, "feature_ids": feature_ids, "intended_behavior": behavior,
             "impact": impact, "tokens": intent_tokens(behavior + " " + safe_text),
             "change_kind": change_kind[:40], "approvals": approvals,
@@ -1077,7 +1264,13 @@ class SpecSteward:
             "request_preview": redact(full)[:MAX_PREVIEW], "state": "open",
             "started_at": started_at or now,
         }
-        stored, created = self.store.insert_intent(record)
+        criteria = extract_criteria(full, acceptance)
+        parent = self._parent_intent(record["parent_ref"])
+        if parent is not None:
+            # Muse / agent handoff: the child carries every active criterion of
+            # its parent, so a split never drops one silently.
+            criteria += [c["text"] for c in self.store.criteria_of(parent["intent_id"])]
+        stored, created = self.store.insert_intent(record, criteria)
         advisory: dict[str, Any] = {"recorded": True, "intent_id": stored["intent_id"],
                                     "replayed": not created, "repo": stored["repo"],
                                     "feature_ids": stored["feature_ids"],
@@ -1085,14 +1278,7 @@ class SpecSteward:
                                     "unknown": sorted(k for k, v in stored["impact"].items() if v == UNKNOWN)}
         if not created:
             return advisory
-        receipt = "rcp_" + stored["intent_id"][4:]
-        criteria = extract_criteria(text if not title else f"{title}\n{text or ''}", trace.get("acceptance"))
-        parent = self._parent_intent(stored["parent_ref"])
-        if parent is not None and not trace.get("acceptance"):
-            # Muse / agent handoff: the child carries every active criterion of
-            # its parent, so a split never drops one silently.
-            criteria += [c["text"] for c in self.store.criteria_of(parent["intent_id"])]
-        advisory["criteria"] = self.store.add_criteria(stored["intent_id"], 1, criteria, receipt, now)
+        advisory["criteria"] = [c["criterion_id"] for c in self.store.criteria_of(stored["intent_id"])]
         duplicate_of, overlaps = None, []
         for other in self.store.open_intents(repo):
             if other["intent_id"] == stored["intent_id"]:
@@ -1109,7 +1295,7 @@ class SpecSteward:
             # an amendment of the root (its own receipt, a new version).
             merged = self.on_amendment(source=f"{stored['source']}#dup", request_key=stored["request_key"],
                                        amends=root, text=full, task_ref=task_ref,
-                                       acceptance=trace.get("acceptance"), kind="duplicate")
+                                       acceptance=acceptance, kind="duplicate")
             advisory.update(duplicate_of=root, attach_to=duplicate_of.get("task_ref"),
                             root_version=merged.get("version"), criteria_added_to_root=merged.get("criteria"),
                             advice="same intent as an active task: attach to it; do not start a second writer")
@@ -1170,23 +1356,23 @@ class SpecSteward:
         now = self.clock()
         preview, sha = redact(text or "")[:MAX_PREVIEW], hashlib.sha256((text or "").encode()).hexdigest()
         intent = self._resolve(amends)
+        criteria = extract_criteria(text, acceptance)
         if intent is None:
             self.store.upsert_finding(
                 f"ORPHAN_REQUEST:{source}:{request_key}", "ORPHAN_REQUEST", intent_id=None, task_ref=task_ref,
                 feature_id=None, repo=None, detail={"amends": amends[:120], "request_preview": preview,
                                                     "request_sha256": sha, "source": source,
+                                                    "criteria": criteria,
                                                     "why": "follow-up for an intent that is not recorded; "
                                                            "kept here until it is attached"}, now=now)
             return {"recorded": False, "orphan": True, "amends": amends}
-        receipt, version = self.store.add_receipt(intent["intent_id"], source=source, request_key=request_key,
-                                                  task_ref=task_ref, preview=preview, sha=sha, kind=kind, now=now)
+        # Receipt, version and criteria commit together; new criteria re-open
+        # evaluation in the same transaction.
+        receipt, version, added = self.store.add_receipt(
+            intent["intent_id"], source=source, request_key=request_key, task_ref=task_ref, preview=preview,
+            sha=sha, kind=kind, now=now, criteria=criteria)
         if receipt is None:
             return {"recorded": True, "replayed": True, "intent_id": intent["intent_id"], "version": version}
-        added = self.store.add_criteria(intent["intent_id"], version, extract_criteria(text, acceptance),
-                                        receipt, now)
-        if added and intent["evaluated_at"] is not None:
-            # New criteria after an evaluation: re-check, never assume covered.
-            self.store.update_intent(intent["intent_id"], evaluated_at=None, eval_attempts=0)
         return {"recorded": True, "intent_id": intent["intent_id"], "version": version, "receipt": receipt,
                 "criteria": added, "kind": kind}
 
@@ -1194,20 +1380,54 @@ class SpecSteward:
         self.store.update_intent(intent_id, task_ref=task_ref)
 
     # -- 2. completion (event-driven hook + reconciliation) ----------------------
+    def settle_async(self, task_ref: str, *, outcome: str, completed_at: float | None,
+                     reason: str | None = None) -> bool:
+        """Event hook for the supervisor tick: O(1), never blocks. Evidence
+        is fetched on one background worker; a full queue (or a crash) is
+        covered by the timer scan, which re-reads the durable task row."""
+        try:
+            self._settle_queue.put_nowait((task_ref, outcome, completed_at, reason))
+        except Exception:  # noqa: BLE001 -- queue.Full: the timer reconciles it
+            return False
+        with self._worker_lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._settle_worker, name="specguard-settle", daemon=True)
+                self._worker.start()
+        return True
+
+    def _settle_worker(self) -> None:
+        import queue as _queue
+        while True:
+            try:
+                task_ref, outcome, completed_at, reason = self._settle_queue.get(timeout=30)
+            except _queue.Empty:
+                return
+            self.on_task_settled(task_ref, outcome=outcome, completed_at=completed_at, reason=reason)
+
     def on_task_settled(self, task_ref: str, *, outcome: str, completed_at: float | None,
                         reason: str | None = None) -> dict[str, Any] | None:
+        """Returns None when nothing is traced, {'failed': True} when the
+        settlement could not be recorded (the scanner must not advance)."""
         try:
             intent = self.store.intent_by_task(task_ref)
             if intent is None:
                 return None
+            safe_reason = redact(reason or "")[:2000]
             if intent["completed_at"] is None:
                 self.store.update_intent(intent["intent_id"], completed_at=completed_at or self.clock(),
-                                         outcome=outcome, evidence={**intent["evidence"],
-                                                                     "reason": redact(reason or "")[:400]})
+                                         outcome=outcome, evidence={**intent["evidence"], "reason": safe_reason})
+            elif task_ref != intent["task_ref"]:
+                # A later task that amended this intent settled: its report is
+                # extra evidence (e.g. citing the new criteria), never dropped.
+                reasons = dict(intent["evidence"].get("amendment_reasons") or {})
+                if reasons.get(task_ref) != safe_reason:
+                    reasons[task_ref] = safe_reason
+                    self.store.update_intent(intent["intent_id"], evaluated_at=None, eval_attempts=0,
+                                             evidence={**intent["evidence"], "amendment_reasons": reasons})
             return self.evaluate(intent["intent_id"])
-        except Exception:  # noqa: BLE001 -- never breaks the supervisor tick
-            _log.exception("spec steward completion hook failed")
-            return None
+        except Exception:  # noqa: BLE001 -- never breaks the caller
+            _log.exception("SpecGuard completion hook failed")
+            return {"failed": True}
 
     def evaluate(self, intent_id: str) -> dict[str, Any]:
         """Compare declared intent with actual evidence; record findings.
@@ -1227,7 +1447,10 @@ class SpecSteward:
                 new.append(key)
         outcome = (intent["outcome"] or "").upper()
         exempt = intent["change_kind"] in {"refactor", "chore", "read_only"}
-        reason = (intent["evidence"] or {}).get("reason") or ""
+        reason = "\n".join([(intent["evidence"] or {}).get("reason") or "",
+                            *((intent["evidence"] or {}).get("amendment_reasons") or {}).values()])
+        read_version = intent["version"]
+        read_criteria = len(self.store.criteria_of(intent_id))
         refs = extract_pr_refs(reason + " " + json.dumps(intent["evidence"].get("prs", [])), intent["repo"])
         prs: list[dict[str, Any]] = []
         unavailable = False
@@ -1259,10 +1482,10 @@ class SpecSteward:
                                                         "behavior change; nothing is promoted"})
             for pr in prs:
                 if pr.get("state") == "closed" and not pr.get("merged"):
-                    finding("FALSE_DONE_RISK", {"pr": pr, "why": "task DONE but its PR was closed "
+                    finding("FALSE_DONE_RISK", {"pr": _pr_ref(pr), "why": "task DONE but its PR was closed "
                                                                  "without merging"}, suffix=str(pr["number"]))
                 elif not pr.get("merged"):
-                    finding("PR_NOT_MERGED", {"pr": pr}, suffix=str(pr["number"]))
+                    finding("PR_NOT_MERGED", {"pr": _pr_ref(pr)}, suffix=str(pr["number"]))
                 ci = None
                 if self.ci_resolver is not None and (pr.get("merge_sha") or pr.get("head_sha")):
                     try:
@@ -1271,7 +1494,7 @@ class SpecSteward:
                         ci = None
                 pr["ci"] = ci or UNKNOWN
                 if ci == "FAILED":
-                    finding("CI_FAILED", {"pr": pr}, suffix=str(pr["number"]))
+                    finding("CI_FAILED", {"pr": _pr_ref(pr)}, suffix=str(pr["number"]))
             if changed:
                 actual = classify_diff(changed, actual_impact(changed, spec.module_paths if spec else {},
                                                               spec.manifest if spec else {}))
@@ -1328,9 +1551,12 @@ class SpecSteward:
                         finding("CONFLICTING_SPEC", {"feature": fid, "spec_status": feature.status_text,
                                                      "why": "changes approved behavior without an approval ref; "
                                                             "owner decision"}, feature=fid, suffix=fid)
-        self.store.update_intent(intent["intent_id"], evidence=evidence, evaluated_at=now,
-                                 eval_attempts=intent["eval_attempts"] + 1,
-                                 state="closed" if intent["state"] == "open" else intent["state"])
+        if not self.store.finish_evaluation(intent["intent_id"], read_version, read_criteria,
+                                            evidence=redact_obj(evidence), evaluated_at=now,
+                                            eval_attempts=intent["eval_attempts"] + 1, updated_at=time.time(),
+                                            state="closed" if intent["state"] == "open" else intent["state"]):
+            # An amendment landed while this ran: stay pending, re-run next sweep.
+            return {"evaluated": False, "superseded": True, "new_findings": new}
         return {"evaluated": True, "new_findings": new}
 
     def _criteria_coverage(self, intent: dict[str, Any], corpus: str, prs: list[dict[str, Any]],
@@ -1344,7 +1570,9 @@ class SpecSteward:
         uncovered = []
         for crit in self.store.criteria_of(intent["intent_id"]):
             key = f"CRITERION_UNCOVERED:{intent['intent_id']}:{crit['criterion_id']}"
-            if crit["criterion_id"] in corpus or f"ac:{crit['sha'][:8]}" in corpus:
+            # Exact citation: `int_x.ac1` must not be satisfied by `int_x.ac10`.
+            if re.search(re.escape(crit["criterion_id"]) + r"(?![0-9])", corpus) or \
+                    re.search(r"\bac:" + crit["sha"][:8] + r"(?![0-9a-f])", corpus):
                 self.store.resolve_finding(key, now)
                 continue
             uncovered.append(crit)
@@ -1370,7 +1598,8 @@ class SpecSteward:
         return [r["finding_key"] for r in rows]
 
     # -- 3. reconciliation (timer fallback) -------------------------------------
-    def _scan(self, source: str, db: Path | None, budget_end: float, limit: int) -> tuple[int, int]:
+    def _scan(self, source: str, db: Path | None, budget_end: float, limit: int,
+              lease_holder: str | None = None) -> tuple[int, int]:
         """Incremental: rows changed since the persisted cursor, oldest first."""
         if db is None or not db.exists():
             return 0, 0
@@ -1402,12 +1631,16 @@ class SpecSteward:
             intent = self.store.intent_by_task(ref)
             if intent is None and source == "muse" and (created >= self.config.trace_since or not created):
                 # Muse ingress fallback: the row itself carries the request.
+                meta = _safe_json(item.get("context"))
+                meta["acceptance"] = _merge_acceptance(_safe_json_list(item.get("acceptance")))
                 advisory = self.on_intake(source=f"{item.get('source') or UNKNOWN}->muse",
                                           request_key=f"muse:{ref}", task_ref=ref,
                                           target=f"muse/{ref}", text=item.get("prompt"),
-                                          title=item.get("title"), metadata=_safe_json(item.get("context")),
+                                          title=item.get("title"), metadata=meta,
                                           started_at=created or None)
-                intent = self.store.intent_by_task(ref) if advisory.get("recorded") else None
+                if not advisory.get("recorded"):
+                    break       # intake failed: stop here, the cursor stays before this row
+                intent = self.store.intent_by_task(ref)
             if terminal:
                 if intent is None:
                     if created and created < self.config.trace_since:
@@ -1423,22 +1656,30 @@ class SpecSteward:
                     result = self.on_task_settled(ref, outcome=str(outcome),
                                                   completed_at=item.get(done_col) if done_col else None,
                                                   reason=item.get("reason") or item.get("result_md"))
+                    if (result or {}).get("failed"):
+                        break   # not recorded: retry this row next cycle
                     found += len((result or {}).get("new_findings") or [])
             scanned += 1
-            self.store.set_cursor(f"scan:{source}", {"ts": float(item["updated_at"] or 0), "id": ref})
+            if not self.store.set_cursor(f"scan:{source}", {"ts": float(item["updated_at"] or 0), "id": ref},
+                                         lease=("reconcile", lease_holder) if lease_holder else None):
+                break           # lost the lease: a newer run owns progress
         return scanned, found
 
     def run_cycle(self, *, kind: str = "cycle") -> dict[str, Any]:
         now = self.clock()
         run = {"run_id": "run_" + uuid.uuid4().hex[:12], "kind": kind, "started_at": now,
                "finished_at": None, "status": "running", "scanned": 0, "findings_new": 0, "error": None}
-        if not self.store.acquire_lease("reconcile", self.holder, self.config.budget_seconds * 3 + 60, now):
+        holder = f"{self.holder}:{run['run_id']}"    # per run: no re-entry, even in-process
+        # TTL covers the budget plus the slowest single evidence call; the
+        # scan renews it per batch and every cursor write checks ownership.
+        if not self.store.acquire_lease("reconcile", holder, self.config.budget_seconds * 3 + 120, now):
             return {**run, "status": "skipped_overlap"}
         try:
             budget_end = now + self.config.budget_seconds
             limit = self.config.daily_batch_limit if kind == "daily" else self.config.batch_limit
             for source, db in (("direct", self.direct_db), ("muse", self.muse_db)):
-                scanned, found = self._scan(source, db, budget_end, limit)
+                scanned, found = self._scan(source, db, budget_end, limit, lease_holder=holder)
+                self.store.renew_lease("reconcile", holder, self.config.budget_seconds * 3 + 120, self.clock())
                 run["scanned"] += scanned
                 run["findings_new"] += found
             retried = self._retry_pending(budget_end, limit)
@@ -1453,7 +1694,7 @@ class SpecSteward:
         finally:
             run["finished_at"] = self.clock()
             self.store.record_run(run)
-            self.store.release_lease("reconcile", self.holder)
+            self.store.release_lease("reconcile", holder)
         return run
 
     def _retry_pending(self, budget_end: float, limit: int) -> int:
@@ -1487,6 +1728,8 @@ class SpecSteward:
                 found += 1
         found += self._orphan_audit(budget_end, limit, now)
         for repo in self.config.repos:
+            if self.clock() > budget_end:
+                break
             spec = self.spec(repo)
             if spec is None:
                 error = (self._specs.get(repo) or (0, None, "not loaded"))[2]
@@ -1519,13 +1762,19 @@ class SpecSteward:
         never dropped -- survives restart/compact/handoff because it reads
         only the durable stores."""
         found = 0
-        with self.store._tx() as c:  # noqa: SLF001
-            rows = c.execute("SELECT intent_id, task_ref, repo, owner, request_preview FROM intents WHERE "
-                             "state IN ('open', 'duplicate') AND created_at < ? ORDER BY created_at LIMIT ?",
-                             (now - 3600, limit)).fetchall()
+        position = self.store.cursor("audit:orphans")
+        after_ts, after_id = float(position.get("ts", 0.0)), str(position.get("id", ""))
+        query = ("SELECT intent_id, task_ref, repo, owner, request_preview, created_at FROM intents WHERE "
+                 "state IN ('open', 'duplicate') AND created_at < ? AND (created_at > ? OR (created_at = ? "
+                 "AND intent_id > ?)) ORDER BY created_at, intent_id LIMIT ?")
+        with self.store._tx(write=False) as c:  # noqa: SLF001
+            rows = c.execute(query, (now - 3600, after_ts, after_ts, after_id, limit)).fetchall()
+        if not rows and position:
+            self.store.set_cursor("audit:orphans", {})       # wrapped: next audit starts over
         for row in rows:
             if self.clock() > budget_end:
                 break
+            self.store.set_cursor("audit:orphans", {"ts": row["created_at"], "id": row["intent_id"]})
             exists = self._task_exists(row["task_ref"]) if row["task_ref"] else False
             key = f"ORPHAN_REQUEST:intent:{row['intent_id']}"
             if exists is False:
@@ -1564,11 +1813,15 @@ class SpecSteward:
         """propose mode only: one Muse task per real gap, idempotent."""
         if self.muse_submit is None:
             return 0
+        attempts = 0
         sent = 0
         for item in self.store.findings(state="proposed", limit=500):
-            if sent >= limit or item["action"] != "ask_muse":
+            if attempts >= limit:
+                break
+            if item["action"] != "ask_muse":
                 continue
-            prompt = (f"Spec steward finding {item['kind']} ({item['severity']}) for "
+            attempts += 1       # failures count too: at most `limit` submissions per cycle
+            prompt = (f"SpecGuard finding {item['kind']} ({item['severity']}) for "
                       f"{item['repo'] or UNKNOWN} task {item['task_ref'] or UNKNOWN}. Verify against the "
                       f"evidence and, only if confirmed, update the repo's existing spec/changelog/test entry "
                       f"through the normal docs PR path. Detail: "
@@ -1594,11 +1847,19 @@ class SpecSteward:
             rows = c.execute("SELECT feature_ids, approvals, intent_id FROM intents WHERE repo = ? AND "
                              "change_kind = 'retire'", (repo,)).fetchall()
         for row in rows:
-            approvals = json.loads(row["approvals"])
+            approvals = approval_refs(json.loads(row["approvals"]))
             if approvals:
                 for fid in json.loads(row["feature_ids"]):
                     out[fid] = f"{row['intent_id']}:{approvals[0]}"
         return out
+
+    def accept_release(self, repo: str, ref: str, by: str) -> str:
+        root = self.config.repos.get(repo)
+        sha = git_rev(root, ref) if root else None
+        if sha is None:
+            raise ValueError(f"cannot resolve {ref!r} in the configured checkout of {repo}")
+        self.store.accept_release(repo, sha, by, self.clock())
+        return sha
 
     def check_release(self, repo: str, head_ref: str, base_ref: str | None = None) -> dict[str, Any]:
         root = self.config.repos.get(repo)
@@ -1661,6 +1922,24 @@ class SpecSteward:
                              and f["state"] == "proposed"],
                 "ask_owner": [f["finding_key"] for f in findings if f["action"] == "ask_owner"
                               and f["state"] == "proposed"]}
+
+
+def _pr_ref(pr: dict[str, Any]) -> dict[str, Any]:
+    """What a finding may keep about a PR: identity and state, never its
+    body or file list."""
+    return {k: pr.get(k) for k in ("repo", "number", "state", "merged", "head_sha", "merge_sha", "ci")}
+
+
+def _safe_json_list(value: Any) -> list[Any] | None:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return [value]
+        return parsed if isinstance(parsed, list) else [value]
+    return None
 
 
 def _safe_json(value: Any) -> dict:

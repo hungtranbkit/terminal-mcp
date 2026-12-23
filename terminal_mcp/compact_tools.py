@@ -1742,7 +1742,8 @@ class CompactTerminalTools:
                 self._steward_intake(
                     result, source="mcp:supervise", request_key=idempotency_key,
                     task_ref=result.get("task_id") or (result.get("task") or {}).get("task_id"),
-                    target=target.strip(), text=text or (steps[0] if steps else None), title=title,
+                    target=target.strip(),
+                    text="\n".join(str(part) for part in [text, *(steps or [])] if part) or None, title=title,
                     metadata=metadata, trace=args.get("trace"))
         elif action == "supervise_status":
             # Reads the durable task store: any client (a new ChatGPT chat, a
