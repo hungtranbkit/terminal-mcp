@@ -1753,3 +1753,74 @@ def test_r5_redaction_stays_linear_on_long_words():
     start = time.monotonic()
     S.redact("a" * 200_000 + " passwordish" + "b" * 100_000)
     assert time.monotonic() - start < 2
+
+
+# =============================================================================
+# Independent review round 6 (Codex) regressions
+# =============================================================================
+
+def test_r6_long_prefixed_token_keys_are_redacted():
+    assert "hunter22" not in S.redact('{"production_service_account_token":"hunter22"}')
+
+
+def test_r6_an_empty_args_acceptance_never_drops_metadata_acceptance(world):
+    from tests.test_issue118_durable_start import build
+    tools, controller, _ = build(world["tmp"] / "ingress-acc2")
+    controller.statuses["codex"] = [{"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "macbook"}]
+    controller.tails["codex"] = "› "
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True,
+                              "agent_type": "codex", "enter_count": 1, "submission_id": "sub-1"}
+    tools.spec_steward = world["steward"]
+    out = tools.turn(action="supervise", target="codex", text="Fix WGT-F003", idempotency_key="acc2",
+                     metadata={"trace": {"acceptance": ["Preserve albums"]}},
+                     args={"trace": {"repo": REPO, "acceptance": []}})
+    texts = [c["text"] for c in world["steward"].store.criteria_of(out["steward"]["intent_id"])]
+    assert texts == ["Preserve albums"]
+
+
+def test_r6_bracket_prefixed_criteria_are_plain_text(world):
+    assert S._merge_acceptance(["[UI] Preserve albums"]) == ["[UI] Preserve albums"]
+    assert S._merge_acceptance("[UI] Preserve albums") == ["[UI] Preserve albums"]
+    out = world["steward"].on_intake(source="chatgpt", request_key="br", task_ref="dt_br", target="hp/x",
+                                     text="Fix WGT-F003", title=None,
+                                     metadata={"trace": {"repo": REPO, "acceptance": ["[UI] Preserve albums"]}})
+    assert out["recorded"] is True
+
+
+def test_r6_a_failing_sweep_row_cannot_starve_an_older_one(world, monkeypatch):
+    steward = world["steward"]
+    steward.config.daily_batch_limit = 1
+    base = time.time() - 14 * 3600
+    seeds = [add_direct(world, f"s{n}", f"seed {n}") for n in range(6)]
+    connection = sqlite3.connect(world["direct"].path)
+    for n, ref in enumerate(seeds):
+        connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?", (base + n * 3600, ref))
+    connection.commit()
+    steward.run_cycle()
+    older = add_direct(world, "older", "older late")
+    newer = add_direct(world, "newer", "newer late, always fails")
+    connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?", (base + 3600 + 1, older))
+    connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?", (base + 2 * 3600 + 1, newer))
+    connection.commit()
+    connection.close()
+    real = steward._process_row
+
+    def flaky(source, item, id_col, holder):
+        if item[id_col] == newer:
+            raise RuntimeError("bad row")
+        return real(source, item, id_col, holder)
+    monkeypatch.setattr(steward, "_process_row", flaky)
+    for _ in range(6):
+        steward.run_cycle(kind="daily")
+    untraced = {f["task_ref"] for f in steward.store.findings(limit=1000) if f["kind"] == "UNTRACED_TASK"}
+    assert older in untraced
+    assert "INTAKE_FAILED" in kinds(steward)
+
+
+def test_r6_feature_matrix_parsing_is_linear():
+    line = "| AB-F001" + " " * 50_000 + "x"
+    start = time.monotonic()
+    S.parse_feature_matrix(line + "\n" + "AB-F002" + " " * 50_000 + "|" + " " * 50_000 + "y\n", "AB-F")
+    assert time.monotonic() - start < 1
+    got = S.parse_feature_matrix("| AB-F001 Title | Notes | VERIFIED |\n| AB-F0012 x | y |\n", "AB-F")
+    assert got["AB-F001"].title == "Title" and got["AB-F001"].status_text == "VERIFIED"

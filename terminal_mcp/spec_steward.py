@@ -144,8 +144,8 @@ def redact_obj(value: Any) -> Any:
 
 # JSON / quoted form: "password": "x", 'pin': 1234, token="x"
 _QUOTED_CREDENTIAL = re.compile(
-    r"""(?i)(["']?)(\b[\w.-]{0,24}?(?:pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|apikey|"""
-    r"""cookie|session[_ -]?id|authorization|credential|private[_ -]?key)[\w.-]{0,24})\1(\s*[:=]\s*)"""
+    r"""(?i)(["']?)(\b[\w.-]{0,64}?(?:pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|apikey|"""
+    r"""cookie|session[_ -]?id|authorization|credential|private[_ -]?key)[\w.-]{0,64})\1(\s*[:=]\s*)"""
     r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)""")
 
 
@@ -195,13 +195,26 @@ def parse_feature_matrix(text: str, prefix: str) -> dict[str, Feature]:
     `<prefix>NNN`. The row's last cell is its status, as written."""
     features: dict[str, Feature] = {}
     # Outer pipes are optional in markdown tables; an inner pipe is required.
-    pattern = re.compile(r"^\s*\|?\s*(" + re.escape(prefix) + r"\d{3,4})\b\s*(.*?)\s*\|(.*?)\|?\s*$")
+    # Parsed by splitting (linear), never by a backtracking whole-line regex.
+    head = re.compile(re.escape(prefix) + r"(\d{3,4})(?![\w])")
     for line in text.splitlines():
-        match = pattern.match(line)
+        cells = line.strip()
+        if "|" not in cells:
+            continue
+        if cells.startswith("|"):
+            cells = cells[1:]
+        if cells.endswith("|"):
+            cells = cells[:-1]
+        parts = cells.split("|")
+        if len(parts) < 2:
+            continue
+        first = parts[0].strip()
+        match = head.match(first)
         if not match:
             continue
-        feature_id, title, rest = match.group(1), match.group(2).strip(" —-:"), match.group(3)
-        status = rest.split("|")[-1].strip()
+        feature_id = prefix + match.group(1)
+        title = first[match.end():].strip(" —-:")
+        status = parts[-1].strip()
         if feature_id in features:
             raise ValueError(f"duplicate feature id {feature_id}")
         features[feature_id] = Feature(feature_id, title, status, lifecycle_of(status))
@@ -412,19 +425,27 @@ def approval_refs(value: Any) -> list[str]:
     return [v for v in value if isinstance(v, str) and _APPROVAL_REF.fullmatch(v.strip())][:10]
 
 
-def _merge_acceptance(*values: Any) -> list[str] | None:
+def _merge_acceptance(*values: Any, _depth: int = 0) -> list[str] | None:
     out: list[str] = []
     for value in values:
         if isinstance(value, str) and value.strip().startswith("["):
-            parsed = _safe_json_list(value)
-            value = parsed if isinstance(parsed, list) else value
-        if isinstance(value, str) and value.strip():
-            out.append(value)
-        elif isinstance(value, (list, tuple)):
+            try:
+                parsed = json.loads(value)
+            except Exception:  # noqa: BLE001 -- not JSON: "[UI] keep albums" is a plain criterion
+                parsed = None
+            if isinstance(parsed, list):
+                value = parsed
+        if isinstance(value, str):
+            if value.strip():
+                out.append(value)
+        elif isinstance(value, (list, tuple)) and _depth < 4:
             for item in value:
-                if isinstance(item, (list, tuple, str)):
-                    out += _merge_acceptance(item) or []      # nested lists from merged traces
-                elif isinstance(item, (int, float)):
+                if isinstance(item, str):
+                    if item.strip():
+                        out.append(item)
+                elif isinstance(item, (list, tuple)):
+                    out += _merge_acceptance(item, _depth=_depth + 1) or []
+                elif isinstance(item, (int, float)) and not isinstance(item, bool):
                     out.append(str(item))
     return out or None
 
@@ -1898,17 +1919,8 @@ class SpecSteward:
                 ok, got = False, 0
             found += got
             if not ok:
-                failures = int(self.store.cursor(f"fail:{source}:{ref}").get("n", 0)) + 1
-                self.store.set_cursor(f"fail:{source}:{ref}", {"n": failures})
-                if failures < self.ROW_FAILURE_BUDGET:
+                if not self._row_failed(source, ref, float(item.get("updated_at") or 0)):
                     break       # transient: the cursor stays before this row, retried next cycle
-                # A row that keeps failing is surfaced, then passed, so it can
-                # never starve every later delegation.
-                self.store.upsert_finding(f"INTAKE_FAILED:{source}:{ref}", "INTAKE_FAILED", intent_id=None,
-                                          task_ref=ref, feature_id=None, repo=None,
-                                          detail={"source": source, "attempts": failures,
-                                                  "why": "this task could not be traced after repeated attempts; "
-                                                         "its request is in the task registry"}, now=self.clock())
             scanned += 1
             if not self.store.set_cursor(f"scan:{source}", {"ts": float(item["updated_at"] or 0), "id": ref},
                                          lease=("reconcile", lease_holder) if lease_holder else None,
@@ -1972,6 +1984,23 @@ class SpecSteward:
         self.store.mark_seen(source, ref, float(item.get("updated_at") or 0))
         return True, found
 
+    def _row_failed(self, source: str, ref: str, row_updated_at: float, *, give_up_marks_seen: bool = False) -> int:
+        """Count a failure; after ROW_FAILURE_BUDGET the row is surfaced as
+        INTAKE_FAILED (routed to its owner) and passed, so no failing row
+        can starve later ones. Returns 1 when it gave up, else 0."""
+        failures = int(self.store.cursor(f"fail:{source}:{ref}").get("n", 0)) + 1
+        self.store.set_cursor(f"fail:{source}:{ref}", {"n": failures})
+        if failures < self.ROW_FAILURE_BUDGET:
+            return 0
+        self.store.upsert_finding(f"INTAKE_FAILED:{source}:{ref}", "INTAKE_FAILED", intent_id=None,
+                                  task_ref=ref, feature_id=None, repo=None,
+                                  detail={"source": source, "attempts": failures,
+                                          "why": "this task could not be traced after repeated attempts; "
+                                                 "its request is in the task registry"}, now=self.clock())
+        if give_up_marks_seen:
+            self.store.mark_seen(source, ref, row_updated_at)
+        return 1
+
     def _lookback(self, source: str, db: Path, table: str, id_col: str, after_ts: float, budget_end: float,
                   lease_holder: str | None) -> int:
         """Rows whose `updated_at` landed at or behind the cursor after it
@@ -2010,7 +2039,6 @@ class SpecSteward:
             found += got
         return found
 
-    SWEEP_MAX_ROWS = 20000
 
     def _sweep(self, source: str, db: Path | None, budget_end: float, limit: int, holder: str | None) -> int:
         """Daily backstop: every row of the last SWEEP_DAYS behind the scan
@@ -2027,9 +2055,9 @@ class SpecSteward:
         floor = scan_ts - self.SWEEP_DAYS * 86400
         connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
+            # ids and stamps only (cheap): the whole window, never a capped head of it
             keys = connection.execute(f"SELECT {id_col}, updated_at FROM {table} WHERE updated_at > ? AND "
-                                      f"updated_at <= ? ORDER BY updated_at DESC LIMIT ?",
-                                      (floor, scan_ts, self.SWEEP_MAX_ROWS)).fetchall()
+                                      f"updated_at <= ? ORDER BY updated_at DESC", (floor, scan_ts)).fetchall()
         finally:
             connection.close()
         missing = self.store.unseen(source, [(ref, float(ts or 0)) for ref, ts in keys])
@@ -2046,12 +2074,14 @@ class SpecSteward:
             if row is None:
                 continue
             try:
-                _, got = self._process_row(source, dict(row), id_col, holder)
+                ok, got = self._process_row(source, dict(row), id_col, holder)
             except _LeaseLost:
                 raise
-            except Exception:  # noqa: BLE001 -- the main pass owns failure accounting
-                got = 0
+            except Exception:  # noqa: BLE001
+                ok, got = False, 0
             found += got
+            if not ok:
+                found += self._row_failed(source, ref, float(row["updated_at"] or 0), give_up_marks_seen=True)
         return found
 
     LEASE_MIN_TTL = 600.0

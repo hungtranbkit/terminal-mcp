@@ -1683,9 +1683,9 @@ class CompactTerminalTools:
         if isinstance(trace, dict):
             base = merged.get("trace") if isinstance(merged.get("trace"), dict) else {}
             merged["trace"] = {**base, **trace}
-            if base.get("acceptance") and trace.get("acceptance"):
+            if "acceptance" in base or "acceptance" in trace:
                 # Both sides' criteria are kept (never one list replacing the other).
-                merged["trace"]["acceptance"] = [base["acceptance"], trace["acceptance"]]
+                merged["trace"]["acceptance"] = [base.get("acceptance") or [], trace.get("acceptance") or []]
         caller = merged.get("trace", {}).get("source") if isinstance(merged.get("trace"), dict) else None
         try:
             result["steward"] = self.spec_steward.on_intake(
