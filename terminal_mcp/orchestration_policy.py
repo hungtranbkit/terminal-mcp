@@ -23,7 +23,7 @@ Design commitments:
   so the doc cannot disagree with what a client actually receives. The doc
   adds rationale around it; it never paraphrases it.
 * **Concise on purpose.** These instructions occupy client context on every
-  connection. The budget is roughly 500-1300 words -- enough to state the
+  connection. The budget is roughly 500-1400 words -- enough to state the
   workflow and its invariants, not enough to become a manual. The manual is
   `docs/CHATGPT_ORCHESTRATION_POLICY.md`, which the instructions point at.
 * **Tool descriptions stay short.** The policy lives at server level exactly
@@ -37,7 +37,7 @@ Design commitments:
 
 from __future__ import annotations
 
-ORCHESTRATION_POLICY_VERSION = "1.7.0"
+ORCHESTRATION_POLICY_VERSION = "1.7.1"
 AUTONOMY_FIRST_VERSION = "1"
 
 #: Where the expanded, human-readable form lives, relative to the repo root.
@@ -106,6 +106,23 @@ AUTONOMY_FIRST_POLICY = (
     "Never fake dispatch/RUNNING/PASS/DONE or auto-approve. Preserve independent review/CI; production deployment/release requires explicit production release authority."
 )
 
+OWNER_REQUIREMENT_FIRST = (
+    "OWNER REQUIREMENT FIRST. The owner's explicit decisions and amendments, verbatim, are the requirement: pass them on unchanged, never re-ask a settled point or infer an approval. "
+    "Ask for the smallest change that meets them; add no user-visible behavior, restriction, mandatory step or confirmation the owner did not request, and report a real risk with evidence instead. "
+    "Existing security, safety, governance and data protections stay unless the owner removes them."
+)
+
+#: The executor form, appended to every supervised task's contract
+#: (direct_task.completion_instruction), so Claude/Codex receive it with the
+#: task itself. Plain words only: it is echoed in the pane.
+EXECUTOR_OWNER_REQUIREMENT_FIRST = (
+    "Owner requirement first: the owner's explicit words and amendments are the requirement. Make the "
+    "smallest change that meets them, keep existing security, safety and data protections, and add no "
+    "user-visible behavior, restriction or confirmation the owner did not ask for (report a real risk "
+    "with evidence instead). In the final report or PR description name any requirement not met and, "
+    "on a line starting 'Added behavior:', anything user-visible added beyond the request."
+)
+
 PARALLELISM = (
     "PARALLELISM. Default to one primary Claude executor. Allow limited parallel work only for "
     "tasks that are demonstrably independent and low-coupling. Do not spawn many workers for "
@@ -142,7 +159,7 @@ _REFERENCE = (
 #: The exact string handed to `MCPServer(instructions=...)`, and therefore the
 #: exact string a ChatGPT client receives in its `initialize` response.
 SERVER_INSTRUCTIONS = "\n\n".join(
-    (TOOL_EFFICIENCY, ROLES, SESSION_PRECREATE_AUDIT, EXECUTION_FLOW, AUTONOMY_FIRST_POLICY, PARALLELISM, FAILURE_RECOVERY, EFFICIENCY, _REFERENCE)
+    (TOOL_EFFICIENCY, ROLES, SESSION_PRECREATE_AUDIT, EXECUTION_FLOW, AUTONOMY_FIRST_POLICY, OWNER_REQUIREMENT_FIRST, PARALLELISM, FAILURE_RECOVERY, EFFICIENCY, _REFERENCE)
 )
 
 
@@ -220,7 +237,7 @@ Two consequences worth stating plainly:
   received at connect time; it picks up a changed policy when the connector
   reconnects (or in a new chat), not the moment the server restarts.
 * **It costs client context on every connection**, which is why the text is
-  deliberately held to roughly 500-1300 words. Detail belongs in this
+  deliberately held to roughly 500-1400 words. Detail belongs in this
   document, in `docs/CHATGPT_USAGE.md` (operational how-to) and in
   `docs/ORCHESTRATION_ARCHITECTURE.md` (what the runtime itself decides).
 

@@ -94,11 +94,12 @@ REGRESSION_KINDS = frozenset({"BEHAVIOR_REMOVED", "BEHAVIOR_DISABLED", "TEST_REM
                               "INVENTORY_ENTRY_REMOVED", "CRITERION_UNCOVERED", "INVENTORY_ITEM_UNRESOLVED"})
 ASK_KINDS = REGRESSION_KINDS | frozenset({"ORPHAN_REQUEST", "CHANGE_CLASS_MISMATCH", "INTAKE_FAILED",
                        "MISSED_SPEC_UPDATE", "SCOPE_DRIFT", "DUPLICATE_WRITER", "MISSING_FEATURE_LINK",
-                       "CI_FAILED", "FALSE_DONE_RISK", "EVIDENCE_MISSING", "STATUS_AHEAD_OF_EVIDENCE"})
+                       "CI_FAILED", "FALSE_DONE_RISK", "EVIDENCE_MISSING", "STATUS_AHEAD_OF_EVIDENCE",
+                       "UNAPPROVED_ADDED_BEHAVIOR"})
 OWNER_KINDS = frozenset({"CONFLICTING_SPEC", "RETIREMENT_REQUESTED"})
 SEVERITY = {"CONFLICTING_SPEC": "high", "FALSE_DONE_RISK": "high", "DUPLICATE_WRITER": "high",
             "STATUS_AHEAD_OF_EVIDENCE": "high", "CI_FAILED": "medium", "MISSED_SPEC_UPDATE": "medium",
-            "SCOPE_DRIFT": "medium", "MISSING_FEATURE_LINK": "medium", "EVIDENCE_MISSING": "medium",
+            "SCOPE_DRIFT": "medium", "UNAPPROVED_ADDED_BEHAVIOR": "medium", "MISSING_FEATURE_LINK": "medium", "EVIDENCE_MISSING": "medium",
             "OVERLAP": "low", "UNKNOWN_FEATURE": "low", "UNTRACED_TASK": "low",
             "IMPACT_UNDECLARED": "info", "PR_NOT_MERGED": "info", "SPEC_UNAVAILABLE": "info",
             "PROPOSED_STATUS": "info", "STALE_INTENT": "low", "UNCOVERED_FEATURES": "info",
@@ -767,6 +768,37 @@ def _merge_acceptance(*values: Any, _depth: int = 0) -> list[str] | None:
                 elif isinstance(item, (int, float)) and not isinstance(item, bool):
                     out.append(str(item))
     return out or None
+
+
+# Owner Requirement First: an executor names user-visible behavior it added
+# beyond the request on an "Added behavior:" line (same line, or bullets
+# right below). Line-anchored so a sentence that merely mentions the label
+# is not a report.
+_ADDED_BEHAVIOR = re.compile(
+    r"^[ \t>]*(?:[-*+•][ \t]+)?(?:\*\*|__)?(?:added(?:[ \t]+user-visible)?[ \t]+behaviou?rs?"
+    r"|hành[ \t]+vi[ \t]+(?:được[ \t]+)?thêm)(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.*)$", re.IGNORECASE)
+_ADDED_NONE = re.compile(r"^(?:none|n/?a|nothing|no|không(?:[ \t]+có)?|-|—)[ \t.]*$", re.IGNORECASE)
+_LIST_ITEM = re.compile(r"^[ \t>]*[-*+•][ \t]+(.+)$")
+MAX_ADDED_ITEMS = 20
+
+
+def extract_added_behavior(text: str | None) -> list[str]:
+    """Items an executor reported as added beyond the request; "none" is none."""
+    items: list[str] = []
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        match = _ADDED_BEHAVIOR.match(line)
+        if not match:
+            continue
+        found = [match.group(1).strip()] if match.group(1).strip() else []
+        if not found:
+            for nxt in lines[i + 1:]:
+                bullet = _LIST_ITEM.match(nxt)
+                if not bullet:
+                    break
+                found.append(bullet.group(1).strip())
+        items += [x for x in found if not _ADDED_NONE.match(x)]
+    return list(dict.fromkeys(items))[:MAX_ADDED_ITEMS]
 
 
 def extract_pr_refs(text: str | None, default_repo: str | None) -> list[tuple[str, int]]:
@@ -2849,6 +2881,7 @@ class SpecSteward:
                         finding("SCOPE_DRIFT", {"declared_modules": declared["module"],
                                                 "actual_modules": actual["module"], "outside_scope": extra})
             uncovered = self._criteria_coverage(intent, corpus, prs, exempt, now, new)
+            self._added_behavior(intent, corpus, prs, now, new, complete=not unavailable)
             if spec is not None:
                 merged = [pr for pr in prs if pr.get("merged")]
                 green = merged and all(pr.get("ci") in ("DONE", UNKNOWN) for pr in merged) and not uncovered
@@ -2909,6 +2942,44 @@ class SpecSteward:
                     now=now):
                 new.append(key)
         return uncovered
+
+    def _added_behavior(self, intent: dict[str, Any], corpus: str, prs: list[dict[str, Any]],
+                        now: float, new: list[str], *, complete: bool = True) -> None:
+        """Owner Requirement First: user-visible behavior the executor
+        reported adding beyond the request is advisory unless it cites an
+        active criterion of this intent (an amendment counts) or one of the
+        intent's recorded approval refs. Never inferred, never a block: it
+        does not withhold the feature."""
+        crits = self.store.criteria_of(intent["intent_id"])
+        still: set[str] = set()
+        for item in extract_added_behavior(corpus):
+            key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:" + \
+                hashlib.sha256(item.encode()).hexdigest()[:12]
+            covered = any(re.search(re.escape(c["criterion_id"]) + r"(?![0-9])", item)
+                          or re.search(r"\bac:" + c["sha"][:8] + r"(?![0-9a-f])", item) for c in crits) \
+                or any(ref and re.search(r"(?<![\w.:/#-])" + re.escape(ref) + r"(?![\w:/-]|\.[\w.:/-])", item)
+                       for ref in intent["approvals"])
+            if covered:
+                self.store.resolve_finding(key, now)
+                continue
+            still.add(key)
+            if self.store.upsert_finding(
+                    key, "UNAPPROVED_ADDED_BEHAVIOR", intent_id=intent["intent_id"], task_ref=intent["task_ref"],
+                    feature_id=(intent["feature_ids"] or [None])[0], repo=intent["repo"],
+                    detail={"added": redact(item)[:300], "route_to": intent["owner"],
+                            "evidence": {"task": intent["task_ref"],
+                                         "prs": [f"{p['repo']}#{p['number']}" for p in prs]},
+                            "why": "user-visible behavior added beyond the owner's request, with no criterion "
+                                   "or approval ref; the owner decides, nothing is blocked"},
+                    now=now):
+                new.append(key)
+        if complete:
+            # Re-evaluation on full evidence (e.g. after an owner amendment):
+            # an addition no longer reported uncovered is resolved. Partial
+            # (offline) evidence never clears anything.
+            for f in self.store.findings(intent_id=intent["intent_id"], open_only=True):
+                if f["kind"] == "UNAPPROVED_ADDED_BEHAVIOR" and f["finding_key"] not in still:
+                    self.store.resolve_finding(f["finding_key"], now)
 
     def withheld(self, feature_id: str) -> list[str]:
         """Open silent-loss findings that keep a feature from verified."""

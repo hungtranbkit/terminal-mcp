@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import codex_folder_trust_prompt
+from .orchestration_policy import EXECUTOR_OWNER_REQUIREMENT_FIRST
 from .redaction import redact_text
 from .status import codex_rate_limit_model_switch_menu
 
@@ -209,7 +210,8 @@ def completion_instruction(task_id: str) -> str:
     return (
         f"[Terminal MCP supervised task {task_id}] Work autonomously until the WHOLE task "
         "is complete; ending a turn does not end the task and you will be asked to "
-        "continue. Only when every completion criterion is met and verified, print a "
+        f"continue. {EXECUTOR_OWNER_REQUIREMENT_FIRST} "
+        "Only when every completion criterion is met and verified, print a "
         "final line made of the word TMCP-DONE, then a colon, then the task id "
         f"{task_id}. If you truly cannot proceed without a human, print TMCP-BLOCKED, a "
         "colon, the task id, a space and the reason instead."

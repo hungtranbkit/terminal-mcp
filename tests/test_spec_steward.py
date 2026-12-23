@@ -3257,3 +3257,201 @@ def test_r41_collection_flags(text, skipped):
 def test_r41_formatted_qualified_acceptance_label():
     assert S.extract_criteria("**Acceptance criteria** (required):\n- CSV available\n- PDF available") == [
         "CSV available", "PDF available"]
+
+
+# --- Owner Requirement First (dt_5154d07db24346eb) ----------------------------
+# The owner's explicit words and amendments are the requirement. SpecGuard
+# reports both sides: a requirement left uncovered (CRITERION_UNCOVERED, as
+# before) and user-visible behavior an executor added beyond the request
+# (UNAPPROVED_ADDED_BEHAVIOR, advisory: routed like SCOPE_DRIFT, never a block).
+
+PIN_REQUEST = ("WGT-F002 owner request: login is PIN only, one simple flow, no extra phone confirmation.\n"
+               "Acceptance criteria:\n- Login asks for the PIN only\n"
+               "- An upgrade keeps the existing PIN and all customer data")
+
+
+def added_findings(steward, state=None):
+    return [f for f in steward.store.findings(state=state) if f["kind"] == "UNAPPROVED_ADDED_BEHAVIOR"]
+
+
+def test_orf_extract_added_behavior_forms_and_false_positives():
+    text = ("Summary of the change.\n"
+            "Added behavior: mandatory PIN rotation every 90 days\n"
+            "- **Added user-visible behavior:**\n  - phone confirmation on a new device\n  - a lockout banner\n"
+            "Hành vi thêm: yêu cầu xác nhận qua điện thoại\n"
+            "Added behavior: none\n"
+            "Hành vi thêm: không có\n"
+            "We documented the Added behavior: label in the README.\n"     # a mention, not a report
+            "on a line starting 'Added behavior:', anything user-visible\n"  # the echoed contract
+            "Risk: a 4-digit PIN is guessable; reported, not changed\n")
+    assert S.extract_added_behavior(text) == [
+        "mandatory PIN rotation every 90 days", "phone confirmation on a new device", "a lockout banner",
+        "yêu cầu xác nhận qua điện thoại"]
+    assert S.extract_added_behavior("Added behavior: none.\nAdded behavior: N/A") == []
+    assert S.extract_added_behavior(None) == []
+
+
+def test_orf_pin_only_owner_regression_flags_invented_rotation_and_phone_confirmation(world):
+    """The ZGH owner example: PIN-only login, upgrade keeps PIN and data. An
+    executor may report a risk, but a silently added mandatory rotation or
+    phone confirmation is flagged to the existing owner route (not blocked)."""
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[50] = {**merged_pr(50, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} and {ac2}.\n"
+                          "Added behavior:\n- mandatory PIN rotation every 90 days\n"
+                          "- phone confirmation before the first login\n"
+                          "Risk: a 4-digit PIN is guessable (reported for the owner, nothing added)"}
+    complete(steward, "dt_pin", "TMCP-DONE: #50")
+    added = added_findings(steward)
+    assert sorted(f["detail"]["added"] for f in added) == ["mandatory PIN rotation every 90 days",
+                                                          "phone confirmation before the first login"]
+    assert {f["action"] for f in added} == {"ask_muse"} and {f["severity"] for f in added} == {"medium"}
+    assert "CRITERION_UNCOVERED" not in kinds(steward)        # both owner requirements are covered
+    assert "Risk" not in json.dumps([f["detail"] for f in added])   # a risk report is not a finding
+    assert all(f["kind"] != "UNAPPROVED_ADDED_BEHAVIOR" for f in
+               steward.store.findings() if f["finding_key"] in steward.withheld("WGT-F002"))
+    assert steward.withheld("WGT-F002") == []                 # advisory: verified status not withheld
+
+
+def test_orf_uncovered_owner_requirement_is_still_flagged(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1 = steward.store.criteria_of(out["intent_id"])[0]["criterion_id"]
+    gh.prs[51] = {**merged_pr(51, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1}.\nAdded behavior: none"}
+    complete(steward, "dt_pin", "TMCP-DONE: #51")
+    uncovered = [f for f in steward.store.findings() if f["kind"] == "CRITERION_UNCOVERED"]
+    assert [f["detail"]["text"] for f in uncovered] == ["An upgrade keeps the existing PIN and all customer data"]
+    assert added_findings(steward) == []
+
+
+def test_orf_owner_amendment_makes_the_added_behavior_requested(world):
+    """An explicit owner amendment is the requirement too: once the owner asks
+    for it, citing the amendment's criterion clears the flag (recovery)."""
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[52] = {**merged_pr(52, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}.\nAdded behavior: lock the app after 5 wrong PINs"}
+    complete(steward, "dt_pin", "TMCP-DONE: #52")
+    assert len(added_findings(steward, state="proposed")) == 1
+    amend = steward.on_intake(source="chatgpt", request_key="pin-amend", task_ref=None,
+                              target="hp/wgt-claude",
+                              text="Also: the app must lock after 5 wrong PINs",
+                              metadata={"trace": {"amends": "dt_pin"}})
+    ac3 = steward.store.criteria_of(out["intent_id"])[-1]["criterion_id"]
+    assert amend["version"] == 2 and ac3.endswith(".ac3")
+    gh.prs[52]["body"] = f"Covers {ac1} {ac2}.\nAdded behavior: lock the app after 5 wrong PINs ({ac3})"
+    complete(steward, "dt_pin", "TMCP-DONE: #52, re-verified after the owner amendment")
+    assert added_findings(steward, state="proposed") == []
+    assert {f["state"] for f in added_findings(steward)} == {"resolved"}
+
+
+def test_orf_recorded_approval_ref_covers_an_addition_but_is_never_inferred(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]},
+           approvals=["owner:2026-12-23/lockout"])
+    gh.prs[53] = {**merged_pr(53, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": "Added behavior: wrong-PIN lockout (owner:2026-12-23/lockout).\n"
+                          "Added behavior: SMS code (approved by the owner)\n"           # words, no ref
+                          "Added behavior: PIN expiry (owner:2026-12-23/lockout-v2)"}  # another ref
+    complete(steward, "dt_pin", "TMCP-DONE: #53")
+    assert sorted(f["detail"]["added"] for f in added_findings(steward)) == [
+        "PIN expiry (owner:2026-12-23/lockout-v2)", "SMS code (approved by the owner)"]
+
+
+def test_orf_legitimate_bug_fix_in_scope_is_neither_drift_nor_added_behavior(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="bug", text="Bug: WGT-F002 route picker loses the selected route after save",
+           impact={"module": ["routes"]}, change_class=["bug"])
+    gh.prs[54] = {**merged_pr(54, ["app/routes/picker.js", "docs/REQUIREMENTS.md"]),
+                  "body": "Root cause: the save handler reset the selection.\nAdded behavior: none"}
+    complete(steward, "dt_bug", "TMCP-DONE: #54")
+    assert not {"SCOPE_DRIFT", "UNAPPROVED_ADDED_BEHAVIOR", "CHANGE_CLASS_MISMATCH"} & set(kinds(steward))
+
+
+def test_orf_drift_outside_scope_is_still_reported_alongside(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="bug", text="Bug: WGT-F002 route picker loses the selected route after save",
+           impact={"module": ["routes"]}, change_class=["bug"])
+    gh.prs[55] = {**merged_pr(55, ["app/routes/picker.js", "app/forward/album.js", "docs/REQUIREMENTS.md"]),
+                  "body": "Added behavior: albums now need a confirmation tap"}
+    complete(steward, "dt_bug", "TMCP-DONE: #55")
+    assert {"SCOPE_DRIFT", "UNAPPROVED_ADDED_BEHAVIOR"} <= set(kinds(steward))
+
+
+def test_orf_report_only_mode_records_without_dispatch_and_propose_routes_once(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[56] = {**merged_pr(56, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}.\nAdded behavior: mandatory PIN rotation"}
+    complete(steward, "dt_pin", "TMCP-DONE: #56")
+    steward.run_cycle()
+    assert world["submitted"] == [] and len(added_findings(steward)) == 1      # dry_run: report only
+    proposing = world["build"](mode="propose")
+    proposing.run_cycle()
+    proposing.run_cycle()
+    keys = [s["idempotency_key"] for s in world["submitted"]]
+    assert sum(k.startswith("steward:UNAPPROVED_ADDED_BEHAVIOR:") for k in keys) == 1
+
+
+def test_orf_owner_simplification_never_suppresses_an_existing_safety_check(tmp_path):
+    """"Simple PIN-only" is not an approval to drop an existing protection:
+    removing the release's wrong-PIN lockout is still BEHAVIOR_REMOVED."""
+    root = tmp_path / "pin"
+    (root / ".projectflow").mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / "app").mkdir()
+    (root / ".projectflow/traceability.json").write_text(json.dumps({
+        "schema": S.MANIFEST_SCHEMA, "repo": "acme/pin", "feature_prefix": "PIN-F", "spec": "docs/SPEC.md",
+        "inventory": ".projectflow/feature_inventory.json"}))
+    (root / ".projectflow/feature_inventory.json").write_text(json.dumps({
+        "schema": S.INVENTORY_SCHEMA, "features": {"PIN-F002": {
+            "owner": "muse:release", "expected": "wrong PINs lock the login",
+            "markers": [{"path": "app/Login.java", "contains": "lockAfterWrongPins("}]}}}))
+    (root / "docs/SPEC.md").write_text("| Feature | Status |\n|---|---|\n| PIN-F002 Wrong-PIN lockout | VERIFIED |\n")
+    login = "class Login {\n  void check(String pin) { lockAfterWrongPins(); }\n}\n"
+    (root / "app/Login.java").write_text(login)
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "release")
+    git(root, "tag", "rel")
+    steward = S.SpecSteward(S.StewardStore(tmp_path / "p.db"),
+                            S.StewardConfig(enabled=True, repos={"acme/pin": str(root)}), clock=Clock())
+    steward.accept_release("acme/pin", "rel", "release-owner")
+    (root / "app/Login.java").write_text(login.replace(" lockAfterWrongPins(); ", " "))
+    git(root, "commit", "-qam", "simplify login: PIN only")
+    result = steward.check_release("acme/pin", git(root, "rev-parse", "HEAD"))
+    assert [(f["kind"], f["feature_id"]) for f in result["findings"]] == [("BEHAVIOR_REMOVED", "PIN-F002")]
+
+
+def test_orf_agents_receive_the_rule_through_existing_channels():
+    from terminal_mcp import orchestration_policy as op
+    from terminal_mcp import work_policy as wp
+    from terminal_mcp.direct_task import completion_instruction, find_marker
+    assert op.OWNER_REQUIREMENT_FIRST in op.SERVER_INSTRUCTIONS            # ChatGPT, on initialize
+    assert op.OWNER_REQUIREMENT_FIRST in wp.CANONICAL_POLICY               # -work executors
+    text = completion_instruction("dt_0123456789abcdef")                    # every supervised task
+    assert op.EXECUTOR_OWNER_REQUIREMENT_FIRST in text
+    assert "TMCP-DONE:" not in text and find_marker(text, "dt_0123456789abcdef") is None
+    assert S.extract_added_behavior(text) == []                            # the echo is not a report
+    assert op.ORCHESTRATION_POLICY_VERSION == "1.7.1" and wp.WORK_POLICY_VERSION == "1.1.1"
+
+
+def test_orf_offline_re_evaluation_never_clears_an_open_addition(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[57] = {**merged_pr(57, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}.\nAdded behavior: mandatory PIN rotation"}
+    complete(steward, "dt_pin", "TMCP-DONE: #57")
+    assert len(added_findings(steward, state="proposed")) == 1
+    gh.offline = True
+    complete(steward, "dt_pin", "TMCP-DONE: #57 (re-check)")
+    for _ in range(10):
+        steward.run_cycle()
+    assert steward.store.intent_by_task("dt_pin")["evidence"]["evidence_unavailable"] is True
+    assert len(added_findings(steward, state="proposed")) == 1       # unknown never resolves a finding

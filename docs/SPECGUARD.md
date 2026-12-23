@@ -272,6 +272,7 @@ Evidence: PR state/files through read-only `gh api` GETs (allowlist
 |---|---|---|
 | MISSED_SPEC_UPDATE | behavior diff without a spec/also_update touch | ask Muse (propose mode) |
 | SCOPE_DRIFT | diff touched modules outside the declared impact | ask Muse |
+| UNAPPROVED_ADDED_BEHAVIOR | an `Added behavior:` line in the completion report or PR body names user-visible behavior beyond the owner's request, citing no criterion (amendments included) and no recorded approval ref; advisory, never withholds a feature (Owner Requirement First) | ask Muse |
 | DUPLICATE_WRITER | same intent running on two writers | ask Muse |
 | MISSING_FEATURE_LINK | behavior diff with no feature ID | ask Muse |
 | CI_FAILED / FALSE_DONE_RISK / EVIDENCE_MISSING / STATUS_AHEAD_OF_EVIDENCE | evidence contradicts DONE or the spec | ask Muse |

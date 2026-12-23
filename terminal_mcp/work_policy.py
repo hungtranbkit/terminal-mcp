@@ -36,10 +36,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from .orchestration_policy import AUTONOMY_FIRST_POLICY
+from .orchestration_policy import AUTONOMY_FIRST_POLICY, OWNER_REQUIREMENT_FIRST
 from .project_knowledge import canonical_root, scrub_knowledge
 
-WORK_POLICY_VERSION = "1.1.0"
+WORK_POLICY_VERSION = "1.1.1"
 POLICIES_DIRNAME = ".projectflow/policies"
 POLICY_FILENAME = "WORK_POLICY.md"
 PROJECT_POLICY_FILENAME = "PROJECT_POLICY.md"
@@ -116,6 +116,10 @@ Highest first:
 ## AUTONOMY_FIRST v1
 
 {AUTONOMY_FIRST_POLICY}
+
+## Owner Requirement First
+
+{OWNER_REQUIREMENT_FIRST}
 
 ## Bug Planner to Executor Contract
 
