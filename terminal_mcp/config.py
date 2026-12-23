@@ -2431,7 +2431,7 @@ def _safe_specguard_config(raw: dict) -> SpecStewardConfig:
     is logged and SpecGuard stays OFF (the default)."""
     try:
         return _load_spec_steward_config(_specguard_section(raw))
-    except (ValueError, TypeError, AttributeError) as exc:
+    except Exception as exc:  # noqa: BLE001 -- any malformed optional section leaves SpecGuard off
         import logging
         logging.getLogger(__name__).error("specguard config invalid, SpecGuard stays disabled: %s", exc)
         return SpecStewardConfig()

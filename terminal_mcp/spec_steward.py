@@ -92,7 +92,7 @@ UNKNOWN = "unknown"
 REGRESSION_KINDS = frozenset({"BEHAVIOR_REMOVED", "BEHAVIOR_DISABLED", "TEST_REMOVED", "TEST_SKIPPED",
                               "TEST_WEAKENED", "MISSING_QA_EVIDENCE", "FEATURE_REMOVED_UNAPPROVED",
                               "INVENTORY_ENTRY_REMOVED", "CRITERION_UNCOVERED"})
-ASK_KINDS = REGRESSION_KINDS | frozenset({"ORPHAN_REQUEST", "CHANGE_CLASS_MISMATCH",
+ASK_KINDS = REGRESSION_KINDS | frozenset({"ORPHAN_REQUEST", "CHANGE_CLASS_MISMATCH", "INTAKE_FAILED",
                        "MISSED_SPEC_UPDATE", "SCOPE_DRIFT", "DUPLICATE_WRITER", "MISSING_FEATURE_LINK",
                        "CI_FAILED", "FALSE_DONE_RISK", "EVIDENCE_MISSING", "STATUS_AHEAD_OF_EVIDENCE"})
 OWNER_KINDS = frozenset({"CONFLICTING_SPEC", "RETIREMENT_REQUESTED"})
@@ -106,7 +106,7 @@ SEVERITY = {"CONFLICTING_SPEC": "high", "FALSE_DONE_RISK": "high", "DUPLICATE_WR
             "TEST_SKIPPED": "high", "TEST_WEAKENED": "medium", "MISSING_QA_EVIDENCE": "medium",
             "FEATURE_REMOVED_UNAPPROVED": "high", "INVENTORY_ENTRY_REMOVED": "high",
             "CRITERION_UNCOVERED": "high", "ORPHAN_REQUEST": "high", "CHANGE_CLASS_MISMATCH": "medium",
-            "RETIREMENT_REQUESTED": "high"}
+            "RETIREMENT_REQUESTED": "high", "INTAKE_FAILED": "high"}
 
 FEATURE_ID = re.compile(r"\b([A-Z][A-Z0-9]{1,7}-F\d{3,4})\b")
 _PR_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
@@ -186,7 +186,8 @@ def parse_feature_matrix(text: str, prefix: str) -> dict[str, Feature]:
     """Feature rows of a markdown table whose first cell starts with an ID
     `<prefix>NNN`. The row's last cell is its status, as written."""
     features: dict[str, Feature] = {}
-    pattern = re.compile(r"^\|\s*(" + re.escape(prefix) + r"\d{3,4})\b\s*(.*?)\s*\|(.*)\|\s*$")
+    # Leading pipe required; trailing pipe optional (both are valid markdown).
+    pattern = re.compile(r"^\|\s*(" + re.escape(prefix) + r"\d{3,4})\b\s*(.*?)\s*\|(.*?)\|?\s*$")
     for line in text.splitlines():
         match = pattern.match(line)
         if not match:
@@ -318,7 +319,7 @@ def criterion_sha(text: str) -> str:
     return hashlib.sha256(norm.encode()).hexdigest()[:16]
 
 
-MAX_CRITERIA = 1000
+MAX_CRITERIA = 5000
 MAX_CRITERION_CHARS = 1000
 
 
@@ -347,18 +348,34 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
     out, seen = [], set()
     for item in items:
         clean = redact(item.strip())
-        sha = criterion_sha(clean)              # hashed before clipping: long criteria stay distinct
-        clean = clean[:MAX_CRITERION_CHARS]
+        sha = criterion_sha(clean)
+        if len(clean) > MAX_CRITERION_CHARS:      # clipped text carries the full text's hash: stays distinct
+            clean = clean[:MAX_CRITERION_CHARS - 20] + f" …[ac:{sha[:12]}]"
         if clean and sha not in seen:
             seen.add(sha)
             out.append(clean)
-    return out[:limit]
+    if len(out) > limit:
+        raise ValueError(f"TOO_MANY_CRITERIA: {len(out)} > {limit}")   # loud, never a silent cut
+    return out
 
 
 #: An approval is a reference to an EXISTING approval/scope/delegation
 #: record ("dlg_…", "delegation:…", "scope:…", "approval:…", "owner:…"), never
 #: a boolean, a bare word or a character of a string.
 _APPROVAL_REF = re.compile(r"^(?:dlg_[A-Za-z0-9_]{4,64}|(?:delegation|scope|approval|owner|grant)[:_][\w.:/-]{3,80})$")
+
+
+_LABEL = re.compile(r"[A-Za-z0-9_.:>#/-]{1,60}")
+CHANGE_KINDS = ("behavior", "behavior_change_of_approved", "refactor", "chore", "read_only", "retire", "unknown")
+
+
+def _safe_label(value: Any, default: str = UNKNOWN) -> str:
+    """Provenance labels (source, change kind) come from callers: keep a
+    plain label, otherwise only a hash (never a credential verbatim)."""
+    text = str(value or default)
+    if _LABEL.fullmatch(text) and redact(text) == text:
+        return text
+    return "h:" + hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 def _safe_key(key: str) -> str:
@@ -1036,7 +1053,14 @@ class StewardStore:
         count = c.execute("SELECT COUNT(*) FROM criteria WHERE intent_id = ?", (intent_id,)).fetchone()[0]
         for text in items:
             sha = criterion_sha(text)
-            if c.execute("SELECT 1 FROM criteria WHERE intent_id = ? AND sha = ?", (intent_id, sha)).fetchone():
+            row = c.execute("SELECT criterion_id, state FROM criteria WHERE intent_id = ? AND sha = ?",
+                            (intent_id, sha)).fetchone()
+            if row is not None:
+                if row["state"] == "retired":
+                    # Asked for again explicitly: the obligation is back.
+                    c.execute("UPDATE criteria SET state = 'active', retired_ref = NULL, version = ?, "
+                              "receipt_id = ? WHERE criterion_id = ?", (version, receipt_id, row["criterion_id"]))
+                    added.append(row["criterion_id"])
                 continue
             count += 1
             cid = f"{intent_id}.ac{count}"
@@ -1368,10 +1392,15 @@ class SpecSteward:
 
     def _intake(self, *, source, request_key, task_ref, target, text, title, metadata, started_at):
         now = self.clock()
-        trace = metadata.get("trace") if isinstance(metadata.get("trace"), dict) else metadata
-        # Acceptance given beside the trace (e.g. Muse's own column) counts too.
-        acceptance = _merge_acceptance(trace.get("acceptance"), metadata.get("acceptance")
-                                       if trace is not metadata else None)
+        context = metadata.get("context")
+        context = _safe_json(context) if isinstance(context, str) else (context if isinstance(context, dict) else {})
+        trace = metadata.get("trace") if isinstance(metadata.get("trace"), dict) else (
+            context.get("trace") if isinstance(context.get("trace"), dict) else metadata)
+        # Acceptance given beside the trace (Muse's own column, or inside a
+        # JSON context string) counts too.
+        acceptance = _merge_acceptance(trace.get("acceptance"),
+                                       metadata.get("acceptance") if trace is not metadata else None,
+                                       context.get("acceptance"))
         full = "\n".join(part for part in (title, text) if part)
         key = _safe_key(request_key or (f"task:{task_ref}" if task_ref else
                                         "sha:" + hashlib.sha256(full.encode()).hexdigest()[:32]))
@@ -1380,7 +1409,8 @@ class SpecSteward:
                                      text=full, task_ref=task_ref, acceptance=acceptance)
         repo = self._repo_for(target, trace.get("repo"))
         declared = trace.get("feature") or trace.get("features") or []
-        declared = [declared] if isinstance(declared, str) else list(declared or [])
+        declared = [declared] if isinstance(declared, str) else (list(declared) if isinstance(declared, (list, tuple))
+                                                                  else [])
         feature_ids = [f for f in declared if isinstance(f, str) and FEATURE_ID.fullmatch(f)]
         retire = str(trace.get("change_kind") or "").lower() == "retire"
         if not retire:
@@ -1389,17 +1419,20 @@ class SpecSteward:
             for fid in extract_feature_ids(title, text):
                 if fid not in feature_ids:
                     feature_ids.append(fid)
+        feature_ids = feature_ids[:20]
         behavior = str(trace.get("intended_behavior") or title or (text or "")[:MAX_BEHAVIOR])
         behavior = redact(behavior)[:MAX_BEHAVIOR]
         safe_text = redact((text or "")[:2000])
         impact = normalize_impact(trace.get("impact"))
         exempt = str(trace.get("docs_exempt") or "").lower()
         change_kind = exempt if exempt in {"refactor", "chore", "read_only"} else \
-            str(trace.get("change_kind") or ("unknown" if not feature_ids else "behavior"))
+            str(trace.get("change_kind") or ("unknown" if not feature_ids else "behavior")).lower()
+        if change_kind not in CHANGE_KINDS:
+            change_kind = UNKNOWN
         approvals = approval_refs(trace.get("approvals"))
         record = {
             "intent_id": "int_" + uuid.uuid4().hex[:16], "created_at": now, "updated_at": now,
-            "source": str(source or UNKNOWN)[:40], "request_key": str(key)[:200],
+            "source": _safe_label(source), "request_key": str(key)[:200],
             "task_ref": task_ref, "parent_ref": redact(str(trace.get("parent") or UNKNOWN))[:120],
             "owner": redact(str(trace.get("owner") or target or UNKNOWN))[:160],
             "target": redact(target or UNKNOWN)[:160],
@@ -1426,6 +1459,12 @@ class SpecSteward:
         advisory["criteria"] = [c["criterion_id"] for c in self.store.criteria_of(stored["intent_id"])]
         if not created and stored.get("matched_at") is not None:
             return advisory
+        return self._match(stored, full=full, acceptance=acceptance, task_ref=task_ref, now=now,
+                           advisory=advisory)
+
+    def _match(self, stored: dict[str, Any], *, full: str, acceptance: Any, task_ref: str | None, now: float,
+               advisory: dict[str, Any]) -> dict[str, Any]:
+        repo = stored["repo"]
         # First intake, or a replay of one whose matching never finished
         # (crash between steps): matching and the duplicate merge re-run;
         # every step is idempotent.
@@ -1492,6 +1531,14 @@ class SpecSteward:
         self.store.update_intent(stored["intent_id"], matched_at=now)
         return advisory
 
+    def _rematch(self, intent: dict[str, Any]) -> None:
+        """Finish matching for an intent whose intake was interrupted (crash
+        between steps); its own stored criteria are merged into a root."""
+        texts = [c["text"] for c in self.store.criteria_of(intent["intent_id"])]
+        self._match(intent, full=intent["request_preview"], acceptance=texts or None, task_ref=intent["task_ref"],
+                    now=self.clock(), advisory={})
+
+
     def _parent_intent(self, parent_ref: str | None) -> dict[str, Any] | None:
         if not parent_ref or parent_ref == UNKNOWN:
             return None
@@ -1513,6 +1560,7 @@ class SpecSteward:
                      task_ref: str | None = None, acceptance: Any = None,
                      kind: str = "amendment") -> dict[str, Any]:
         request_key = _safe_key(request_key)
+        source = _safe_label(source)
         """A follow-up message, Muse handoff note or duplicate request: a new
         version of an existing intent with its own redacted receipt. A
         follow-up whose intent cannot be found is never dropped: it becomes
@@ -1779,59 +1827,110 @@ class SpecSteward:
                 f"ORDER BY updated_at, {id_col} LIMIT ?", (after_ts, after_ts, after_id, limit)).fetchall()
         finally:
             connection.close()
-        scanned = found = 0
+        found = self._lookback(source, db, table, id_col, after_ts, budget_end, lease_holder)
+        scanned = 0
         for row in rows:
             if self.clock() > budget_end:
                 break
             item = dict(row)
             ref = item[id_col]
-            created = float(item.get("created_at") or 0) if not isinstance(item.get("created_at"), str) else 0.0
-            if source == "direct":
-                terminal = item.get(done_col) is not None
-                outcome = item.get("state")
-            else:
-                terminal = item.get("status") in ("done", "failed", "cancelled", "rejected")
-                outcome = {"done": "DONE", "failed": "FAILED"}.get(item.get("status"), str(item.get("status")).upper())
-            intent = self.store.intent_by_task(ref)
-            if intent is None and source == "muse" and (created >= self.config.trace_since or not created):
-                # Muse ingress fallback: the row itself carries the request.
-                meta = _safe_json(item.get("context"))
-                meta["acceptance"] = _merge_acceptance(meta.get("acceptance"), _safe_json_list(item.get("acceptance")))
-                advisory = self.on_intake(source=f"{item.get('source') or UNKNOWN}->muse",
-                                          request_key=f"muse:{ref}", task_ref=ref,
-                                          target=f"muse/{ref}", text=item.get("prompt"),
-                                          title=item.get("title"), metadata=meta,
-                                          started_at=created or None)
-                if advisory.get("error"):
-                    break       # intake failed: stop here, the cursor stays before this row
-                intent = self.store.intent_by_task(ref)   # None for an orphan: kept in `orphans`
-            if terminal:
-                if intent is None:
-                    if created and created < self.config.trace_since:
-                        pass  # historical: counted by the daily audit, never judged
-                    elif outcome == "DONE":
-                        if self.store.upsert_finding(f"UNTRACED_TASK:{ref}", "UNTRACED_TASK", intent_id=None,
-                                                     task_ref=ref, feature_id=None, repo=None,
-                                                     detail={"source": source, "why": "completed with no "
-                                                             "recorded intent; link unknown, not assumed"},
-                                                     now=self.clock()):
-                            found += 1
-                else:
-                    # Every settled task (original or amending) is recorded;
-                    # an unchanged settlement returns at once.
-                    self._keep_lease(lease_holder)
-                    result = self.on_task_settled(ref, outcome=str(outcome),
-                                                  completed_at=item.get(done_col) if done_col else None,
-                                                  reason=item.get("reason") or item.get("result_md"))
-                    if (result or {}).get("failed"):
-                        break   # not recorded: retry this row next cycle
-                    found += len((result or {}).get("new_findings") or [])
+            ok, got = self._process_row(source, item, id_col, lease_holder)
+            found += got
+            if not ok:
+                failures = int(self.store.cursor(f"fail:{source}:{ref}").get("n", 0)) + 1
+                self.store.set_cursor(f"fail:{source}:{ref}", {"n": failures})
+                if failures < self.ROW_FAILURE_BUDGET:
+                    break       # transient: the cursor stays before this row, retried next cycle
+                # A row that keeps failing is surfaced, then passed, so it can
+                # never starve every later delegation.
+                self.store.upsert_finding(f"INTAKE_FAILED:{source}:{ref}", "INTAKE_FAILED", intent_id=None,
+                                          task_ref=ref, feature_id=None, repo=None,
+                                          detail={"source": source, "attempts": failures,
+                                                  "why": "this task could not be traced after repeated attempts; "
+                                                         "its request is in the task registry"}, now=self.clock())
             scanned += 1
             if not self.store.set_cursor(f"scan:{source}", {"ts": float(item["updated_at"] or 0), "id": ref},
                                          lease=("reconcile", lease_holder) if lease_holder else None,
                                          now=self.clock()):
                 break           # lost the lease: a newer run owns progress
         return scanned, found
+
+    ROW_FAILURE_BUDGET = 3
+    LOOKBACK_SECONDS = 120.0
+
+    def _process_row(self, source: str, item: dict[str, Any], id_col: str,
+                     lease_holder: str | None) -> tuple[bool, int]:
+        """Trace one task row; idempotent (safe to see a row twice)."""
+        found = 0
+        done_col = "completed_at" if source == "direct" else None
+        ref = item[id_col]
+        created = float(item.get("created_at") or 0) if not isinstance(item.get("created_at"), str) else 0.0
+        if source == "direct":
+            terminal = item.get(done_col) is not None
+            outcome = item.get("state")
+        else:
+            terminal = item.get("status") in ("done", "failed", "cancelled", "rejected")
+            outcome = {"done": "DONE", "failed": "FAILED"}.get(item.get("status"), str(item.get("status")).upper())
+        intent = self.store.intent_by_task(ref)
+        if intent is not None and intent.get("matched_at") is None:
+            self._rematch(intent)            # intake was interrupted: finish matching / duplicate merge
+        if intent is None and source == "muse" and (created >= self.config.trace_since or not created):
+            # Muse ingress fallback: the row itself carries the request.
+            meta = _safe_json(item.get("context"))
+            meta["acceptance"] = _merge_acceptance(meta.get("acceptance"), _safe_json_list(item.get("acceptance")))
+            advisory = self.on_intake(source=f"{item.get('source') or UNKNOWN}->muse",
+                                      request_key=f"muse:{ref}", task_ref=ref,
+                                      target=f"muse/{ref}", text=item.get("prompt"),
+                                      title=item.get("title"), metadata=meta,
+                                      started_at=created or None)
+            if advisory.get("error"):
+                return False, found     # intake failed
+            intent = self.store.intent_by_task(ref)   # None for an orphan: kept in `orphans`
+        if terminal:
+            if intent is None:
+                if created and created < self.config.trace_since:
+                    pass  # historical: counted by the daily audit, never judged
+                elif outcome == "DONE":
+                    if self.store.upsert_finding(f"UNTRACED_TASK:{ref}", "UNTRACED_TASK", intent_id=None,
+                                                 task_ref=ref, feature_id=None, repo=None,
+                                                 detail={"source": source, "why": "completed with no "
+                                                         "recorded intent; link unknown, not assumed"},
+                                                 now=self.clock()):
+                        found += 1
+            else:
+                # Every settled task (original or amending) is recorded;
+                # an unchanged settlement returns at once.
+                self._keep_lease(lease_holder)
+                result = self.on_task_settled(ref, outcome=str(outcome),
+                                              completed_at=item.get(done_col) if done_col else None,
+                                              reason=item.get("reason") or item.get("result_md"))
+                if (result or {}).get("failed"):
+                    return False, found     # not recorded
+                found += len((result or {}).get("new_findings") or [])
+        return True, found
+
+    def _lookback(self, source: str, db: Path, table: str, id_col: str, after_ts: float, budget_end: float,
+                  lease_holder: str | None) -> int:
+        """Rows whose `updated_at` landed at or behind the cursor after it
+        moved (a writer stamped the time before its commit) are re-read from
+        a short window; processing is idempotent and the cursor is not moved."""
+        if not after_ts:
+            return 0
+        connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        connection.row_factory = sqlite3.Row
+        try:
+            rows = connection.execute(f"SELECT * FROM {table} WHERE updated_at > ? AND updated_at <= ? "
+                                      f"ORDER BY updated_at, {id_col} LIMIT 200",
+                                      (after_ts - self.LOOKBACK_SECONDS, after_ts)).fetchall()
+        finally:
+            connection.close()
+        found = 0
+        for row in rows:
+            if self.clock() > budget_end:
+                break
+            ok, got = self._process_row(source, dict(row), id_col, lease_holder)
+            found += got
+        return found
 
     LEASE_MIN_TTL = 600.0
 
@@ -1893,7 +1992,8 @@ class SpecSteward:
             found += len(self.evaluate(row["intent_id"]).get("new_findings") or [])
         return found
 
-    def _page(self, name: str, query: str, params: tuple, limit: int) -> list[sqlite3.Row]:
+    def _page(self, name: str, query: str, params: tuple, limit: int,
+              holder: str | None = None) -> list[sqlite3.Row]:
         """Rotating pagination over (created_at, intent_id): every row is
         reached within a few audits, the oldest never starve the rest."""
         position = self.store.cursor(name)
@@ -1903,14 +2003,16 @@ class SpecSteward:
                              "ORDER BY created_at, intent_id LIMIT ?",
                              (*params, after_ts, after_ts, after_id, limit)).fetchall()
         if not rows and position:
-            self.store.set_cursor(name, {})       # wrapped: the next audit starts over
+            # wrapped: the next audit starts over (only while this run owns the lease)
+            self.store.set_cursor(name, {}, lease=("reconcile", holder) if holder else None, now=self.clock())
         return rows
 
     def _integrity_audit(self, budget_end: float, limit: int, holder: str | None = None) -> int:
         """Daily, bounded: stale open intents and spec feature-id integrity."""
         now, found = self.clock(), 0
         stale = self._page("audit:stale", "SELECT intent_id, task_ref, repo, created_at FROM intents WHERE "
-                           "state = 'open' AND completed_at IS NULL AND created_at < ?", (now - 14 * 86400,), limit)
+                           "state = 'open' AND completed_at IS NULL AND created_at < ?", (now - 14 * 86400,), limit,
+                           holder)
         for row in stale:
             if self.clock() > budget_end:
                 break
@@ -1960,7 +2062,8 @@ class SpecSteward:
         only the durable stores."""
         found = 0
         rows = self._page("audit:orphans", "SELECT intent_id, task_ref, repo, owner, request_preview, created_at "
-                          "FROM intents WHERE state IN ('open', 'duplicate') AND created_at < ?", (now - 3600,), limit)
+                          "FROM intents WHERE state IN ('open', 'duplicate') AND created_at < ?", (now - 3600,), limit,
+                          holder)
         for row in rows:
             if self.clock() > budget_end:
                 break

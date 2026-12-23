@@ -1184,8 +1184,8 @@ def test_r1_lease_has_no_reentry_and_stale_runs_cannot_move_cursors(world):
     assert steward.store.acquire_lease("reconcile", "h1", 60, clock())
     assert not steward.store.acquire_lease("reconcile", "h1", 60, clock())     # same holder: no re-entry
     assert steward.run_cycle()["status"] == "skipped_overlap"
-    assert steward.store.set_cursor("scan:direct", {"ts": 1}, lease=("reconcile", "other")) is False
-    assert steward.store.set_cursor("scan:direct", {"ts": 1}, lease=("reconcile", "h1")) is True
+    assert steward.store.set_cursor("scan:direct", {"ts": 1}, lease=("reconcile", "other"), now=clock()) is False
+    assert steward.store.set_cursor("scan:direct", {"ts": 1}, lease=("reconcile", "h1"), now=clock()) is True
 
 
 def test_r1_scanner_does_not_advance_past_a_failed_settlement(world, monkeypatch):
@@ -1441,3 +1441,125 @@ def test_r2_mcp_app_wires_the_supervisor_to_the_async_path():
     src = inspect.getsource(mcp_app)
     assert "direct_tasks.on_settled = lambda task: spec_steward.settle_async(" in src
     assert "spec_steward.on_task_settled(" not in src
+
+
+# =============================================================================
+# Independent review round 3 (Codex) regressions
+# =============================================================================
+
+@pytest.mark.parametrize("bad", [{"interval_seconds": float("inf")}, {"interval_seconds": None},
+                                 {"repos": 7}, {"mode": ["x"]}])
+def test_r3_any_malformed_specguard_section_leaves_it_off(bad):
+    from terminal_mcp.config import _safe_specguard_config
+    assert _safe_specguard_config({"specguard": {"enabled": True, **bad}}).enabled is False
+
+
+def test_r3_interrupted_duplicate_merge_is_repaired_by_the_scan(world, monkeypatch):
+    steward, muse = world["steward"], world["muse"]
+    root = intake(steward, key="a", text="Fix WGT-F001 duplicate auto reply.\n- the bot must reply once",
+                  impact={"module": ["autobot"]})
+    real = steward.on_amendment
+
+    def crash(**kw):
+        raise RuntimeError("power cut")
+    monkeypatch.setattr(steward, "on_amendment", crash)
+    task = muse.submit("WGT-F001 Auto Bot trả lời trùng.\n- reply must not be blocked by Forward",
+                       title="autobot", source="chatgpt", idempotency_key="m-dup",
+                       context=json.dumps({"trace": {"repo": REPO, "impact": {"module": ["autobot"]}}}))
+    out = steward.on_intake(source="chatgpt->muse", request_key=f"muse:{task['id']}", task_ref=task["id"],
+                            target=f"muse/{task['id']}", text=task["prompt"], title="autobot",
+                            metadata={"context": json.dumps({"trace": {"repo": REPO,
+                                                                       "impact": {"module": ["autobot"]}}})})
+    assert out.get("error") == "RuntimeError"                  # the merge really was interrupted
+    texts = [c["text"] for c in steward.store.criteria_of(root["intent_id"])]
+    assert not any("blocked by Forward" in t for t in texts)
+    monkeypatch.setattr(steward, "on_amendment", real)
+    steward.run_cycle()
+    texts = [c["text"] for c in steward.store.criteria_of(root["intent_id"])]
+    assert any("blocked by Forward" in t for t in texts)
+
+
+def test_r3_unknown_features_are_capped(world):
+    steward = world["steward"]
+    out = steward.on_intake(source="chatgpt", request_key="f", task_ref="dt_f", target="hp/x", text="x",
+                            title=None, metadata={"trace": {"feature": [f"WGT-F{n:03d}" for n in range(100, 400)]}})
+    assert len(out["feature_ids"]) == 20
+
+
+def test_r3_long_criteria_stay_distinct_and_overflow_is_loud():
+    base = "the export must include " + "y" * 1200
+    got = S.extract_criteria("", [base + " A", base + " B"])
+    assert len(got) == 2 and got[0] != got[1] and S.criterion_sha(got[0]) != S.criterion_sha(got[1])
+    with pytest.raises(ValueError):
+        S.extract_criteria("", [f"c{n} must hold" for n in range(S.MAX_CRITERIA + 1)])
+
+
+def test_r3_a_late_committed_muse_row_behind_the_cursor_is_still_traced(world):
+    steward, muse = world["steward"], world["muse"]
+    first = muse.submit("Fix WGT-F003 albums", title="a", source="chatgpt", idempotency_key="m-1")
+    steward.run_cycle()
+    # a writer stamped its time before the cursor moved, committed after
+    late = muse.submit("Fix WGT-F002 picker", title="b", source="chatgpt", idempotency_key="m-late")
+    connection = sqlite3.connect(muse.path)
+    cursor_ts = steward.store.cursor("scan:muse")["ts"]
+    connection.execute("UPDATE muse_tasks SET updated_at = ? WHERE id = ?", (cursor_ts - 5, late["id"]))
+    connection.commit()
+    connection.close()
+    steward.run_cycle()
+    assert steward.store.intent_by_task(late["id"]) is not None
+
+
+def test_r3_credentials_in_provenance_are_never_stored(world):
+    steward = world["steward"]
+    steward.on_intake(source="password=hunter22", request_key="k", task_ref="dt_p", target="hp/x", text="x",
+                      title=None, metadata={"trace": {"change_kind": "token=ghp_abcdefghijklmnopqrstuvwxyz0123"}})
+    raw = b"".join(p.read_bytes() for p in world["tmp"].glob("steward.db*"))
+    assert b"hunter22" not in raw and b"ghp_abcdefghij" not in raw
+    assert steward.store.intent_by_task("dt_p")["change_kind"] == "unknown"
+
+
+def test_r3_a_malformed_muse_row_cannot_starve_later_rows(world, monkeypatch):
+    steward, muse = world["steward"], world["muse"]
+    bad = muse.submit("x", title="bad", source="chatgpt", idempotency_key="m-bad",
+                      context=json.dumps({"trace": {"features": 42}}))
+    good = muse.submit("Fix WGT-F003 albums", title="good", source="chatgpt", idempotency_key="m-good")
+    real = steward.on_intake
+
+    def broken(**kw):
+        if kw.get("task_ref") == bad["id"]:
+            return {"recorded": False, "error": "TypeError"}
+        return real(**kw)
+    monkeypatch.setattr(steward, "on_intake", broken)
+    for _ in range(4):
+        steward.run_cycle()
+    assert steward.store.intent_by_task(good["id"]) is not None
+    assert "INTAKE_FAILED" in kinds(steward)
+    monkeypatch.setattr(steward, "on_intake", real)
+    out = steward.on_intake(source="chatgpt->muse", request_key="m-x", task_ref="muse_x", target="muse/x",
+                            text="y", title=None, metadata={"context": json.dumps({"trace": {"features": 42}})})
+    assert out["recorded"] is True                       # malformed trace fields are ignored, not fatal
+
+
+def test_r3_event_driven_muse_intake_reads_acceptance_inside_a_context_string(world):
+    steward = world["steward"]
+    out = steward.on_intake(source="chatgpt->muse", request_key="m1", task_ref="muse_1", target="muse/1",
+                            text="Fix WGT-F003", title=None,
+                            metadata={"context": json.dumps({"acceptance": ["Preserve all existing albums"]})})
+    texts = [c["text"] for c in steward.store.criteria_of(out["intent_id"])]
+    assert texts == ["Preserve all existing albums"]
+
+
+def test_r3_trailing_pipe_is_optional_in_the_matrix():
+    with_pipe = S.parse_feature_matrix("| WGT-F001 Picker | VERIFIED |\n", "WGT-F")
+    without = S.parse_feature_matrix("| WGT-F001 Picker | VERIFIED\n", "WGT-F")
+    assert with_pipe["WGT-F001"].status_text == without["WGT-F001"].status_text == "VERIFIED"
+
+
+def test_r3_a_retired_criterion_asked_for_again_is_reinstated(world):
+    steward = world["steward"]
+    out = intake(steward, key="k1", text="WGT-F002 picker.\n- picker must be searchable")
+    steward.store.retire_criterion(out["criteria"][0], "dlg_owner_42", 0)
+    again = steward.on_amendment(source="chatgpt", request_key="again", amends="dt_k1",
+                                 text="- picker must be searchable")
+    assert again["criteria"] == out["criteria"]
+    assert [c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"])] == out["criteria"]
