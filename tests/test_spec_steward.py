@@ -3566,3 +3566,43 @@ def test_orf_r2_a_list_never_crosses_from_one_pr_body_into_the_next(world):
                   "body": f"- Preserve existing PIN and user data ({ac2})\n- keeps the lockout"}
     complete(steward, "dt_pin", "TMCP-DONE: #73 #74")
     assert added_findings(steward) == []
+
+
+# --- Owner Requirement First: independent review round 3 (codex-review-orf-3) --
+
+def test_orf_r3_pr_reference_overflow_never_resolves(world):
+    steward, gh, _ = _pin_world(world, 80, "Added behavior: mandatory PIN rotation")
+    for n in range(1, S.MAX_PR_REFS + 1):
+        gh.prs[n] = {**merged_pr(n, ["docs/REQUIREMENTS.md"]), "body": "Added behavior: none"}
+    complete(steward, "dt_pin", "TMCP-DONE: " + " ".join(f"#{n}" for n in range(1, S.MAX_PR_REFS + 1)) + " #80")
+    assert len(added_findings(steward, state="proposed")) == 1      # #80 is past the cap: not read
+
+
+def test_orf_r3_clipped_completion_reason_never_resolves(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[81] = {**merged_pr(81, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}."}
+    complete(steward, "dt_pin", "TMCP-DONE #81\nAdded behavior: mandatory phone confirmation")
+    assert len(added_findings(steward, state="proposed")) == 1
+    steward.store.update_intent(out["intent_id"], evaluated_at=None)
+    with steward.store._tx() as c:      # the only settlement now holds a reason clipped at the limit
+        c.execute("UPDATE settlements SET reason = ?", ("v" * S.MAX_SETTLEMENT_REASON,))
+    steward.evaluate(out["intent_id"])
+    assert len(added_findings(steward, state="proposed")) == 1
+
+
+def test_orf_r3_coverage_is_decided_per_key_regardless_of_source_order(world):
+    for first, second in (("owner:2026-12-23/LOCKOUT", "owner:2026-12-23/lockout"),
+                          ("owner:2026-12-23/lockout", "owner:2026-12-23/LOCKOUT")):
+        steward, gh = world["build"](store_path=world["tmp"] / f"k-{first[-1]}.db"), world["gh"]
+        out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]},
+                     approvals=["owner:2026-12-23/lockout"])
+        ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+        gh.prs[82] = {**merged_pr(82, ["app/routes/login.js"]),
+                      "body": f"Covers {ac1}.\nAdded behavior: mandatory SMS ({first})"}
+        gh.prs[83] = {**merged_pr(83, ["docs/REQUIREMENTS.md"]),
+                      "body": f"Covers {ac2}.\nAdded behavior: mandatory SMS ({second})"}
+        complete(steward, "dt_pin", "TMCP-DONE: #82 #83")
+        assert len(added_findings(steward, state="proposed")) == 1

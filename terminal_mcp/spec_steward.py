@@ -784,6 +784,7 @@ _NEGATED = re.compile(r"(?i)\b(?:not|never|without|no|unapproved|unauthori[sz]ed
                       r"chưa|không)\b")
 MAX_ADDED_ITEMS = 20
 MAX_PR_BODY = 20000          # a body at this length was clipped by the resolver
+MAX_SETTLEMENT_REASON = 2000  # likewise for a stored completion reason
 
 
 def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
@@ -2785,7 +2786,7 @@ class SpecSteward:
                 return None
             done_at = float(completed_at or self.clock())
             changed = self.store.record_settlement(intent["intent_id"], task_ref, str(outcome).upper(), done_at,
-                                                   redact(reason or "")[:2000], self.clock())
+                                                   redact(reason or "")[:MAX_SETTLEMENT_REASON], self.clock())
             if task_ref == intent["task_ref"] and (intent["completed_at"] is None
                                                    or intent["outcome"] != str(outcome).upper()):
                 self.store.update_intent(intent["intent_id"], completed_at=done_at, outcome=str(outcome).upper())
@@ -2822,8 +2823,8 @@ class SpecSteward:
         settled = self.store.settlements_of(intent_id)
         reason = "\n".join(x["reason"] for x in settled)
         read_rev = intent["rev"]
-        refs = extract_pr_refs(reason + " " + json.dumps(intent["evidence"].get("prs", [])),
-                               intent["repo"])[:MAX_PR_REFS]
+        all_refs = extract_pr_refs(reason + " " + json.dumps(intent["evidence"].get("prs", [])), intent["repo"])
+        refs = all_refs[:MAX_PR_REFS]
         prs: list[dict[str, Any]] = []
         unavailable = False
         for repo, number in refs:
@@ -2900,9 +2901,13 @@ class SpecSteward:
                         finding("SCOPE_DRIFT", {"declared_modules": declared["module"],
                                                 "actual_modules": actual["module"], "outside_scope": extra})
             uncovered = self._criteria_coverage(intent, corpus, prs, exempt, now, new)
-            self._added_behavior(intent, [reason, *(pr.get("body") for pr in prs)], prs, now, new,
-                                 complete=not unavailable and all(pr.get("body") is not None
-                                                                  and len(pr["body"]) < MAX_PR_BODY for pr in prs))
+            # Absence only resolves on complete evidence: every PR read (none
+            # past the reference cap), no body or reason clipped.
+            complete = (not unavailable and len(all_refs) <= MAX_PR_REFS
+                        and all(len(x["reason"]) < MAX_SETTLEMENT_REASON for x in settled)
+                        and all(pr.get("body") is not None and len(pr["body"]) < MAX_PR_BODY for pr in prs))
+            self._added_behavior(intent, [x["reason"] for x in settled] + [pr.get("body") for pr in prs],
+                                 prs, now, new, complete=complete)
             if spec is not None:
                 merged = [pr for pr in prs if pr.get("merged")]
                 green = merged and all(pr.get("ci") in ("DONE", UNKNOWN) for pr in merged) and not uncovered
@@ -2986,6 +2991,9 @@ class SpecSteward:
         patterns += [re.compile(r"(?<![\w.])ac:" + c["sha"][:8] + r"(?![\w-])") for c in crits]
         patterns += [re.compile(r"(?<![\w.:/#-])" + re.escape(ref) + r"(?![\w:/-]|\.[\w.:/-])")
                      for ref in intent["approvals"] if ref]
+        # One decision per normalized key: open if ANY report of it is
+        # uncovered, whatever order the sources came in.
+        by_key: dict[str, tuple[str, bool]] = {}
         for item in items[:MAX_ADDED_ITEMS]:
             key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:{_added_key(item)}"
             # A citation counts unless a negation sits just before it
@@ -2993,6 +3001,10 @@ class SpecSteward:
             # ("PIN login without phone confirmation") does not cancel it.
             covered = any(not _NEGATED.search(re.split(r"[(,;]", item[max(0, m.start() - 40):m.start()])[-1])
                           for pattern in patterns for m in pattern.finditer(item))
+            seen = by_key.get(key)
+            if seen is None or (seen[1] and not covered):
+                by_key[key] = (item, covered)     # keep (and show) an uncovered report
+        for key, (item, covered) in by_key.items():
             if covered:
                 self.store.resolve_finding(key, now)
                 continue
