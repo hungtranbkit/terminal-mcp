@@ -6,6 +6,7 @@
     terminal-mcp-steward check-candidate --db STEWARD.db --repo owner/name=/abs/checkout
         --head REF [--base REF]       (base default: last accepted release)
     terminal-mcp-steward accept-release --db STEWARD.db --repo owner/name=/abs/checkout --ref REF --by WHO
+    terminal-mcp-steward retire --db STEWARD.db --repo owner/name --feature ID --approval REF --by WHO
     terminal-mcp-steward report --db STEWARD.db
     terminal-mcp-steward health --db STEWARD.db
 
@@ -57,6 +58,12 @@ def main(argv: list[str] | None = None) -> int:
     acc.add_argument("--repo", required=True)
     acc.add_argument("--ref", required=True)
     acc.add_argument("--by", required=True, help="who accepted this release (release owner)")
+    ret = sub.add_parser("retire", help="release owner: record that a feature is retired on purpose")
+    ret.add_argument("--db", required=True)
+    ret.add_argument("--repo", required=True, help="owner/name")
+    ret.add_argument("--feature", required=True)
+    ret.add_argument("--approval", required=True, help="existing approval reference (dlg_…, scope:…)")
+    ret.add_argument("--by", required=True)
     for name in ("report", "health"):
         sub.add_parser(name).add_argument("--db", required=True)
     args = parser.parse_args(argv)
@@ -90,6 +97,15 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"error": str(exc)}))
             return 2
         print(json.dumps({"accepted": sha, "ref": args.ref, "repo": repo, "by": args.by}))
+        return 0
+    if args.cmd == "retire":
+        import time
+        try:
+            StewardStore(args.db).record_retirement(args.repo, args.feature, args.approval, args.by, time.time())
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}))
+            return 2
+        print(json.dumps({"retired": args.feature, "repo": args.repo, "approval": args.approval, "by": args.by}))
         return 0
     steward = SpecSteward(StewardStore(args.db), StewardConfig(enabled=True))
     print(json.dumps(steward.report() if args.cmd == "report" else steward.health(), indent=2,

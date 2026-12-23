@@ -629,6 +629,7 @@ def test_a_follow_up_for_an_unknown_intent_is_an_orphan_never_dropped(world):
     orphan = [f for f in steward.store.findings() if f["kind"] == "ORPHAN_REQUEST"][0]
     assert orphan["action"] == "ask_muse" and orphan["detail"]["amends"] == "dt_gone"
     assert orphan["detail"]["request_sha256"] and "must stay" in orphan["detail"]["request_preview"]
+    assert steward.store.orphans()[0]["amends"] == "dt_gone"
 
 
 def test_dedupe_retains_every_distinct_criterion_on_the_root(world):
@@ -753,7 +754,7 @@ def zgh(tmp_path):
             "ZGH-F004": {"owner": "muse:zgh-release", "expected": "a Test2 album is forwarded to the same group",
                          "tests": [{"path": "tests/album.test.cjs", "name": "Test2 album stays in the same group"}],
                          "markers": [{"path": "app/LiveCanaryLane.java", "contains": "void forwardSameGroupAlbum(",
-                                      "disabled_if": "ALBUM_ENABLED\\s*=\\s*false"}],
+                                      "disabled_if": "ALBUM_ENABLED = false"}],
                          "qa_required": True}}}))
     (root / "docs/SPEC.md").write_text(ZGH_SPEC)
     (root / "app/LiveCanaryLane.java").write_text(LANE)
@@ -859,17 +860,19 @@ def test_zgh_recovery_resolves_findings_and_retirement_needs_approval(zgh):
     result = steward.check_release("acme/zgh", "HEAD")    # differs from `tested` only by the inventory
     assert result["findings"] == [] and steward.report()["withheld_features"] == []
     assert "TEST_REMOVED" not in kinds(steward, "proposed")
-    # a deletion is only accepted with an explicit, approved retirement intent
+    # a deletion is accepted only when the release owner records the retirement
     gone = candidate(root, "retire", {"tests/album.test.cjs": None,
                                       "app/LiveCanaryLane.java": LANE.replace("forwardSameGroupAlbum", "x")})
     assert steward.check_release("acme/zgh", gone)["withheld"] == ["ZGH-F004"]
-    steward.on_intake(source="chatgpt", request_key="retire-1", task_ref="dt_r1", target="hp/zgh",
-                      text="Retire ZGH-F004", metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire"}})
-    assert steward.check_release("acme/zgh", gone)["withheld"] == ["ZGH-F004"]          # no approval yet
     steward.on_intake(source="chatgpt", request_key="retire-2", task_ref="dt_r2", target="hp/zgh",
                       text="Retire ZGH-F004", metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire",
                                                                   "feature": "ZGH-F004",
                                                                   "approvals": ["dlg_owner_42"]}})
+    assert steward.check_release("acme/zgh", gone)["withheld"] == ["ZGH-F004"]   # a request is not a decision
+    assert "RETIREMENT_REQUESTED" in kinds(steward)
+    with pytest.raises(ValueError):
+        steward.store.record_retirement("acme/zgh", "ZGH-F004", "yes", "release-owner", 0)
+    steward.store.record_retirement("acme/zgh", "ZGH-F004", "dlg_owner_42", "release-owner", 0)
     retired = steward.check_release("acme/zgh", gone)
     assert retired["withheld"] == [] and "ZGH-F004" in retired["retired"]
 
@@ -1005,7 +1008,8 @@ def test_r1_reversed_criteria_are_distinct():
     b = "Copy invoices from production to staging"
     assert S.criterion_sha(a) != S.criterion_sha(b)
     assert len(S.extract_criteria("", [a, b])) == 2
-    assert S.criterion_sha("Must  keep, the PIN!") == S.criterion_sha("must keep the pin")
+    assert S.criterion_sha("Must  keep the PIN!") == S.criterion_sha("must keep the pin")
+    assert S.criterion_sha("Amount must be < 100") != S.criterion_sha("Amount must be > 100")
 
 
 def test_r1_mixed_bullets_and_prose_keep_both():
@@ -1034,19 +1038,17 @@ def test_r1_approvals_must_be_explicit_references():
     assert S.approval_refs("no") == [] and S.approval_refs(True) == []
 
 
-def test_r1_retirement_covers_only_declared_features(zgh):
+def test_r1_retirement_is_only_what_the_release_owner_recorded(zgh):
     root, steward = zgh
     gone = candidate(root, "retire2", {"tests/album.test.cjs": None, "tests/forward.test.cjs": None})
     steward.on_intake(source="chatgpt", request_key="r", task_ref="dt_r", target="hp/zgh",
                       text="Retire ZGH-F004 but keep ZGH-F001 exactly as is",
                       metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire", "feature": "ZGH-F004",
-                                          "approvals": ["dlg_owner_42"]}})
+                                          "approvals": ["approval:nonexistent"]}})
+    assert set(steward.check_release("acme/zgh", gone)["withheld"]) == {"ZGH-F001", "ZGH-F004"}
+    steward.store.record_retirement("acme/zgh", "ZGH-F004", "dlg_owner_42", "release-owner", 0)
     result = steward.check_release("acme/zgh", gone)
-    assert "ZGH-F004" in result["retired"] and "ZGH-F001" in result["withheld"]
-    steward.on_intake(source="chatgpt", request_key="r2", task_ref="dt_r2", target="hp/zgh",
-                      text="Retire ZGH-F001", metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire",
-                                                                  "feature": "ZGH-F001", "approvals": [True]}})
-    assert "ZGH-F001" in steward.check_release("acme/zgh", gone)["withheld"]
+    assert "ZGH-F004" in result["retired"] and result["withheld"] == ["ZGH-F001"]
 
 
 def test_r1_reflog_style_refs_resolve_instead_of_mass_removal(zgh):
@@ -1156,8 +1158,11 @@ def test_r1_orphan_keeps_its_declared_acceptance(world):
                       text="Additional requirements",
                       metadata={"trace": {"amends": "dt_none", "acceptance": ["album must keep all photos",
                                                                               "caption must stay"]}})
-    orphan = [f for f in steward.store.findings() if f["kind"] == "ORPHAN_REQUEST"][0]
-    assert orphan["detail"]["criteria"] == ["album must keep all photos", "caption must stay"]
+    orphan = steward.store.orphans()[0]
+    assert orphan["criteria"] == ["album must keep all photos", "caption must stay"]
+    many = [f"criterion number {n} must hold " + "x" * 200 for n in range(300)]
+    steward.on_amendment(source="chatgpt", request_key="o2", amends="dt_none", text="more", acceptance=many)
+    assert len([o for o in steward.store.orphans() if len(o["criteria"]) == 300]) == 1
 
 
 def test_r1_amending_task_evidence_is_used(world):
@@ -1223,3 +1228,216 @@ def test_r1_dispatch_attempts_are_bounded_even_when_submit_fails(world):
     steward.muse_submit = failing
     steward._dispatch_gaps(limit=20)
     assert len(attempts) == 20
+
+
+# =============================================================================
+# Independent review round 2 (Codex) regressions
+# =============================================================================
+
+def test_r2_an_orphan_muse_row_does_not_stop_the_scan(world):
+    steward, muse = world["steward"], world["muse"]
+    muse.submit("follow-up", title="t", source="chatgpt", idempotency_key="m-o",
+                context=json.dumps({"trace": {"amends": "dt_never"}}))
+    later = muse.submit("Fix WGT-F003 albums", title="albums", source="chatgpt", idempotency_key="m-2")
+    steward.run_cycle()
+    steward.run_cycle()
+    assert steward.store.intent_by_task(later["id"]) is not None
+    assert steward.store.cursor("scan:muse").get("id") == later["id"]
+    assert len(steward.store.orphans()) == 1
+
+
+def test_r2_retiring_a_criterion_does_not_wedge_evaluation(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="k1", text="WGT-F002 picker.\n- picker must be searchable\n- picker must scroll")
+    steward.store.retire_criterion(out["criteria"][1], "dlg_owner_42", 0)
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = out["criteria"][0]
+    assert complete(steward, "dt_k1", "done #41")["evaluated"] is True
+    with pytest.raises(ValueError):
+        steward.store.retire_criterion(out["criteria"][0], "no", 0)
+
+
+def test_r2_amendment_settling_first_does_not_own_the_completion(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="k1", text="WGT-F002 picker.\n- picker must be searchable")
+    follow = steward.on_amendment(source="chatgpt", request_key="f", amends="dt_k1",
+                                  text="- picker must remember the group", task_ref="dt_k2")
+    complete(steward, "dt_k2", "could not finish", outcome="FAILED")
+    intent = steward.store.intent_by_task("dt_k1")
+    assert intent["completed_at"] is None and intent["outcome"] is None
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = f"{out['criteria'][0]} {follow['criteria'][0]}"
+    complete(steward, "dt_k1", "TMCP-DONE #41")
+    intent = steward.store.intent_by_task("dt_k1")
+    assert intent["outcome"] == "DONE" and "CRITERION_UNCOVERED" not in kinds(steward, "proposed")
+
+
+def test_r2_a_settlement_during_evaluation_keeps_it_pending(world, monkeypatch):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="k1", text="WGT-F002 picker.\n- picker must be searchable")
+    follow = steward.on_amendment(source="chatgpt", request_key="f", amends="dt_k1",
+                                  text="- picker must remember the group", task_ref="dt_k2")
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = out["criteria"][0]
+    real = steward._criteria_coverage
+
+    def racing(*a, **k):
+        steward.store.record_settlement(steward.store.intent_by_task("dt_k1")["intent_id"], "dt_k2", "DONE", 2.0,
+                                        f"{follow['criteria'][0]} covered", 2.0)
+        return real(*a, **k)
+    monkeypatch.setattr(steward, "_criteria_coverage", racing)
+    assert complete(steward, "dt_k1", "done #41").get("superseded") is True
+    monkeypatch.setattr(steward, "_criteria_coverage", real)
+    steward.run_cycle()
+    assert "CRITERION_UNCOVERED" not in kinds(steward, "proposed")
+
+
+def test_r2_amending_task_finishing_later_is_read_by_the_scan(world):
+    steward, gh = world["steward"], world["gh"]
+    tid = add_direct(world, "k1", "WGT-F002 picker", reason="TMCP-DONE #41")
+    out = intake(steward, key="k1", text="WGT-F002 picker.\n- picker must be searchable", task_ref=tid)
+    follow = steward.on_amendment(source="chatgpt", request_key="f", amends=tid,
+                                  text="- picker must remember the group", task_ref="dt_00000000000000k2")
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = out["criteria"][0]
+    steward.run_cycle()
+    assert "CRITERION_UNCOVERED" in kinds(steward, "proposed")
+    time.sleep(0.01)
+    add_direct(world, "k2", "follow-up", reason=f"TMCP-DONE {follow['criteria'][0]} tests/picker.test.js")
+    steward.run_cycle()
+    assert "CRITERION_UNCOVERED" not in kinds(steward, "proposed")
+
+
+def test_r2_reaccepting_an_older_release_makes_it_current(zgh):
+    root, steward = zgh
+    a = git(root, "rev-parse", "vc380")
+    b = candidate(root, "rel-b", {"README.md": "b\n"})
+    steward.clock.now += 1
+    steward.accept_release("acme/zgh", b, "owner")
+    steward.clock.now += 1
+    steward.accept_release("acme/zgh", a, "owner")      # rollback to A
+    assert steward.store.last_release("acme/zgh") == a
+
+
+def test_r2_a_missing_tree_object_is_an_error_not_an_absence(zgh, monkeypatch):
+    root, steward = zgh
+    head = candidate(root, "c9", {"README.md": "q\n"})
+    import subprocess
+    real_run = subprocess.run
+
+    def flaky(argv, *a, **k):
+        if "ls-tree" in argv and "tests/album.test.cjs" in argv:
+            return subprocess.CompletedProcess(argv, 128, "", "fatal: bad tree object")
+        return real_run(argv, *a, **k)
+    monkeypatch.setattr(subprocess, "run", flaky)
+    result = steward.check_release("acme/zgh", head)
+    assert result["error"] == "CHECK_FAILED" and result["findings"] == []
+
+
+def test_r2_check_budget_is_enforced_inside_a_feature(zgh, monkeypatch):
+    root, steward = zgh
+    head = candidate(root, "c10", {"README.md": "r\n"})
+    ticks = iter(range(0, 100000, 50))
+    monkeypatch.setattr(S.time, "monotonic", lambda: float(next(ticks)))
+    assert S.check_candidate(root, "vc380", head, budget_seconds=120)["error"] == "CHECK_BUDGET_EXCEEDED"
+
+
+def test_r2_an_oversized_inventory_is_refused_not_truncated(zgh):
+    root, steward = zgh
+    inv = json.loads((root / ".projectflow/feature_inventory.json").read_text())
+    inv["features"]["ZGH-F004"]["tests"] = [{"path": "tests/album.test.cjs", "name": f"t{n}"} for n in range(201)]
+    git(root, "checkout", "-q", "-B", "huge", "vc380")
+    (root / ".projectflow/feature_inventory.json").write_text(json.dumps(inv))
+    git(root, "commit", "-qam", "huge inventory")
+    assert S.check_candidate(root, "huge", "huge")["error"] == "INVENTORY_TOO_LARGE"
+
+
+def test_r2_sensitive_request_keys_and_contact_details_are_not_stored(world):
+    steward = world["steward"]
+    steward.on_intake(source="chatgpt", request_key="token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                      task_ref="dt_s1", target="hp/x",
+                      text="WGT-F002 call the customer at 0912 345 678 or a.b@example.com",
+                      title=None, metadata={})
+    steward.on_amendment(source="chatgpt", request_key="password=hunter22", amends="dt_none", text="x")
+    raw = b"".join(p.read_bytes() for p in world["tmp"].glob("steward.db*"))
+    for needle in (b"ghp_abcdefghij", b"hunter22", b"0912 345 678", b"a.b@example.com"):
+        assert needle not in raw, needle
+    again = steward.on_intake(source="chatgpt", request_key="token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                              task_ref="dt_s1", target="hp/x", text="WGT-F002 call", title=None, metadata={})
+    assert again["replayed"] is True
+
+
+def test_r2_muse_context_acceptance_survives_an_empty_column(world):
+    steward, muse = world["steward"], world["muse"]
+    task = muse.submit("Fix WGT-F003 albums", title="albums", source="chatgpt", idempotency_key="m-a",
+                       context=json.dumps({"acceptance": ["albums must keep every photo"]}))
+    steward.run_cycle()
+    texts = [c["text"] for c in steward.store.criteria_of(steward.store.intent_by_task(task["id"])["intent_id"])]
+    assert "albums must keep every photo" in texts
+
+
+def test_r2_stale_audit_paginates(world):
+    steward, clock = world["steward"], world["clock"]
+    for n in range(5):
+        intake(steward, key=f"s{n}", text=f"WGT-F00{n} thing {n}")
+    clock.now += 20 * 86400
+    seen = set()
+    for _ in range(3):
+        steward._integrity_audit(clock.now + 60, 2)
+        seen |= {f["intent_id"] for f in steward.store.findings() if f["kind"] == "STALE_INTENT"}
+    assert len(seen) == 5
+
+
+def test_r2_dispatch_reaches_actionable_findings_behind_informational_ones(world):
+    steward = world["steward"]
+    steward.config.mode = "propose"
+    for n in range(600):
+        steward.store.upsert_finding(f"UNTRACED_TASK:u{n}", "UNTRACED_TASK", intent_id=None, task_ref=None,
+                                     feature_id=None, repo=None, detail={}, now=1.0)
+    steward.store.upsert_finding("MISSED_SPEC_UPDATE:z", "MISSED_SPEC_UPDATE", intent_id=None, task_ref=None,
+                                 feature_id=None, repo=None, detail={}, now=2.0)
+    sent = []
+    steward.muse_submit = lambda **kw: sent.append(kw) or {"id": "muse_1"}
+    steward._dispatch_gaps(limit=20)
+    assert [k["idempotency_key"] for k in sent] == ["steward:MISSED_SPEC_UPDATE:z"]
+
+
+def test_r2_lease_lost_mid_run_stops_without_writing(world, monkeypatch):
+    steward = world["steward"]
+    for n in range(3):
+        add_direct(world, f"l{n}", "x")
+    monkeypatch.setattr(steward.store, "renew_lease", lambda *a, **k: False)
+    run = steward.run_cycle()
+    assert run["status"] == "lease_lost"
+
+
+def test_r2_lease_ownership_uses_the_injected_clock(world):
+    steward, clock = world["steward"], world["clock"]
+    assert steward.store.acquire_lease("reconcile", "h", 60, clock())
+    assert steward.store.set_cursor("x", {"a": 1}, lease=("reconcile", "h"), now=clock())
+    assert not steward.store.set_cursor("x", {"a": 2}, lease=("reconcile", "h"), now=clock() + 61)
+
+
+def test_r2_supervisor_event_dropped_on_a_full_queue_is_recovered_by_the_timer(world):
+    import queue
+    steward, gh = world["steward"], world["gh"]
+    tid = add_direct(world, "w1", "WGT-F002 picker", reason="TMCP-DONE #41")
+    out = intake(steward, key="w1", text="WGT-F002 picker.\n- picker must be searchable", task_ref=tid)
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = out["criteria"][0]
+    steward._settle_queue = queue.Queue(maxsize=1)
+    steward._settle_queue.put(("other", "DONE", 1.0, ""))
+    steward._worker = type("Alive", (), {"is_alive": lambda self: True})()
+    assert steward.settle_async(tid, outcome="DONE", completed_at=1.0, reason="TMCP-DONE #41") is False
+    assert steward.store.intent_by_task(tid)["completed_at"] is None
+    steward.run_cycle()
+    assert steward.store.intent_by_task(tid)["completed_at"] is not None
+    assert "PROPOSED_STATUS" in kinds(steward)
+
+
+def test_r2_mcp_app_wires_the_supervisor_to_the_async_path():
+    import inspect
+    from terminal_mcp import mcp_app
+    src = inspect.getsource(mcp_app)
+    assert "direct_tasks.on_settled = lambda task: spec_steward.settle_async(" in src
+    assert "spec_steward.on_task_settled(" not in src
