@@ -1,0 +1,44 @@
+{
+  "schema": "tmcp-traceability/1",
+  "repo": "hungtranbkit/terminal-mcp",
+  "feature_prefix": "TMCP-F",
+  "spec": "docs/REQUIREMENTS.md",
+  "also_update": [
+    "docs/CHATGPT_USAGE.md",
+    "docs/SPECGUARD.md"
+  ],
+  "changelog": "docs/REQUIREMENTS.md#19-feature-history--checkpoints",
+  "context": "PROJECT_CONTEXT.md",
+  "handoff": [
+    "HANDOFF-work-v1.md"
+  ],
+  "test_matrix": "docs/REQUIREMENTS.md#17-testing--acceptance-matrix",
+  "knowledge": ".projectflow/knowledge/KNOWLEDGE_STATE.json",
+  "agent_guide": "docs/CHATGPT_USAGE.md",
+  "impact_markers": {
+    "api": [
+      "terminal_mcp/mcp_app.py",
+      "terminal_mcp/compact_tools.py",
+      "terminal_mcp/dashboard.py"
+    ],
+    "data": [
+      "_store.py",
+      "store.py",
+      "/migrations/",
+      ".sql"
+    ],
+    "config": [
+      "terminal_mcp/config.py",
+      "config.yaml",
+      "config.example.yaml",
+      "deploy/"
+    ],
+    "ux": [
+      "terminal_mcp/static/",
+      "terminal_mcp/templates/",
+      "dashboard"
+    ]
+  },
+  "name": "Terminal MCP – SpecGuard V1",
+  "inventory": ".projectflow/feature_inventory.json"
+}

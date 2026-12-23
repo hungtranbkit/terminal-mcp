@@ -426,6 +426,42 @@ def build_mcp(service: TerminalService | None = None,
                               local_node_id=lambda: getattr(controller, "local_node_id", None),
                               node_sync=controller)
     compact_tools.task_labels = task_labels
+    # SpecGuard V1, formerly Spec & Task Steward (docs/SPECGUARD.md): off unless configured; then
+    # dry_run unless mode=propose. Advisory at intake, never a gate.
+    spec_steward = None
+
+    def _steward_muse_submit(**kw):
+        store = _muse_store()
+        if store is None:
+            raise RuntimeError("MUSE_QUEUE_UNAVAILABLE")
+        return store.submit(**kw)
+
+    if terminal.config.spec_steward.enabled:
+        try:
+            from .ci_resolver import make_ci_resolver, parse_allowlist
+            from .muse_queue import default_muse_db_path
+            from .spec_steward import (GhPrResolver, SpecSteward, StewardConfig, StewardStore,
+                                       default_steward_path)
+            cfg = terminal.config.spec_steward
+            allowed = parse_allowlist(os.environ.get("TERMINAL_MCP_CI_REPOS"))
+            spec_steward = SpecSteward(
+                StewardStore(os.environ.get("TERMINAL_MCP_STEWARD_DB") or default_steward_path()),
+                StewardConfig(**{name: getattr(cfg, name) for name in cfg.__dataclass_fields__}),
+                direct_db=getattr(getattr(direct_tasks, "store", None), "path", None),
+                muse_db=default_muse_db_path(),
+                pr_resolver=GhPrResolver(allowed) if allowed else None,
+                ci_resolver=make_ci_resolver(os.environ),
+                muse_submit=_steward_muse_submit)
+            if direct_tasks is not None:
+                # O(1) enqueue on the supervisor tick; evidence is fetched on
+                # SpecGuard's own worker thread, never inside the tick.
+                direct_tasks.on_settled = lambda task: spec_steward.settle_async(
+                    task["task_id"], outcome=str(task.get("state")), completed_at=task.get("completed_at"),
+                    reason=task.get("reason"))
+        except Exception:  # noqa: BLE001 -- traceability must never block startup
+            _LOGGER.exception("SpecGuard V1 unavailable")
+            spec_steward = None
+    compact_tools.spec_steward = spec_steward
     recovery = recovery or RecoveryEngine(terminal.session_registry, controller, terminal.leases,
                                           terminal.config.auto_recovery)
     recovery.loop = recovery.loop or RecoveryLoop(
@@ -3814,7 +3850,15 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
                 idempotency_key=request_key)
         except MuseQueueError as exc:
             return {"error": exc.code, "detail": exc.detail, "target": MUSE_TARGET}
+        steward = None
+        if spec_steward is not None and not task.get("deduplicated"):
+            # ChatGPT -> Muse delegation: record intent + provenance now
+            # (event-driven); the steward's scan is the fallback.
+            steward = spec_steward.on_intake(
+                source=f"{source}->muse", request_key=f"muse:{task['id']}", task_ref=task["id"],
+                target=f"muse/{task['id']}", text=prompt, title=title, metadata=meta)
         return {"status": "TASK_ACCEPTED", "task_id": task["id"],
+                **({"steward": steward} if steward else {}),
                 "target": MUSE_TARGET, "session": MUSE_TARGET,
                 "task_status": task["status"],
                 "deduplicated": bool(task.get("deduplicated")),
@@ -6758,6 +6802,7 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     server.headless_manager = compact_tools.headless
     server.direct_task_supervisor = direct_tasks
     server.task_labels = task_labels
+    server.spec_steward = spec_steward
     server.compact_tools = compact_tools
     server.session_reconciler = session_reconciler
     compact_tools.lifecycle_lookup = session_reconciler.lifecycle_for

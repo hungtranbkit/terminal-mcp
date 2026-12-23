@@ -32,6 +32,22 @@ item to a stronger status than the evidence supports):
   missing.
 - **PLANNED** — requested/spec'd, no code yet.
 - **DEPRECATED** — superseded; kept only for backward compatibility.
+- **REQUESTED / APPROVED / IN_PROGRESS / DEPLOYED** — lifecycle words a
+  new row may also use. The Spec & Task Steward maps every word above
+  onto one lifecycle (requested → approved → in_progress → implemented →
+  verified_live → deployed; PLANNED = requested, PARTIAL/TESTING =
+  in_progress/implemented, IMPLEMENTED_NOT_LIVE_VERIFIED = implemented,
+  VERIFIED = verified_live) and never proposes a status stronger than the
+  evidence: merged + CI green ⇒ implemented at most; verified_live and
+  deployed need live/release evidence and are never inferred.
+
+**Feature IDs.** Every row of the fast-scan matrix below starts with a
+stable ID `TMCP-Fnnn`. IDs are never reused or renumbered; a new feature
+gets the next free number in a new row (status REQUESTED until approved).
+Tasks, PRs and commits reference the ID (e.g. `TMCP-F066`) so the steward
+can link a delegated task to the feature it changes. The machine-readable
+pointer to this file, the test matrix, the changelog and the module map
+is `.projectflow/traceability.json`.
 
 Facts below were pulled directly from this repo's own code/tests/config
 at the time of writing (tool count from `tests/test_server.py`'s exact
@@ -51,8 +67,19 @@ file count from `ls tests/*.py`), not recalled from memory.
    `VERIFIED_DONE` (queue) or `INTEGRATED` (integration handoff).
 3. **Exempt:** a task that is purely refactor/chore with no behavior/
    contract change. Mark its metadata `"docs_exempt": "refactor"` (or
-   `"chore"`). A task that changes behavior but "forgot" docs is never
-   exempt.
+   `"chore"`, or `"read_only"` for an audit). A task that changes behavior
+   but "forgot" docs is never exempt. Exempt tasks need no extra approval
+   and no spec edit.
+3a. **Intent before or with the task.** A delegation that adds or changes
+   behavior names its feature ID(s) and intended behavior when it is
+   delegated (`trace` metadata, see `docs/SPECGUARD.md` and
+   `docs/CHATGPT_USAGE.md`); a feature that has no row yet gets one with
+   status REQUESTED in the same PR. Spec + test evidence are updated
+   before the task is closed as verified. Normal in-scope completion needs
+   no further approval. SpecGuard V1 (formerly Spec & Task Steward) records each intent,
+   detects duplicates/overlap/scope drift/missed updates, and proposes —
+   it never edits this file, never changes an approved expected behavior
+   and never marks a task DONE.
 4. `queue_engine.py`'s dispatch text reminds the worker to read this
    file; `integration_reviewer.py`'s pre-merge gate checks that a
    behavior-changing Handoff's `changed_paths` includes
@@ -67,74 +94,75 @@ file count from `ls tests/*.py`), not recalled from memory.
 
 | Feature | Status |
 |---|---|
-| Session ops (list/status/tail/capture/send/send_keys/bindings) | VERIFIED |
-| Session lifecycle (create/detach/delete/kill/reopen) | VERIFIED |
-| Rename Session + stable identity/alias redirect | VERIFIED |
-| Persistent Session Registry (recoverable/history) | VERIFIED |
-| Local Linux tmux backend | VERIFIED |
-| Remote Linux node (RemoteNodeClient + node-agent) | VERIFIED |
-| macOS worker node | VERIFIED |
-| Windows native/ConPTY backend | VERIFIED |
-| Dashboard: auth (Cloudflare Access + CSRF) | VERIFIED |
-| Dashboard: session tabs, live terminal/output/input | VERIFIED |
-| Dashboard: fullscreen/mobile behavior | VERIFIED |
-| Dashboard: permissions (grant) UI | VERIFIED |
-| Dashboard: web terminal (xterm.js) | VERIFIED |
-| Dashboard: session lifecycle actions (kill/reopen/create) | VERIFIED |
-| Dashboard: rename UI | VERIFIED |
-| Dashboard: per-session Task Manager | VERIFIED |
-| Dashboard: Global Task Inbox | VERIFIED |
-| Dashboard: Supervisor/Coordinator panel | VERIFIED |
-| Dashboard: Integration lane view (in Supervisor panel) | VERIFIED |
-| Dashboard: AI Usage panel (read-only, local AI Usage Monitor) | VERIFIED |
-| Dashboard: shared Archify diagrams (source-backed, durable HTML history) | VERIFIED — real upstream runtime + Chromium acceptance, 2026-09-24 |
-| Notes / Ideas store (kho ghi chú: MCP `note_*` + `/dashboard/notes`) | VERIFIED |
-| Notes surface application-layer auth (webauth session or verified CF Access) | VERIFIED |
-| Dashboard: Requirements/Feature Matrix link | VERIFIED |
-| Worktree Janitor (reclaim isolated task worktrees) | VERIFIED LOCALLY — executor/router/review pipeline implemented; safe default observe_only + dry_run; 240 tests pass, production auto-delete remains opt-in |
-| Read-only repo access for external agents (`repo_*` MCP tools) | VERIFIED (V1, read-only) |
-| Prompt delivery / acceptance gate (`delivery_gate.py`) | VERIFIED (advisory default; enforce opt-in) |
-| Permissions: read/input grants + effective permissions | VERIFIED |
-| Reliable prompt submission (press-enter, DELIVERY_UNKNOWN, idempotency) | VERIFIED |
-| Supervisor v1 (watch/poll/state machine) | VERIFIED |
-| Supervisor v2 (decision/claim/approve/execute) | VERIFIED |
-| Supervisor v1/v2 in THIS deployment right now | 0 watches/policies configured (inert; see §6) |
-| Persistent Task Queue v2 (state machine + CRUD) | VERIFIED |
-| Persist-before-dispatch | VERIFIED |
-| Coordinator Agent gate | VERIFIED |
-| Coordinator: session-state/git-diverged/smoke-test checks | VERIFIED |
-| Coordinator: doc-update gate (this convention) | VERIFIED |
-| Auto-dispatch background loop (code+tests) | VERIFIED_LIVE (`config.queue.enabled=true` in production — the loop process is real and running) |
-| Auto-dispatch enabled on any real session (incl. window/window2) | NOT ENABLED — 0 of 17 real lanes have `auto_dispatch_enabled` set (confirmed live, 2026-09-07); see Backlog for the exact blocker |
-| 3-role pipeline (Coding A/B + Integration Agent) | VERIFIED (disposable only) |
-| Integration Agent: event-driven WAIT/wake posture | VERIFIED (`integration_loop.py`, `config.integration_loop.enabled=false` by default — not yet turned on for a real project) |
-| Task Migration / Load Balancing | VERIFIED |
-| Task Migration: dedicated Move-Task UI | VERIFIED |
-| Task Manager: priority-edit/reorder UI (↑/↓, queued tasks) | VERIFIED |
-| Session-to-session coordination via structured handoff (not direct chat) | VERIFIED |
-| Node/fleet: scheduler (`choose_node`) | VERIFIED |
-| Node/fleet: LAN discovery | VERIFIED |
-| Node/fleet: Cloudflare Tunnel node connect | VERIFIED |
-| Node/fleet: SSH bootstrap node connect | VERIFIED |
-| Watchdog (session/node drop detection) | VERIFIED |
-| Session Knowledge Store (capture/search/checkpoint) | VERIFIED |
-| Windows renderer: real VT100/pyte screen-state emulation | VERIFIED |
-| Live disposable E2E: burst enqueue + rename + migrate + restart | VERIFIED |
-| Live remote-node (dell-5530) auto-dispatch smoke test | NOT YET RUN (this task's own required next step) |
-| Direct-send verification: continued-polling ack evidence (P0 fix) | VERIFIED locally; NOT YET DEPLOYED to dell-5530 |
-| `terminal_create_session(initial_prompt)` double-echo (shell sessions) | FIXED, 2026-09-07 (`lifecycle.py`'s own real readiness signal) |
-| AI Usage (read-only, local AI Usage Monitor integration) | VERIFIED_LIVE (real browser smoke, real live data) |
-| Work efficiency telemetry (per-task counters + aggregation/savings) | IMPLEMENTED_NOT_LIVE_VERIFIED (runtime-driven rows + tests; not yet attached in a live deployment — the attach call is the coordinator's central wiring) |
-| Token-efficiency benchmark (18 real bugs from git + 2 synthetic) | MEASURED, 2026-09-14 — headline verdict **FAIL** against its own pre-registered bar; see `docs/TOKEFF_BENCHMARK.md` |
+| TMCP-F001 Session ops (list/status/tail/capture/send/send_keys/bindings) | VERIFIED |
+| TMCP-F002 Session lifecycle (create/detach/delete/kill/reopen) | VERIFIED |
+| TMCP-F003 Rename Session + stable identity/alias redirect | VERIFIED |
+| TMCP-F004 Persistent Session Registry (recoverable/history) | VERIFIED |
+| TMCP-F005 Local Linux tmux backend | VERIFIED |
+| TMCP-F006 Remote Linux node (RemoteNodeClient + node-agent) | VERIFIED |
+| TMCP-F007 macOS worker node | VERIFIED |
+| TMCP-F008 Windows native/ConPTY backend | VERIFIED |
+| TMCP-F009 Dashboard: auth (Cloudflare Access + CSRF) | VERIFIED |
+| TMCP-F010 Dashboard: session tabs, live terminal/output/input | VERIFIED |
+| TMCP-F011 Dashboard: fullscreen/mobile behavior | VERIFIED |
+| TMCP-F012 Dashboard: permissions (grant) UI | VERIFIED |
+| TMCP-F013 Dashboard: web terminal (xterm.js) | VERIFIED |
+| TMCP-F014 Dashboard: session lifecycle actions (kill/reopen/create) | VERIFIED |
+| TMCP-F015 Dashboard: rename UI | VERIFIED |
+| TMCP-F016 Dashboard: per-session Task Manager | VERIFIED |
+| TMCP-F017 Dashboard: Global Task Inbox | VERIFIED |
+| TMCP-F018 Dashboard: Supervisor/Coordinator panel | VERIFIED |
+| TMCP-F019 Dashboard: Integration lane view (in Supervisor panel) | VERIFIED |
+| TMCP-F020 Dashboard: AI Usage panel (read-only, local AI Usage Monitor) | VERIFIED |
+| TMCP-F021 Dashboard: shared Archify diagrams (source-backed, durable HTML history) | VERIFIED — real upstream runtime + Chromium acceptance, 2026-09-24 |
+| TMCP-F022 Notes / Ideas store (kho ghi chú: MCP `note_*` + `/dashboard/notes`) | VERIFIED |
+| TMCP-F023 Notes surface application-layer auth (webauth session or verified CF Access) | VERIFIED |
+| TMCP-F024 Dashboard: Requirements/Feature Matrix link | VERIFIED |
+| TMCP-F025 Worktree Janitor (reclaim isolated task worktrees) | VERIFIED LOCALLY — executor/router/review pipeline implemented; safe default observe_only + dry_run; 240 tests pass, production auto-delete remains opt-in |
+| TMCP-F026 Read-only repo access for external agents (`repo_*` MCP tools) | VERIFIED (V1, read-only) |
+| TMCP-F027 Prompt delivery / acceptance gate (`delivery_gate.py`) | VERIFIED (advisory default; enforce opt-in) |
+| TMCP-F028 Permissions: read/input grants + effective permissions | VERIFIED |
+| TMCP-F029 Reliable prompt submission (press-enter, DELIVERY_UNKNOWN, idempotency) | VERIFIED |
+| TMCP-F030 Supervisor v1 (watch/poll/state machine) | VERIFIED |
+| TMCP-F031 Supervisor v2 (decision/claim/approve/execute) | VERIFIED |
+| TMCP-F032 Supervisor v1/v2 in THIS deployment right now | 0 watches/policies configured (inert; see §6) |
+| TMCP-F033 Persistent Task Queue v2 (state machine + CRUD) | VERIFIED |
+| TMCP-F034 Persist-before-dispatch | VERIFIED |
+| TMCP-F035 Coordinator Agent gate | VERIFIED |
+| TMCP-F036 Coordinator: session-state/git-diverged/smoke-test checks | VERIFIED |
+| TMCP-F037 Coordinator: doc-update gate (this convention) | VERIFIED |
+| TMCP-F038 Auto-dispatch background loop (code+tests) | VERIFIED_LIVE (`config.queue.enabled=true` in production — the loop process is real and running) |
+| TMCP-F039 Auto-dispatch enabled on any real session (incl. window/window2) | NOT ENABLED — 0 of 17 real lanes have `auto_dispatch_enabled` set (confirmed live, 2026-09-07); see Backlog for the exact blocker |
+| TMCP-F040 3-role pipeline (Coding A/B + Integration Agent) | VERIFIED (disposable only) |
+| TMCP-F041 Integration Agent: event-driven WAIT/wake posture | VERIFIED (`integration_loop.py`, `config.integration_loop.enabled=false` by default — not yet turned on for a real project) |
+| TMCP-F042 Task Migration / Load Balancing | VERIFIED |
+| TMCP-F043 Task Migration: dedicated Move-Task UI | VERIFIED |
+| TMCP-F044 Task Manager: priority-edit/reorder UI (↑/↓, queued tasks) | VERIFIED |
+| TMCP-F045 Session-to-session coordination via structured handoff (not direct chat) | VERIFIED |
+| TMCP-F046 Node/fleet: scheduler (`choose_node`) | VERIFIED |
+| TMCP-F047 Node/fleet: LAN discovery | VERIFIED |
+| TMCP-F048 Node/fleet: Cloudflare Tunnel node connect | VERIFIED |
+| TMCP-F049 Node/fleet: SSH bootstrap node connect | VERIFIED |
+| TMCP-F050 Watchdog (session/node drop detection) | VERIFIED |
+| TMCP-F051 Session Knowledge Store (capture/search/checkpoint) | VERIFIED |
+| TMCP-F052 Windows renderer: real VT100/pyte screen-state emulation | VERIFIED |
+| TMCP-F053 Live disposable E2E: burst enqueue + rename + migrate + restart | VERIFIED |
+| TMCP-F054 Live remote-node (dell-5530) auto-dispatch smoke test | NOT YET RUN (this task's own required next step) |
+| TMCP-F055 Direct-send verification: continued-polling ack evidence (P0 fix) | VERIFIED locally; NOT YET DEPLOYED to dell-5530 |
+| TMCP-F056 `terminal_create_session(initial_prompt)` double-echo (shell sessions) | FIXED, 2026-09-07 (`lifecycle.py`'s own real readiness signal) |
+| TMCP-F057 AI Usage (read-only, local AI Usage Monitor integration) | VERIFIED_LIVE (real browser smoke, real live data) |
+| TMCP-F058 Work efficiency telemetry (per-task counters + aggregation/savings) | IMPLEMENTED_NOT_LIVE_VERIFIED (runtime-driven rows + tests; not yet attached in a live deployment — the attach call is the coordinator's central wiring) |
+| TMCP-F059 Token-efficiency benchmark (18 real bugs from git + 2 synthetic) | MEASURED, 2026-09-14 — headline verdict **FAIL** against its own pre-registered bar; see `docs/TOKEFF_BENCHMARK.md` |
 
-| Fleet audit aggregation read path (blg_178d7b6506b7) | TESTING (35 tests green; no real 2-node run, not deployed) |
+| TMCP-F060 Fleet audit aggregation read path (blg_178d7b6506b7) | TESTING (35 tests green; no real 2-node run, not deployed) |
 
-| Runbook Registry retrieval from the worker dispatch flow | TESTING (39 unit+integration tests green; not yet exercised on a live lane, not deployed) |
+| TMCP-F061 Runbook Registry retrieval from the worker dispatch flow | TESTING (39 unit+integration tests green; not yet exercised on a live lane, not deployed) |
 
-| Supervisor node-aware watch identity/routing (P1) | TESTING (24 new + 152 adjacent tests green; live read-only routing check on hp-linux) |
-| Unified Task System §20 (Kanban/PM/Planner/git isolation/Phase A-E) | VERIFIED — see §20 itself for the exact per-slice scope |
-| Work Mode: a planner claim briefs itself (similar-bug retrieval + module context pack, paths verified) | VERIFIED (V1) |
-| Work Mode: the budget and the gate constrain a REAL run (dogfood, `dogfood` runbook) | VERIFIED (dogfood; see its own "what is not claimed" note) |
+| TMCP-F062 Supervisor node-aware watch identity/routing (P1) | TESTING (24 new + 152 adjacent tests green; live read-only routing check on hp-linux) |
+| TMCP-F063 Unified Task System §20 (Kanban/PM/Planner/git isolation/Phase A-E) | VERIFIED — see §20 itself for the exact per-slice scope |
+| TMCP-F064 Work Mode: a planner claim briefs itself (similar-bug retrieval + module context pack, paths verified) | VERIFIED (V1) |
+| TMCP-F065 Work Mode: the budget and the gate constrain a REAL run (dogfood, `dogfood` runbook) | VERIFIED (dogfood; see its own "what is not claimed" note) |
+| TMCP-F066 Terminal MCP – SpecGuard V1 (was: Spec & Task Steward / Living Spec & Task Traceability): intent + versioned criteria intake, change classification, dedup/overlap, evidence and release-inventory reconciliation, 15-min timer + daily audit | IMPLEMENTED_NOT_LIVE_VERIFIED (off by default; dry_run; isolated tests + controller-host dry-run canary, not enabled in production) |
 
 ---
 
@@ -1040,6 +1068,7 @@ list (`main` branch):
 | `ee479f1` | Final live disposable E2E (rename + Task Manager) |
 | `fa5e661` | Coordinator production-readiness pass + auto-dispatch loop |
 | `d345524` | Dashboard Supervisor/Coordinator panel + Global Task Inbox |
+| (branch `agent/claude/spec-steward-v1-20261223`) | Terminal MCP – SpecGuard V1 (TMCP-F066; feature IDs TMCP-F001..F066 added to the fast-scan matrix) |
 
 Dates are real commit timestamps (`git log --format=%ci`), not restated
 here to avoid drift — `git log <sha> -1` is the authoritative source.
@@ -4317,6 +4346,76 @@ and was correctly left `KEY_NOT_ALLOWED` rather than widened for this.
   (Backlog item 1, unchanged); `approved_auto_continue` live test.
 - **Trace:** see this file's own commit.
 
+### Terminal MCP – SpecGuard V1 (TMCP-F066)
+
+Official name since 2026-12-23. Earlier names, kept as aliases with the
+same ID and history: *Spec & Task Steward*, *Living Spec & Task
+Traceability*. Module, table and config names keep the `spec_steward`
+spelling; `specguard:` is accepted as the config key and
+`terminal-mcp-specguard` as the CLI.
+
+
+- **Goal / user value:** the owner delegates only through ChatGPT or Muse
+  and never edits a spec by hand; every delegated behavior change still
+  ends with an honest spec/test/changelog entry, duplicates and overlaps
+  are caught at intake, and a task that forgot its spec update is found
+  without a resident LLM session.
+- **Status:** IMPLEMENTED_NOT_LIVE_VERIFIED — `spec_steward.enabled=false`
+  by default; when enabled, `mode=dry_run` by default.
+- **Scope / flow:** intake inside the ingress call (`terminal_turn`
+  start/supervise, ChatGPT→Muse submit) records source, request key,
+  parent, owner/target, repo, feature IDs, intended behavior and an impact
+  map (module/api/data/config/ux/dependencies/testcases, `unknown` where not
+  given) and returns an advisory (`steward`: duplicate_of / attach_to /
+  overlaps). Completion: the supervisor's `on_settled` hook plus a
+  cursor-based scan of `direct_tasks`/`muse_tasks` every 900 s compare
+  the actual PR diff (read-only `gh api`, CI via `ci_resolver`) against the
+  declared intent. Daily bounded integrity audit.
+- **Findings:** MISSED_SPEC_UPDATE, SCOPE_DRIFT, DUPLICATE_WRITER,
+  MISSING_FEATURE_LINK, CI_FAILED, FALSE_DONE_RISK, EVIDENCE_MISSING,
+  STATUS_AHEAD_OF_EVIDENCE (ask Muse in `propose` mode, once per finding);
+  CONFLICTING_SPEC (owner decision); OVERLAP, UNKNOWN_FEATURE,
+  UNTRACED_TASK, IMPACT_UNDECLARED, PR_NOT_MERGED, PROPOSED_STATUS,
+  SPEC_UNAVAILABLE, STALE_INTENT (informational).
+- **UI route/screen:** none (report via `terminal-mcp-steward report`).
+- **API/tool/command:** `trace` metadata on `terminal_turn`
+  start/supervise; `terminal-mcp-specguard {reconcile,check-candidate,accept-release,report,health}`
+  (alias `terminal-mcp-steward`); per-task `specguard` view in
+  `terminal_turn action=supervise_status`.
+- **Config/permission:** `spec_steward:` in the controller config
+  (`enabled`, `mode`, `interval_seconds` 900, `batch_limit`,
+  `budget_seconds`, `daily_audit_hour`, `trace_since`, `repos`,
+  `target_repos`); PR/CI lookups only for `TERMINAL_MCP_CI_REPOS`.
+- **Data/schema/migration:** new `spec_steward.db` (intents,
+  intent_requests, findings, cursors, runs, lease); additive only, no
+  existing table changed. Request text is redacted and clipped; only its
+  sha256 is kept whole.
+- **Acceptance/tests/evidence:** `tests/test_spec_steward.py`;
+  `docs/SPECGUARD.md` (design, ingress audit, canary, pilots).
+- **Silent-loss protection:** every approved intent and every later
+  amendment (follow-up, Muse handoff, duplicate request) is a versioned
+  receipt; acceptance criteria get stable IDs (`<intent>.acN`) and are
+  never dropped by dedupe; uncovered criteria, orphan requests, removed or
+  disabled behavior, removed/skipped/weakened tests, a dropped inventory
+  entry or spec row, and QA evidence that does not name the exact candidate
+  are flagged even when the suite is green, routed to the owner, and keep
+  the feature from verified until proven or explicitly retired with an
+  approval reference. Expected behavior is never changed to match a
+  regression; deletion approval is never inferred.
+- **Change classification:** multi-label at intake (bug, feature, upgrade,
+  refactor, security, data, release, chore, docs, read_only; declared
+  `trace.change_class` wins, else EN/VI cues, else `unknown`); reconciled
+  against the diff (CHANGE_CLASS_MISMATCH).
+- **Known limitations:** dedup is deterministic (feature IDs + impact +
+  token overlap), not semantic; a duplicate phrased with no shared feature,
+  module or vocabulary is reported later as OVERLAP/UNTRACED at most.
+  Plain `send`/`send_wait` creates no task row and is not traced (audit
+  rows only). Historical tasks before `trace_since` are counted, not
+  judged.
+- **Dependencies:** direct_task supervisor, muse_queue, ci_resolver,
+  redaction, ProjectFlow knowledge map, integration_reviewer heuristic.
+- **Trace:** branch `agent/claude/spec-steward-v1-20261223`.
+
 ### Living-requirements convention itself
 
 - **Goal / user value:** any agent reads ONE file and knows what the
@@ -4329,7 +4428,9 @@ and was correctly left `KEY_NOT_ALLOWED` rather than widened for this.
   `IntegrationReviewGate.review()` checks a behavior-changing Handoff's
   `changed_paths` for a `docs/REQUIREMENTS.md` touch, returning
   `REWORK_REQUIRED` if missing (skipped when the originating task's
-  metadata declares `docs_exempt`).
+  metadata declares `docs_exempt`). Those checks cover only the legacy
+  queue; for `dt_` supervised tasks and Muse tasks the convention is
+  reconciled by SpecGuard V1 (TMCP-F066), report-only/advisory.
 - **UI route/screen:** none yet (a link inside the Dashboard Task
   Manager is PLANNED).
 - **API/tool/command:** none dedicated — enforcement is inline in the

@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import codex_folder_trust_prompt
+from .orchestration_policy import EXECUTOR_OWNER_REQUIREMENT_FIRST
 from .redaction import redact_text
 from .status import codex_rate_limit_model_switch_menu
 
@@ -209,7 +210,8 @@ def completion_instruction(task_id: str) -> str:
     return (
         f"[Terminal MCP supervised task {task_id}] Work autonomously until the WHOLE task "
         "is complete; ending a turn does not end the task and you will be asked to "
-        "continue. Only when every completion criterion is met and verified, print a "
+        f"continue. {EXECUTOR_OWNER_REQUIREMENT_FIRST} "
+        "Only when every completion criterion is met and verified, print a "
         "final line made of the word TMCP-DONE, then a colon, then the task id "
         f"{task_id}. If you truly cannot proceed without a human, print TMCP-BLOCKED, a "
         "colon, the task id, a space and the reason instead."
@@ -868,6 +870,10 @@ class DirectTaskSupervisor:
         self._tail = tail
         self._activate = activate
         self._send_guarded = send_guarded
+        #: Optional completion hook (Spec & Task Steward): called once per
+        #: task when a tick settles it. Tasks finished outside a tick
+        #: (complete/cancel) are picked up by the steward's own scan.
+        self.on_settled: Callable[[dict[str, Any]], Any] | None = None
         self._admit = admit
         self._repo_probe = repo_probe
         self._admit_first_dispatch = admit_first_dispatch
@@ -1046,6 +1052,11 @@ class DirectTaskSupervisor:
                 _log.exception("direct task tick failed for %s", task.get("task_id"))
                 continue
             counts[task["state"]] = counts.get(task["state"], 0) + 1
+            if task.get("completed_at") is not None and self.on_settled is not None:
+                try:
+                    self.on_settled(task)
+                except Exception:  # noqa: BLE001 -- traceability never stalls supervision
+                    _log.exception("on_settled hook failed for %s", task.get("task_id"))
             try:  # event-driven: a finished task wakes its dependents now
                 self._wake_dependents(task)
             except Exception:  # noqa: BLE001
