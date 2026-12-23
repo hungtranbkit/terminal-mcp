@@ -466,9 +466,9 @@ _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|re
                          r"retain|do not|don't|support|"
                          r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam|giữ|giu|đảm bảo|dam bao)\b")
 #: A heading that opens an acceptance list: every bullet under it is a criterion.
-_CRIT_SECTION = re.compile(r"(?i)^\s*(?:#+\s*|\*\*)?(?:acceptance(?:\s+criteria)?|AC|done when|definition of done|"
-                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)\b\s*+(?:\*\*)?+\s*+"
-                           r"(?:[:：]\s*+(?:\*\*)?+\s*+(.*))?$")
+_CRIT_SECTION = re.compile(r"(?i)^\s*+(?:#++\s*+)?(?:\*\*|__|\*|_)?(?:acceptance(?:\s+criteria)?|AC|done when|definition of done|"
+                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)(?![^\W_])\s*+(?:\*\*|__|\*|_)?+\s*+"
+                           r"(?:[:：]\s*+(?:\*\*|__|\*|_)?+\s*+(.*))?$")
 
 
 _WORD = re.compile(r"[\w]+", re.UNICODE)
@@ -733,7 +733,7 @@ def behavior_changing(changed_paths: list[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 INVENTORY_SCHEMA = "tmcp-feature-inventory/1"
-_SKIP = re.compile(r"(@pytest\.mark\.(skip|xfail)|pytest\.skip\(|\b(?:it|test|describe)\.(?:skip|todo)\(|"
+_SKIP = re.compile(r"(\bpytest\.mark\.(skip|xfail)|pytest\.skip\(|\b(?:it|test|describe)\.(?:skip|todo)\(|"
                    r"\bx(?:it|test|describe)\(|@Disabled\b|@Ignore\b|\bt\.skip\(|\{\s*+skip\s*+:\s*+true|"
                    r"@unittest\.(?:skip|expectedFailure)|\bskipTest\(|@(?:skip|skipIf|skipUnless)\b)")
 #: Skips that disable every test of a file (enclosing classes / describes
@@ -838,6 +838,9 @@ def _decorator_start(text: str, line_start: int, limit: int = 200) -> int:
             pending += _balance(line)          # perhaps inside a multi-line decorator
             pos = prev_start
             continue
+        if stripped and _is_comment(stripped):
+            pos = prev_start                   # a comment between decorators and the test
+            continue
         break
     return committed
 
@@ -870,10 +873,43 @@ def _enclosing_headers(text: str, decl_start: int) -> list[str]:
         line = text[prev_start:pos - 1]
         stripped = line.strip()
         pos = prev_start
+        if stripped.startswith("pytestmark") and _indent(line) <= _indent(decl):
+            out.append(_statement(text, prev_start))         # class-level pytestmark
         if stripped and not _is_comment(stripped) and _indent(line) < level:
             level = _indent(line)
             out.append(text[_decorator_start(text, prev_start):pos + len(line)])
     return out
+
+
+def _code_lines(block: str) -> str:
+    """The block without full-line comments: a commented-out assertion or
+    skip decorator counts for nothing."""
+    return "\n".join(line for line in block.split("\n") if not _is_comment(line.strip()))
+
+
+_PYTESTMARK = re.compile(r"^([ \t]*+)pytestmark[ \t]*+=", re.M)
+
+
+def _statement(text: str, start: int, limit: int = 50) -> str:
+    """The (possibly multi-line, bracketed) statement starting at `start`."""
+    out, pos, balance = [], start, 0
+    for _ in range(limit):
+        line, nxt = _line_at(text, pos)
+        out.append(line)
+        balance -= _balance(line)
+        if balance <= 0 or nxt > len(text):
+            break
+        pos = nxt
+    return "\n".join(out)
+
+
+def _module_skipped(text: str) -> bool:
+    if _FILE_SKIP.search(_code_lines(text)):
+        return True
+    for m in _PYTESTMARK.finditer(text):
+        if not m.group(1) and re.search(r"\b(?:skip|xfail)", _statement(text, m.start())):
+            return True       # module-level pytestmark, any layout
+    return False
 
 
 def _test_block(text: str, name: str) -> str | None:
@@ -890,6 +926,7 @@ def _test_block(text: str, name: str) -> str | None:
     return "\n".join([*headers, text[start:end]])
 
 
+_CALL_OPEN = re.compile(r"\b(?:it|test|describe|context|specify)(?:\.\w+)?[ \t]*+\([ \t]*+$")
 _DECL_PREFIX = re.compile(r"\b(?:def|fun|func|fn|void|function|sub|proc)[ \t]++$")
 
 
@@ -916,6 +953,11 @@ def _find_test(text: str, name: str) -> int:
             continue
         if _TEST_START.match(text, line_start) or _DECL_PREFIX.search(text[line_start:index]):
             return index
+        if before in "\"'`" and after == before and not text[line_start:index - 1].strip():
+            # test(\n  "title", ...): the call on the line above is the declaration
+            prev_start = text.rfind("\n", 0, max(line_start - 1, 0)) + 1
+            if line_start and _CALL_OPEN.search(text[prev_start:line_start - 1]):
+                return prev_start + _CALL_OPEN.search(text[prev_start:line_start - 1]).start()
         if first < 0 and not identifier:
             first = index      # a title in a multi-line call: test(\n  'title', ...)
     return first           # an identifier needs a declaration: a mere mention is not the test
@@ -1041,12 +1083,14 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
             if head_block is None:
                 flag("TEST_REMOVED", item, {"test": test})
                 continue
-            if _SKIP.search(head_block) or _FILE_SKIP.search(head_text):
+            head_code = _code_lines(head_block)
+            if _SKIP.search(head_code) or _module_skipped(head_text):
                 flag("TEST_SKIPPED", item, {"test": test})
-            base_block = _test_block(git_show(repo_root, base_ref, path) or "", name) or ""
-            if len(_ASSERT.findall(head_block)) < len(_ASSERT.findall(base_block)):
-                flag("TEST_WEAKENED", item, {"test": test, "base_assertions": len(_ASSERT.findall(base_block)),
-                                             "head_assertions": len(_ASSERT.findall(head_block))})
+            base_code = _code_lines(_test_block(git_show(repo_root, base_ref, path) or "", name) or "")
+            head_asserts, base_asserts = len(_ASSERT.findall(head_code)), len(_ASSERT.findall(base_code))
+            if head_asserts < base_asserts:
+                flag("TEST_WEAKENED", item, {"test": test, "base_assertions": base_asserts,
+                                             "head_assertions": head_asserts})
         for marker in feature.get("markers") or []:
             path, needle = marker.get("path"), marker.get("contains")
             item = f"marker:{path}::{needle}"
@@ -1447,14 +1491,17 @@ class StewardStore:
                       "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(task_ref) DO UPDATE SET outcome = excluded.outcome, "
                       "completed_at = excluded.completed_at, reason = excluded.reason, "
                       "recorded_at = excluded.recorded_at", (task_ref, intent_id, outcome, completed_at, reason, now))
-            c.execute("UPDATE intents SET evaluated_at = NULL, eval_attempts = 0, rev = rev + 1 WHERE intent_id = ?",
-                      (intent_id,))
+            c.execute("UPDATE intents SET evaluated_at = NULL, eval_attempts = 0, rev = rev + 1 WHERE intent_id = ? "
+                      "OR intent_id = (SELECT duplicate_of FROM intents WHERE intent_id = ?)", (intent_id, intent_id))
         return True
 
     def settlements_of(self, intent_id: str) -> list[dict[str, Any]]:
         with self._tx(write=False) as c:
-            rows = c.execute("SELECT * FROM settlements WHERE intent_id = ? ORDER BY completed_at, task_ref",
-                             (intent_id,)).fetchall()
+            # A root intent sees its duplicates' settlements too: evidence a
+            # duplicate task delivers counts for the merged criteria.
+            rows = c.execute("SELECT * FROM settlements WHERE intent_id = ? OR intent_id IN "
+                             "(SELECT intent_id FROM intents WHERE duplicate_of = ?) ORDER BY completed_at, task_ref",
+                             (intent_id, intent_id)).fetchall()
         return [dict(r) for r in rows]
 
     def settlement(self, task_ref: str) -> dict[str, Any] | None:
@@ -1998,7 +2045,12 @@ class SpecSteward:
                 self.store.update_intent(intent["intent_id"], completed_at=done_at, outcome=str(outcome).upper())
             elif not changed and intent["evaluated_at"] is not None:
                 return {"evaluated": False, "unchanged": True}
-            return self.evaluate(intent["intent_id"])
+            result = self.evaluate(intent["intent_id"])
+            if intent.get("duplicate_of"):
+                root = self.evaluate(intent["duplicate_of"])     # the root's coverage includes this evidence
+                result = {**result, "root": root,
+                          "new_findings": [*(result.get("new_findings") or []), *(root.get("new_findings") or [])]}
+            return result
         except Exception:  # noqa: BLE001 -- never breaks the caller
             _log.exception("SpecGuard completion hook failed")
             return {"failed": True}

@@ -2260,3 +2260,69 @@ def test_r15_the_zgh_and_py_release_checks_still_hold(pyrepo):
     root, steward = pyrepo
     head = py_candidate(root, "skipclass", PY_TESTS)
     assert py_kinds(steward, head) == set()
+
+
+# =============================================================================
+# Independent review round 16 (Codex) regressions
+# =============================================================================
+
+@pytest.mark.parametrize("heading", ["## **Acceptance criteria**", "### __Acceptance criteria__:", "*Done when*",
+                                     "## **Tiêu chí nghiệm thu**"])
+def test_r16_markdown_headings_with_emphasis_open_a_section(heading):
+    assert S.extract_criteria(f"{heading}\n- Export CSV\n- Import TSV") == ["Export CSV", "Import TSV"]
+
+
+def test_r16_a_duplicate_tasks_evidence_reaches_the_root(world):
+    steward, gh = world["steward"], world["gh"]
+    tid_a = add_direct(world, "dupA", "WGT-F002 picker", state="RUNNING", reason=None)
+    a = intake(steward, key="dupA", text="Fix WGT-F002 picker search.\n- search must be fast", task_ref=tid_a,
+               impact={"module": ["picker"]})
+    tid_b = add_direct(world, "dupB", "WGT-F002 picker", reason="TMCP-DONE #77 covers ac2")
+    b = steward.on_intake(source="muse", request_key="dupB", task_ref=tid_b, target="hp/wgt-claude",
+                          text="Fix WGT-F002 picker search.\n- search must be fast\n- search must keep favourites",
+                          title=None, metadata={"trace": {"repo": REPO, "impact": {"module": ["picker"]}}})
+    assert b.get("duplicate_of") == a["intent_id"]
+    settled = {s["task_ref"] for s in steward.store.settlements_of(a["intent_id"])}
+    steward.on_task_settled(tid_b, outcome="DONE", completed_at=world["clock"](), reason="TMCP-DONE #77 covers ac2")
+    settled = {s["task_ref"] for s in steward.store.settlements_of(a["intent_id"])}
+    assert tid_b in settled
+
+
+PY_SKIPS = '''import pytest
+
+
+def test_a():
+    assert one() == 1
+
+
+def test_b():
+    assert two() == 2
+'''
+
+
+def test_r16_commented_out_assertions_and_skip_comments_count_for_nothing():
+    text = PY_SKIPS.replace("    assert one() == 1", "    # assert one() == 1\n    pass")
+    assert len(S._ASSERT.findall(S._code_lines(S._test_block(text, "test_a")))) == 0
+    text = PY_SKIPS.replace("def test_b", "# @pytest.mark.skip(reason='old note')\ndef test_b")
+    assert not S._SKIP.search(S._code_lines(S._test_block(text, "test_a")))
+
+
+@pytest.mark.parametrize("variant", [
+    lambda t: t.replace("import pytest\n", "import pytest\npytestmark = [\n    pytest.mark.skip(reason='x'),\n]\n"),
+    lambda t: t.replace("def test_a", "@pytest.mark.skip(reason='x')\n# flaky on CI\ndef test_a"),
+])
+def test_r16_ordinary_pytest_skip_layouts_are_caught(variant):
+    text = variant(PY_SKIPS)
+    assert S._SKIP.search(S._code_lines(S._test_block(text, "test_a"))) or S._module_skipped(text)
+
+
+def test_r16_class_level_pytestmark_is_caught():
+    text = ("import pytest\n\n\nclass TestAlbums:\n    pytestmark = pytest.mark.skip(reason='x')\n\n"
+            "    def test_album(self):\n        assert ok()\n")
+    assert S._SKIP.search(S._code_lines(S._test_block(text, "test_album")))
+
+
+def test_r16_unchanged_multiline_js_test_is_found():
+    js = 'test(\n  "album",\n  () => {\n    expect(a).toBe(1);\n  }\n);\n'
+    block = S._test_block(js, "album")
+    assert block is not None and "expect(a)" in block
