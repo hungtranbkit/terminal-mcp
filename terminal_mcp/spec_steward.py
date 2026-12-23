@@ -799,8 +799,12 @@ def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
             continue
         found = [match.group(1).strip()] if match.group(1).strip() else []
         if not found:
+            # A label that is itself a list item owns only its nested items.
+            label_indent = len(line) - len(line.lstrip()) if _LIST_ITEM.match(line) else -1
             for nxt in lines[i + 1:]:
                 bullet = _LIST_ITEM.match(nxt)
+                if bullet and len(nxt) - len(nxt.lstrip()) <= label_indent:
+                    break                                # a sibling or parent bullet
                 if bullet:
                     found.append(bullet.group(1).strip())
                 elif found and nxt[:1] in (" ", "\t") and nxt.strip():
@@ -2987,6 +2991,9 @@ class SpecSteward:
         patterns += [re.compile(r"(?<![\w.])ac:" + c["sha"][:8] + r"(?![\w-])") for c in crits]
         patterns += [re.compile(r"(?<![\w.:/#-])" + re.escape(ref) + r"(?![\w:/-]|\.[\w.:/-])")
                      for ref in intent["approvals"] if ref]
+        # A flag its route already resolved is never reopened or re-sent.
+        settled = {f["finding_key"] for f in self.store.findings(intent_id=intent["intent_id"], state="resolved")
+                   if f["kind"] == "UNAPPROVED_ADDED_BEHAVIOR"}
         for item in list(dict.fromkeys(items))[:MAX_ADDED_ITEMS]:
             # A citation counts unless a negation sits just before it
             # ("not authorized by owner:x"); a negation elsewhere in the item
@@ -2998,6 +3005,8 @@ class SpecSteward:
             if covered:
                 continue
             key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:{_added_key(item)}"
+            if key in settled:
+                continue
             if self.store.upsert_finding(
                     key, "UNAPPROVED_ADDED_BEHAVIOR", intent_id=intent["intent_id"], task_ref=intent["task_ref"],
                     feature_id=(intent["feature_ids"] or [None])[0], repo=intent["repo"],

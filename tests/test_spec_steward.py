@@ -3732,3 +3732,23 @@ def test_orf_r9_a_narrower_re_settlement_never_clears(world):
     complete(steward, "dt_pin", "TMCP-DONE: #41 #42")
     complete(steward, "dt_pin", "TMCP-DONE: #42 (rechecked)")
     assert [f["detail"]["added"] for f in added_findings(steward, state="proposed")] == ["mandatory SMS"]
+
+
+# --- Owner Requirement First: independent review round 10 (codex-review-orf-10)
+
+def test_orf_r10_a_resolved_flag_is_never_reopened_or_resent(world):
+    steward, gh, _ = _pin_world(world, 100, "Added behavior: mandatory phone confirmation")
+    flag = added_findings(steward)[0]
+    steward.store.resolve_finding(flag["finding_key"], steward.clock())     # decided on its route
+    complete(steward, "dt_pin", "TMCP-DONE: #100 (re-check)")
+    assert [f["state"] for f in added_findings(steward)] == ["resolved"]
+
+
+def test_orf_r10_a_bulleted_label_owns_only_its_nested_items():
+    text = ("- Added behavior:\n  - None\n- Upgrade verification: existing PIN and data preserved\n"
+            "- Tests: all passed\n")
+    assert S.extract_added_behavior(text) == []
+    assert S.extract_added_behavior("- Added behavior:\n  - Mandatory PIN rotation\n- Tests: all passed") == [
+        "Mandatory PIN rotation"]
+    assert S.extract_added_behavior("Added behavior:\n- Mandatory PIN rotation\n- Phone confirmation") == [
+        "Mandatory PIN rotation", "Phone confirmation"]
