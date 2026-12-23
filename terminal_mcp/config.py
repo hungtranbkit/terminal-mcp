@@ -1148,6 +1148,25 @@ class FleetSyncConfig:
 
 
 @dataclass(frozen=True)
+class SpecStewardConfig:
+    """SpecGuard V1, formerly Spec & Task Steward (docs/SPECGUARD.md). Off by default; when on,
+    dry_run by default: it records intents and findings and reports, and
+    never edits a spec, a task state or a PR. `propose` additionally asks
+    Muse once per real gap (idempotent per finding)."""
+    enabled: bool = False
+    mode: str = "dry_run"
+    interval_seconds: int = 900
+    batch_limit: int = 200
+    budget_seconds: float = 20.0
+    daily_audit_hour: int = 3
+    daily_batch_limit: int = 1000
+    max_eval_attempts: int = 6
+    trace_since: float = 0.0
+    repos: dict = field(default_factory=dict)
+    target_repos: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class MaintenanceConfig:
     # P1 hardening item #9: periodic retention pruning (audit.db's
     # input_audit/idempotent_sends, supervisor.db's supervisor_actions --
@@ -1430,6 +1449,7 @@ class AppConfig:
     browser: BrowserGatewayConfig = BrowserGatewayConfig()
     ui_workflow: UiWorkflowConfig = UiWorkflowConfig()
     worktree_janitor: WorktreeJanitorConfig = WorktreeJanitorConfig()
+    spec_steward: SpecStewardConfig = SpecStewardConfig()
     prompt_delivery: PromptDeliveryConfig = PromptDeliveryConfig()
     work: WorkConfig = WorkConfig()
     session_lifecycle: SessionLifecycleConfig = SessionLifecycleConfig()
@@ -1902,6 +1922,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         browser=_load_browser_gateway_config(raw.get("browser", {})),
         ui_workflow=_load_ui_workflow_config(raw.get("ui_workflow", {})),
         worktree_janitor=_load_worktree_janitor_config(raw.get("worktree_janitor", {})),
+        spec_steward=_load_spec_steward_config(_specguard_section(raw)),
         prompt_delivery=_load_prompt_delivery_config(raw.get("prompt_delivery", {})),
         work=_load_work_config(raw.get("work", {})),
         session_lifecycle=_load_session_lifecycle_config(raw.get("session_lifecycle", {})),
@@ -2395,6 +2416,54 @@ def _load_work_config(raw: object) -> WorkConfig:
         lease_seconds=int(raw.get("lease_seconds", WorkConfig.lease_seconds)),
         max_revisions=revisions,
         no_progress_limit=int(raw.get("no_progress_limit", WorkConfig.no_progress_limit)))
+
+
+def _specguard_section(raw: dict) -> object:
+    """`specguard:` is the official key (Terminal MCP – SpecGuard V1);
+    `spec_steward:` stays accepted as an alias. Both at once is ambiguous."""
+    if "specguard" in raw and "spec_steward" in raw:
+        raise ValueError("configure either specguard or its alias spec_steward, not both")
+    return raw.get("specguard", raw.get("spec_steward", {}))
+
+
+def _load_spec_steward_config(raw: object) -> SpecStewardConfig:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("spec_steward must be a mapping")
+    unknown = set(raw) - set(SpecStewardConfig.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"spec_steward: unknown keys {sorted(unknown)}")
+    mode = str(raw.get("mode", "dry_run"))
+    if mode not in ("dry_run", "propose"):
+        raise ValueError("spec_steward.mode must be dry_run or propose")
+    interval = int(raw.get("interval_seconds", 900))
+    if not 60 <= interval <= 86_400:
+        raise ValueError("spec_steward.interval_seconds must be 60..86400")
+    hour = int(raw.get("daily_audit_hour", 3))
+    if not 0 <= hour <= 23:
+        raise ValueError("spec_steward.daily_audit_hour must be 0..23")
+    budget = float(raw.get("budget_seconds", 20.0))
+    if not 1 <= budget <= 300:
+        raise ValueError("spec_steward.budget_seconds must be 1..300")
+    batch, daily = int(raw.get("batch_limit", 200)), int(raw.get("daily_batch_limit", 1000))
+    if not (1 <= batch <= 5000 and 1 <= daily <= 20000):
+        raise ValueError("spec_steward batch limits out of range")
+    repos = raw.get("repos") or {}
+    targets = raw.get("target_repos") or {}
+    if not isinstance(repos, dict) or not all(
+            isinstance(k, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", k) and isinstance(v, str)
+            and os.path.isabs(os.path.expanduser(v)) for k, v in repos.items()):
+        raise ValueError("spec_steward.repos must map owner/repo to an absolute checkout path")
+    if not isinstance(targets, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                and v in repos for k, v in targets.items()):
+        raise ValueError("spec_steward.target_repos must map a session prefix to a configured repo")
+    return SpecStewardConfig(
+        enabled=bool(raw.get("enabled", False)), mode=mode, interval_seconds=interval,
+        batch_limit=batch, budget_seconds=budget, daily_audit_hour=hour, daily_batch_limit=daily,
+        max_eval_attempts=int(raw.get("max_eval_attempts", 6)),
+        trace_since=float(raw.get("trace_since", 0.0)),
+        repos={k: os.path.expanduser(v) for k, v in repos.items()}, target_repos=dict(targets))
 
 
 def _load_worktree_janitor_config(raw: object) -> WorktreeJanitorConfig:

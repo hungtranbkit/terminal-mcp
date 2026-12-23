@@ -1,0 +1,271 @@
+# Terminal MCP – SpecGuard V1 (TMCP-F066)
+
+Official name (owner-approved 2026-12-23). Earlier names, which keep the same
+feature ID, tables and history: **Spec & Task Steward**, **Living Spec &
+Task Traceability**. Code keeps the `spec_steward` spelling
+(`terminal_mcp/spec_steward.py`, `spec_steward.db`). Config key is
+`specguard:` (alias `spec_steward:`), CLI is `terminal-mcp-specguard`
+(alias `terminal-mcp-steward`). `health()` / `report()` / the per-task
+`specguard` view in `supervise_status` all carry the name and aliases.
+
+The owner delegates work only through ChatGPT or Muse and never edits a
+spec by hand. The steward keeps each repo's **existing** living spec honest
+without a resident LLM session:
+
+- **at delegation** it records what was asked (intent + provenance + impact
+  map) and matches it against active work;
+- **at completion** it compares what actually changed (PR diff, CI) with
+  what was declared;
+- **every 15 minutes** (fallback) and **once a day** (audit) it finds what
+  the event path missed.
+
+It proposes; it never edits a spec, never changes an approved expected
+behavior, never marks a task DONE, never touches `main`, and never assumes
+a device or live PASS. Status: IMPLEMENTED_NOT_LIVE_VERIFIED, off by
+default, `dry_run` by default.
+
+## 1. Per-repo standard (reuse, no second spec)
+
+Each repo keeps its own canonical files and points at them from one small
+manifest, `.projectflow/traceability.json` (the ProjectFlow directory the
+repo already uses):
+
+| key | meaning | terminal-mcp |
+|---|---|---|
+| `repo` | `owner/name` | `hungtranbkit/terminal-mcp` |
+| `feature_prefix` | stable feature-ID prefix | `TMCP-F` |
+| `spec` | the ONE canonical requirement/feature matrix | `docs/REQUIREMENTS.md` |
+| `also_update` | files that also count as a spec update | `docs/CHATGPT_USAGE.md` |
+| `changelog` | change history | REQUIREMENTS.md §19 |
+| `context` / `handoff` | current context / handoff | `PROJECT_CONTEXT.md`, `HANDOFF-work-v1.md` |
+| `test_matrix` | acceptance / test inventory | REQUIREMENTS.md §17 |
+| `knowledge` | module → paths map (impact) | `.projectflow/knowledge/KNOWLEDGE_STATE.json` |
+| `impact_markers` | path markers for api/data/config/ux | see file |
+
+Feature rows: the first cell of a matrix row starts with the ID
+(`| TMCP-F066 Spec & Task Steward … | STATUS |`). IDs are never reused.
+Status words map onto one lifecycle — requested → approved → in_progress →
+implemented → verified_live → deployed — see the legend in
+`docs/REQUIREMENTS.md`. The steward never proposes more than the evidence
+proves: merged + CI green ⇒ implemented at most.
+
+**Convention (REQUIREMENTS.md "How agents should work" 3a):** new features
+or behavior changes carry their intent (feature ID + intended behavior)
+before or with the task; spec + test evidence are updated before verified
+closure. Pure chore/refactor/read-only tasks are exempt (`docs_exempt`).
+Normal in-scope completion needs no extra approval.
+
+## 2. Delegation records and ingress audit
+
+Intake fields (table `intents`): `source`, `request_key` (idempotency),
+`task_ref`, `parent_ref`, `owner` (writer / target), `target`, `repo`,
+`feature_ids`, `intended_behavior` (redacted, ≤600 chars), `impact`
+{module, api, data, config, ux, dependencies, testcases — each a list or
+`unknown`}, `change_kind` (behavior / refactor / chore / read_only /
+behavior_change_of_approved / unknown), `approvals` (existing scope /
+delegation IDs only — the steward never creates an approval),
+`request_sha256`, `request_preview` (redacted, ≤240 chars), `started_at`,
+`completed_at`, `outcome`, `evidence`. Every request that maps to an intent
+is kept in `intent_requests`, so a deduplicated request is never lost.
+
+Callers pass the declared part as `trace` metadata, e.g.
+
+```json
+{"trace": {"repo": "owner/name", "feature": ["TMCP-F066"], "parent": "muse:muse_…",
+           "intended_behavior": "…", "impact": {"module": ["direct_task"], "api": "unknown"},
+           "docs_exempt": "", "approvals": []}}
+```
+
+Anything not given is recorded as `unknown`. Historical rows are never
+back-filled by guesswork.
+
+| ingress path | durable task record | steward intake |
+|---|---|---|
+| ChatGPT → Claude/Codex `terminal_turn action=start` | `direct_tasks` (dt_, request key) | event-driven, `source=mcp:start` |
+| ChatGPT → Claude/Codex `terminal_turn action=supervise` | `direct_tasks` | event-driven, `source=mcp:supervise` |
+| ChatGPT → Muse (`enqueue_task target=muse`, `muse_task`) | `muse_tasks` (source forced by surface) | event-driven, `source=<surface>->muse` |
+| Muse CLI submit / autonomy engine → Muse | `muse_tasks` (`cli` / `autonomy`) | timer scan, `source=<source>->muse` |
+| Muse → Claude/Codex (Muse calls `terminal_turn`) | `direct_tasks` | event-driven; parent only when Muse passes `trace.parent` |
+| plain `send` / `send_wait`, dashboard session input | none (audit `input_audit` hash + preview only) | not traced — no task exists; documented gap |
+| dashboard task create (legacy queue) | `queue_tasks` | not in V1 (legacy queue has its own REQUIREMENTS gate) |
+| manual records (handoff docs, PR text) | none | referenced as evidence only |
+
+Redaction: `redaction.redact_text` plus a steward pass for credentials
+typed in words (password / PIN / OTP / mật khẩu / token …) and long digit
+runs. No secret, PIN or customer text is stored; only hashes, clipped
+redacted previews and IDs.
+
+## 2a. Never lose an instruction: versions, receipts, criteria
+
+- Every request bound to an intent gets a **receipt** (`rcp_…`) in
+  `intent_requests` with its version, kind (`intake` / `amendment` /
+  `duplicate`), redacted preview and sha256.
+- A follow-up message or Muse handoff note is an **amendment**
+  (`trace.amends = <task id | intent id>`, or `on_amendment`): version +1,
+  its own receipt, its criteria appended. Replays are idempotent.
+- **Acceptance criteria** (table `criteria`) get stable IDs
+  `<intent>.acN`. They come from `trace.acceptance` if given, else from
+  bullet lines / sentences stating an obligation (must, never, phải,
+  không được …). Criteria are distinct by normalised wording, and a
+  retirement needs an explicit approval reference.
+- **Dedupe keeps every distinct criterion.** A duplicate request becomes
+  an amendment of the root intent, so its extra criteria survive.
+- **Handoffs inherit.** A child whose `trace.parent` names a recorded
+  intent or task carries the parent's active criteria.
+- **Orphans.** A follow-up for an unrecorded intent, or an intent whose
+  task never appears in any registry (daily audit, after 1 h), becomes
+  `ORPHAN_REQUEST`. It is kept and routed, never dropped. All of this lives
+  in the durable store, so it survives restart, compaction and handoff.
+- **Coverage.** At completion, every active criterion of a behavior change
+  must be cited by ID (`int_….acN`) or short hash (`ac:<8 hex>`) in the
+  completion report or PR body. Otherwise `CRITERION_UNCOVERED` is routed
+  to the task owner with the receipt and evidence. A late amendment
+  re-opens the evaluation.
+
+## 2b. Change classification (multi-label)
+
+Labels at intake: `bug`, `feature`, `upgrade`, `refactor`, `security`,
+`data`, `release`, `chore`, `docs`, `read_only`. A declared
+`trace.change_class` (string or list) wins. Otherwise deterministic EN/VI
+cues are used, else `unknown`. At completion the actual diff is classified
+by path (data / security / release / upgrade / behavior). Undeclared
+data/security/release/upgrade, or a "refactor/chore/docs" that changes
+behavior, is `CHANGE_CLASS_MISMATCH` (ask Muse). Bug vs feature cannot be
+told from paths and is never inferred from the diff.
+
+## 2c. Release feature inventory (independent of candidate tests)
+
+`.projectflow/feature_inventory.json` (`tmcp-feature-inventory/1`) lists the
+protected behavior per feature: owner, expected behavior, tests (path +
+name), code markers (`contains`, optional `disabled_if` regex), and
+`qa_required`. `check-candidate` compares a candidate with the **last
+accepted release's own inventory** (`accept-release`, by the release
+owner), not with what the candidate says about itself:
+
+| finding | trigger |
+|---|---|
+| INVENTORY_ENTRY_REMOVED | candidate dropped the feature's entry |
+| FEATURE_REMOVED_UNAPPROVED | spec row gone or marked deprecated/retired/removed |
+| TEST_REMOVED / TEST_SKIPPED / TEST_WEAKENED | named test missing / skip-marked / fewer assertions |
+| BEHAVIOR_REMOVED / BEHAVIOR_DISABLED | marker gone / `disabled_if` matches |
+| MISSING_QA_EVIDENCE | `qa_required` and no QA ref for this exact code (the ref is the candidate, or differs from it only by the inventory file) |
+
+Any of these keeps the feature in `withheld_features`: no PROPOSED_STATUS
+toward verified, until a later check no longer finds it (auto-resolved) or
+the feature is retired by an intent with `change_kind: retire` **and** an
+existing approval reference. An unresolvable ref is an error, never a
+verdict.
+
+## 3. Matching, dedup and coordination
+
+Deterministic, no LLM:
+
+- **DUPLICATE** (same intent, any wording, any source): same repo and the
+  same feature IDs with shared vocabulary or the same impact; or strong
+  vocabulary overlap (Vietnamese folded to ASCII, stop words removed) with
+  shared or undeclared impact. The new intent is marked `duplicate`, linked
+  to the root intent, and the caller is told `attach_to` the existing task.
+  A second writer on a different target is a `DUPLICATE_WRITER` finding.
+- **OVERLAP** (same scope, different intent): shared feature or impacted
+  module/api/data/config. Linked and reported; never merged, never blocked.
+
+Intake is advisory: it never refuses, delays or rewrites a delegation, and
+a steward fault never costs one.
+
+## 4. Completion and reconciliation
+
+Primary (event-driven): intake inside the ingress call; completion through
+the supervisor's `on_settled` hook. Fallback (timer, `SpecStewardLoop`):
+
+- every `interval_seconds` (default **900**): incremental scan of
+  `direct_tasks` and `muse_tasks` by `(updated_at, id)` from a persisted
+  cursor (only changed rows; restart-safe; no replay), retry of evidence
+  that was unavailable (bounded by `max_eval_attempts`), within
+  `batch_limit` rows and `budget_seconds`;
+- once a day at/after `daily_audit_hour`: the same plus a bounded integrity
+  audit (stale open intents, unreadable specs);
+- a store lease prevents two passes overlapping; failures back off 60 s →
+  doubling → capped at the interval; health = last OK run, lag, recent
+  errors, cursors, counts.
+
+Evidence: PR state/files through read-only `gh api` GETs (allowlist
+`TERMINAL_MCP_CI_REPOS`, truncated diffs are "unknown"), CI through
+`ci_resolver`. Offline or unknown evidence is retried, never judged.
+
+| finding | meaning | action |
+|---|---|---|
+| MISSED_SPEC_UPDATE | behavior diff without a spec/also_update touch | ask Muse (propose mode) |
+| SCOPE_DRIFT | diff touched modules outside the declared impact | ask Muse |
+| DUPLICATE_WRITER | same intent running on two writers | ask Muse |
+| MISSING_FEATURE_LINK | behavior diff with no feature ID | ask Muse |
+| CI_FAILED / FALSE_DONE_RISK / EVIDENCE_MISSING / STATUS_AHEAD_OF_EVIDENCE | evidence contradicts DONE or the spec | ask Muse |
+| CONFLICTING_SPEC | changes approved behavior without an approval ref | owner decision |
+| OVERLAP, UNKNOWN_FEATURE, UNTRACED_TASK, IMPACT_UNDECLARED, PR_NOT_MERGED, PROPOSED_STATUS, SPEC_UNAVAILABLE, STALE_INTENT | facts for the report | none |
+
+`dry_run` (default) only records and reports. `propose` submits one Muse
+task per real gap (idempotency key `steward:<finding>`), which then goes
+through the normal docs-PR path with review and CI. Nothing is dispatched
+for informational findings, so read-only and unrelated tasks gain no
+blocker.
+
+## 5. Configuration
+
+```yaml
+specguard:               # alias: spec_steward
+  enabled: false          # default
+  mode: dry_run           # dry_run | propose
+  interval_seconds: 900
+  batch_limit: 200
+  budget_seconds: 20
+  daily_audit_hour: 3
+  daily_batch_limit: 1000
+  max_eval_attempts: 6
+  trace_since: 0          # epoch; older tasks are counted, not judged
+  repos: {"owner/name": "/abs/path/to/checkout"}
+  target_repos: {"session-prefix-": "owner/name"}
+```
+
+Store: `~/.local/state/terminal-mcp/spec_steward.db` (0600), override
+`TERMINAL_MCP_STEWARD_DB`. Manual runs:
+`terminal-mcp-specguard reconcile --db … --direct-db … --muse-db … --repo
+owner/name=/abs/checkout` (always dry_run, task DBs opened read-only),
+`terminal-mcp-specguard report|health --db …`; `terminal-mcp-specguard
+accept-release --repo owner/name --ref R --by WHO` and `check-candidate
+--repo owner/name=/abs/checkout --head REF`.
+
+## 6. Pilots (2026-12-23)
+
+- **Zalo Hub** (private repo, docs branch
+  `docs/spec-traceability-pilot-20261223`): feature IDs ZGH-F001…F011,
+  manifest, inventory for F001 (text forward) and F011 (Test2 same-group
+  album), reconciliation of PROJECT_CONTEXT (V369 draft, unmerged),
+  CHANGELOG (V201, stale) and PRs #333–#348 (only #335 merged). Negative
+  pilot on a scratch clone: dropping the album code was caught while
+  Forward still passed (35/35); deleting its test, so the suite was green,
+  was caught; hiding it by also dropping the inventory entry and spec row
+  was caught; skipping the test (suite 39/39 green) was caught; a typo'd
+  ref was refused. Recovery: restoring the code and tests left only
+  MISSING_QA_EVIDENCE, and a QA ref for exactly the fix cleared it (the QA
+  receipt in the pilot is synthetic and labelled so). Lost follow-up: the
+  agent cited 1 of 4 criteria. The 3 uncovered ones (two from a Muse
+  duplicate in Vietnamese, one late follow-up) were routed to the owner,
+  and citing them cleared the gap on the next sweep.
+- **terminal-mcp**: dry-run reconcile against a read-only view of the
+  controller registry (see the PR for numbers).
+
+## 7. Known limitations
+
+- Dedup and criterion matching are lexical, not semantic. A criterion
+  restated in another language is kept twice (over-retention, never loss).
+- Admin chat history that never reached a durable task row (older chats,
+  plain `send`) cannot be backfilled. It is reported as a gap, not
+  guessed.
+- Markers and test names are only as good as the inventory the feature
+  owner writes. Uninventoried features show as UNCOVERED_FEATURES.
+
+## 8. Rollout
+
+V1 ships disabled. Order: isolated tests → dry-run canary against a
+read-only view of a live registry with its own steward DB (two cycles) →
+owner/release-owner decision to enable `dry_run` on the controller → later
+`propose`. No production enablement without the existing deploy gates.

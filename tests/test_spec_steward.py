@@ -1,0 +1,965 @@
+"""Terminal MCP – SpecGuard V1, formerly Spec & Task Steward (docs/SPECGUARD.md): deterministic, isolated
+fixtures only -- fake clock, fake gh, temporary sqlite stores and a
+temporary repo holding a manifest, a spec and a ProjectFlow module map."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+
+import pytest
+
+from terminal_mcp import spec_steward as S
+from terminal_mcp.config import _load_spec_steward_config, _specguard_section
+from terminal_mcp.direct_task import DirectTaskStore, DirectTaskSupervisor
+from terminal_mcp.muse_queue import MuseTaskStore
+
+REPO = "acme/widget"
+SPEC = """# Living spec
+
+| Feature | Status |
+|---|---|
+| WGT-F001 Auto reply in groups | VERIFIED |
+| WGT-F002 Route picker | PLANNED |
+| WGT-F003 Forward albums | IMPLEMENTED_NOT_LIVE_VERIFIED |
+"""
+
+
+class Clock:
+    def __init__(self, now: float = 1_800_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class FakeGh:
+    """PR facts keyed by number; `offline` makes every call fail."""
+
+    def __init__(self) -> None:
+        self.prs: dict[int, dict] = {}
+        self.offline = False
+        self.calls = 0
+
+    def __call__(self, repo: str, number: int):
+        self.calls += 1
+        if self.offline:
+            raise OSError("network unreachable")
+        return self.prs.get(number)
+
+
+def make_repo(tmp_path, spec: str = SPEC):
+    root = tmp_path / "widget"
+    (root / ".projectflow/knowledge").mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / "docs/REQUIREMENTS.md").write_text(spec, encoding="utf-8")
+    (root / ".projectflow/knowledge/KNOWLEDGE_STATE.json").write_text(json.dumps({"modules": {
+        "autobot": {"paths": ["app/autobot"]}, "routes": {"paths": ["app/routes"]},
+        "forward": {"paths": ["app/forward"]}}}))
+    (root / ".projectflow/traceability.json").write_text(json.dumps({
+        "schema": S.MANIFEST_SCHEMA, "repo": REPO, "feature_prefix": "WGT-F",
+        "spec": "docs/REQUIREMENTS.md", "changelog": "CHANGELOG.md",
+        "knowledge": ".projectflow/knowledge/KNOWLEDGE_STATE.json"}))
+    return root
+
+
+@pytest.fixture
+def world(tmp_path):
+    clock = Clock()
+    gh = FakeGh()
+    ci: dict[str, str] = {}
+    submitted: list[dict] = []
+    direct = DirectTaskStore(tmp_path / "direct.db")
+    muse = MuseTaskStore(tmp_path / "muse.db")
+    config = S.StewardConfig(enabled=True, repos={REPO: str(make_repo(tmp_path))},
+                             target_repos={"wgt-": REPO})
+
+    def build(store_path=tmp_path / "steward.db", **overrides):
+        cfg = S.StewardConfig(**{**config.__dict__, **overrides})
+        return S.SpecSteward(S.StewardStore(store_path), cfg, direct_db=direct.path, muse_db=muse.path,
+                             pr_resolver=gh, ci_resolver=lambda repo, sha: ci.get(sha, "DONE"),
+                             muse_submit=lambda **kw: submitted.append(kw) or {"id": f"muse_{len(submitted)}"},
+                             clock=clock)
+
+    steward = build()
+    return {"steward": steward, "build": build, "clock": clock, "gh": gh, "ci": ci, "direct": direct,
+            "muse": muse, "submitted": submitted, "tmp": tmp_path}
+
+
+def intake(steward, *, key, text, source="chatgpt", target="hp/wgt-claude", task_ref=None, **trace):
+    return steward.on_intake(source=source, request_key=key, task_ref=task_ref or f"dt_{key}",
+                             target=target, text=text, title=None, metadata={"trace": trace})
+
+
+def kinds(steward, state=None):
+    return sorted(f["kind"] for f in steward.store.findings(state=state))
+
+
+def complete(steward, task_ref, reason, outcome="DONE"):
+    return steward.on_task_settled(task_ref, outcome=outcome, completed_at=steward.clock(), reason=reason)
+
+
+# --- spec parsing / manifest -------------------------------------------------
+
+def test_feature_matrix_parses_ids_and_maps_existing_status_words():
+    features = S.parse_feature_matrix(SPEC, "WGT-F")
+    assert list(features) == ["WGT-F001", "WGT-F002", "WGT-F003"]
+    assert features["WGT-F001"].lifecycle == "verified_live"
+    assert features["WGT-F002"].lifecycle == "requested"
+    assert features["WGT-F003"].lifecycle == "implemented"
+    assert S.lifecycle_of("VERIFIED LOCALLY — executor") == "implemented"
+    assert S.lifecycle_of("something new") is None
+
+
+def test_duplicate_feature_id_in_spec_is_refused():
+    with pytest.raises(ValueError, match="duplicate feature id"):
+        S.parse_feature_matrix(SPEC + "| WGT-F001 again | PLANNED |\n", "WGT-F")
+
+
+def test_real_terminal_mcp_spec_and_manifest_parse():
+    from pathlib import Path
+    spec = S.load_repo_spec(Path(__file__).resolve().parents[1])
+    assert spec.repo == "hungtranbkit/terminal-mcp" and spec.prefix == "TMCP-F"
+    assert len(spec.features) >= 60 and "TMCP-F001" in spec.features
+    assert spec.module_paths            # ProjectFlow module map reused
+    unmapped = [f for f in spec.features.values() if f.lifecycle is None and
+                not f.status_text.upper().startswith(("DEPRECATED", "0 WATCH"))]
+    assert len(unmapped) <= 5, unmapped
+
+
+# --- intake, provenance, redaction -----------------------------------------
+
+def test_intake_records_provenance_impact_and_unknowns(world):
+    steward = world["steward"]
+    out = intake(steward, key="k1", text="Fix WGT-F001 duplicate auto reply", parent="muse:muse_abc",
+                 impact={"module": ["autobot"], "testcases": "tests/autobot"})
+    assert out["recorded"] and not out["replayed"] and out["feature_ids"] == ["WGT-F001"]
+    assert out["unknown"] == ["api", "config", "data", "dependencies", "ux"]
+    row = steward.store.intent_by_task("dt_k1")
+    assert row["repo"] == REPO and row["parent_ref"] == "muse:muse_abc" and row["owner"] == "hp/wgt-claude"
+    assert row["source"] == "chatgpt" and row["impact"]["testcases"] == ["tests/autobot"]
+
+
+def test_replay_of_the_same_request_records_nothing_new(world):
+    steward = world["steward"]
+    first = intake(steward, key="k1", text="Fix WGT-F001 duplicate auto reply")
+    again = intake(steward, key="k1", text="Fix WGT-F001 duplicate auto reply")
+    assert again["replayed"] and again["intent_id"] == first["intent_id"]
+    assert len(steward.store.requests_of(first["intent_id"])) == 1
+
+
+def test_secrets_and_pins_never_reach_the_store(world):
+    steward = world["steward"]
+    secret = "ghp_" + "A" * 36
+    intake(steward, key="k1", text=f"Fix WGT-F001; token {secret}; password: hunter22 owner PIN=4321")
+    raw = b"".join(p.read_bytes() for p in world["tmp"].glob("steward.db*"))   # db + WAL
+    for leaked in (secret.lower(), secret, "hunter22", "4321"):
+        assert leaked.encode() not in raw, leaked
+    row = steward.store.intent_by_task("dt_k1")
+    assert len(row["request_preview"]) <= S.MAX_PREVIEW and len(row["request_sha256"]) == 64
+
+
+def test_unknown_repo_and_feature_are_recorded_as_unknown_not_guessed(world):
+    steward = world["steward"]
+    out = steward.on_intake(source="chatgpt", request_key="x", task_ref="dt_x", target="hp/other-lane",
+                            text="please look at logs", metadata=None)
+    row = steward.store.intent_by_task("dt_x")
+    assert out["repo"] == "unknown" and row["parent_ref"] == "unknown" and row["feature_ids"] == []
+    assert row["change_kind"] == "unknown"
+
+
+def test_feature_not_in_spec_becomes_a_proposal(world):
+    steward = world["steward"]
+    intake(steward, key="k1", text="Build WGT-F099 export")
+    assert kinds(steward) == ["UNKNOWN_FEATURE"]
+
+
+def test_intake_never_raises_into_the_caller(world, monkeypatch):
+    steward = world["steward"]
+    monkeypatch.setattr(steward.store, "insert_intent", lambda record: 1 / 0)
+    out = intake(steward, key="k1", text="anything")
+    assert out == {"recorded": False, "error": "ZeroDivisionError"}
+
+
+# --- dedup / overlap (addendum: two sources, different wording) ---------------
+
+def test_two_sources_same_intent_different_wording_is_one_intent_and_no_second_writer(world):
+    steward = world["steward"]
+    a = intake(steward, key="chat-1", text="Fix WGT-F001: Auto Bot sends a duplicate reply in the Test2 group",
+               impact={"module": ["autobot"]}, target="hp/wgt-claude")
+    b = intake(steward, key="muse-9", source="chatgpt->muse", target="dell/wgt-codex",
+               text="Sửa WGT-F001 — Auto Bot trả lời trùng hai lần ở nhóm Test2", impact={"module": ["autobot"]})
+    assert b["duplicate_of"] == a["intent_id"] and b["attach_to"] == "dt_chat-1"
+    assert "do not start a second writer" in b["advice"]
+    finding = [f for f in steward.store.findings() if f["kind"] == "DUPLICATE_WRITER"][0]
+    assert finding["action"] == "ask_muse" and finding["detail"]["sources"] == ["chatgpt", "chatgpt->muse"]
+    assert {r["request_key"] for r in steward.store.requests_of(b["intent_id"])} == {"muse-9"}
+    assert steward.store.intent_by_request("chatgpt->muse", "muse-9")["state"] == "duplicate"
+
+
+def test_same_wording_without_feature_ids_still_dedups(world):
+    steward = world["steward"]
+    a = intake(steward, key="a", text="route group picker must be searchable and scrollable on mobile")
+    b = intake(steward, key="b", text="Route group picker: make it scrollable + searchable on mobile")
+    assert b.get("duplicate_of") == a["intent_id"]
+
+
+def test_overlap_with_a_different_intent_is_coordinated_not_merged(world):
+    steward = world["steward"]
+    a = intake(steward, key="a", text="WGT-F001 add per-group reply limit", impact={"module": ["autobot"]})
+    b = intake(steward, key="b", text="WGT-F003 forward albums keep sender caption",
+               impact={"module": ["autobot", "forward"]})
+    assert "duplicate_of" not in b and b["overlaps"] == [a["intent_id"]]
+    assert "coordinate" in b["advice"]
+    assert kinds(steward) == ["OVERLAP"]
+    assert steward.store.findings()[0]["action"] == "none"     # informational, not a blocker
+
+
+def test_unrelated_intents_do_not_match():
+    base = {"repo": REPO, "feature_ids": [], "impact": S.normalize_impact({})}
+    a = {**base, "tokens": S.intent_tokens("dashboard dark mode colours")}
+    b = {**base, "tokens": S.intent_tokens("backup the sqlite ledger nightly")}
+    assert S.classify_pair(a, b) is None
+    assert S.classify_pair({**a, "repo": "unknown"}, {**a, "repo": "unknown"}) is None
+
+
+# --- completion: evidence vs intent ---------------------------------------------
+
+def merged_pr(number, files, sha="a" * 40):
+    return {"state": "closed", "merged": True, "head_sha": sha, "merge_sha": sha, "files": files}
+
+
+def test_completed_behavior_change_without_spec_update_is_a_missed_update(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker", impact={"module": ["routes"]})
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "tests/routes.test.js"])
+    result = complete(steward, "dt_k1", "TMCP-DONE: merged https://github.com/acme/widget/pull/41")
+    assert "MISSED_SPEC_UPDATE:" + steward.store.intent_by_task("dt_k1")["intent_id"] in result["new_findings"][0]
+    assert "PROPOSED_STATUS" in kinds(steward)                    # merged + CI green -> implemented, no more
+    proposal = [f for f in steward.store.findings() if f["kind"] == "PROPOSED_STATUS"][0]
+    assert proposal["detail"]["to"] == "IMPLEMENTED_NOT_LIVE_VERIFIED"
+
+
+def test_spec_updated_in_the_same_pr_is_clean(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker", impact={"module": ["routes"]})
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    complete(steward, "dt_k1", "done, PR #41")
+    assert "MISSED_SPEC_UPDATE" not in kinds(steward) and "SCOPE_DRIFT" not in kinds(steward)
+
+
+def test_scope_drift_is_detected_from_the_actual_diff(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker", impact={"module": ["routes"]})
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "app/forward/album.js", "docs/REQUIREMENTS.md"])
+    complete(steward, "dt_k1", "done #41")
+    drift = [f for f in steward.store.findings() if f["kind"] == "SCOPE_DRIFT"][0]
+    assert drift["detail"]["outside_scope"] == ["forward"] and drift["action"] == "ask_muse"
+
+
+def test_undeclared_impact_is_informational_only(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker")
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    complete(steward, "dt_k1", "done #41")
+    assert kinds(steward) == ["IMPACT_UNDECLARED", "PROPOSED_STATUS"]
+    assert all(f["action"] == "none" for f in steward.store.findings())
+
+
+def test_closed_unmerged_pr_with_task_done_is_a_false_done_risk(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker")
+    gh.prs[41] = {"state": "closed", "merged": False, "head_sha": "b" * 40, "merge_sha": None,
+                  "files": ["app/routes/picker.js"]}
+    complete(steward, "dt_k1", "TMCP-DONE PR #41")
+    assert "FALSE_DONE_RISK" in kinds(steward) and "PROPOSED_STATUS" not in kinds(steward)
+
+
+def test_open_pr_never_promotes_and_flags_a_spec_that_claims_more(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F001 auto reply")      # spec already says VERIFIED
+    gh.prs[41] = {"state": "open", "merged": False, "head_sha": "c" * 40, "merge_sha": None,
+                  "files": ["app/autobot/reply.js", "docs/REQUIREMENTS.md"]}
+    complete(steward, "dt_k1", "done, see PR #41")
+    assert "PR_NOT_MERGED" in kinds(steward) and "STATUS_AHEAD_OF_EVIDENCE" in kinds(steward)
+    assert "PROPOSED_STATUS" not in kinds(steward)
+
+
+def test_ci_failure_is_a_gap_and_blocks_promotion(world):
+    steward, gh, ci = world["steward"], world["gh"], world["ci"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker")
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"], sha="d" * 40)
+    ci["d" * 40] = "FAILED"
+    complete(steward, "dt_k1", "done #41")
+    assert "CI_FAILED" in kinds(steward) and "PROPOSED_STATUS" not in kinds(steward)
+
+
+def test_done_behavior_change_without_any_evidence_is_flagged_not_promoted(world):
+    steward = world["steward"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker")
+    complete(steward, "dt_k1", "TMCP-DONE")
+    assert kinds(steward) == ["EVIDENCE_MISSING"]
+
+
+def test_conflicting_change_to_approved_behavior_goes_to_the_owner(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Change WGT-F001 so the bot replies twice", change_kind="behavior_change_of_approved")
+    gh.prs[41] = merged_pr(41, ["app/autobot/reply.js", "docs/REQUIREMENTS.md"])
+    complete(steward, "dt_k1", "done #41")
+    conflict = [f for f in steward.store.findings() if f["kind"] == "CONFLICTING_SPEC"][0]
+    assert conflict["action"] == "ask_owner"
+    assert (world["tmp"] / "widget/docs/REQUIREMENTS.md").read_text() == SPEC   # never edited
+
+
+def test_chore_and_read_only_tasks_are_exempt(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="WGT-F002 rename helpers", docs_exempt="refactor")
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js"])
+    complete(steward, "dt_k1", "done #41")
+    intake(steward, key="k2", text="audit logs", docs_exempt="read_only")
+    complete(steward, "dt_k2", "TMCP-DONE")
+    assert "MISSED_SPEC_UPDATE" not in kinds(steward) and "EVIDENCE_MISSING" not in kinds(steward)
+
+
+# --- offline / timeout / retries -------------------------------------------------
+
+def test_offline_evidence_is_retried_with_a_bound_and_never_judged(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker")
+    gh.offline = True
+    first = complete(steward, "dt_k1", "done #41")
+    assert first == {"evaluated": False, "retry": True} and kinds(steward) == []
+    gh.offline = False
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    run = steward.run_cycle()
+    assert run["status"] == "ok" and "PROPOSED_STATUS" in kinds(steward)
+
+
+def test_permanently_offline_stops_retrying_after_the_bound(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker")
+    gh.offline = True
+    complete(steward, "dt_k1", "done #41")
+    for _ in range(10):
+        steward.run_cycle()
+    row = steward.store.intent_by_task("dt_k1")
+    assert row["eval_attempts"] <= steward.config.max_eval_attempts
+    assert row["evidence"]["evidence_unavailable"] is True
+    assert "MISSED_SPEC_UPDATE" not in kinds(steward)               # unknown is never a verdict
+
+
+# --- reconciliation timer: missed events, restart, overlap, budget -----------------
+
+def add_direct(world, key, text, state="DONE", reason="TMCP-DONE"):
+    direct, now = world["direct"], time.time()
+    task_id = "dt_" + key.rjust(16, "0")
+    direct.insert({"task_id": task_id, "target": "hp/wgt-claude", "mode": "agent", "state": state,
+                   "receipt": "PERSISTED", "steps": [text], "continue_text": None, "max_continuations": 6,
+                   "idempotency_key": key, "require_idle": 0, "created_at": now, "updated_at": now,
+                   "completed_at": now, "reason": reason})
+    return task_id
+
+
+def test_missed_completion_event_is_found_by_the_scan(world):
+    steward = world["steward"]
+    tid = add_direct(world, "r1", "Fix WGT-F002 picker")
+    steward.on_intake(source="chatgpt", request_key="r1", task_ref=tid, target="hp/wgt-claude",
+                      text="Fix WGT-F002 picker", metadata=None)
+    # the completion hook never fired (complete() outside a tick, or a crash)
+    run = steward.run_cycle()
+    assert run["status"] == "ok" and run["scanned"] >= 1
+    assert steward.store.intent_by_task(tid)["completed_at"] is not None
+    assert "EVIDENCE_MISSING" in kinds(steward)
+
+
+def test_completed_task_with_no_intent_is_untraced_not_assumed(world):
+    steward = world["steward"]
+    tid = add_direct(world, "r2", "some old task")
+    steward.run_cycle()
+    finding = [f for f in steward.store.findings() if f["kind"] == "UNTRACED_TASK"][0]
+    assert finding["task_ref"] == tid and finding["action"] == "none"
+
+
+def test_tasks_before_trace_since_are_never_judged(world):
+    steward = world["build"](trace_since=time.time() + 3600)
+    add_direct(world, "r3", "historical task")
+    steward.run_cycle()
+    assert kinds(steward) == []
+
+
+def test_restart_resumes_from_the_cursor_without_replaying(world):
+    steward = world["steward"]
+    for n in range(3):
+        add_direct(world, f"r{n}", f"task {n}")
+    steward.run_cycle()
+    before = steward.store.findings()
+    restarted = world["build"]()                       # new process, same store
+    run = restarted.run_cycle()
+    assert run["scanned"] == 0 and restarted.store.findings() == before
+
+
+def test_budget_timeout_stops_mid_batch_and_the_next_cycle_continues(world):
+    steward, clock = world["steward"], world["clock"]
+    for n in range(5):
+        add_direct(world, f"b{n}", f"task {n}")
+    real = steward.store.set_cursor
+    calls = {"n": 0}
+
+    def slow_cursor(name, position):                   # each row "takes" 8 s
+        calls["n"] += 1
+        clock.now += 8
+        real(name, position)
+    steward.store.set_cursor = slow_cursor
+    first = steward.run_cycle()
+    assert first["scanned"] < 5
+    steward.store.set_cursor = real
+    second = steward.run_cycle()
+    assert first["scanned"] + second["scanned"] == 5
+    assert len([f for f in steward.store.findings() if f["kind"] == "UNTRACED_TASK"]) == 5
+
+
+def test_two_stewards_never_run_a_cycle_at_the_same_time(world):
+    steward = world["steward"]
+    other = world["build"]()
+    assert steward.store.acquire_lease("reconcile", steward.holder, 60, world["clock"]())
+    assert other.run_cycle()["status"] == "skipped_overlap"
+    steward.store.release_lease("reconcile", steward.holder)
+    assert other.run_cycle()["status"] == "ok"
+
+
+def test_findings_are_idempotent_across_cycles(world):
+    steward = world["steward"]
+    add_direct(world, "d1", "task")
+    for _ in range(3):
+        steward.run_cycle()
+    assert kinds(steward) == ["UNTRACED_TASK"]
+
+
+def test_muse_delegation_is_traced_by_the_scan_with_its_source(world):
+    steward, muse = world["steward"], world["muse"]
+    task = muse.submit("Fix WGT-F002 route picker on the phone", title="route picker", source="chatgpt",
+                       idempotency_key="m1")
+    steward.run_cycle()
+    row = steward.store.intent_by_task(task["id"])
+    assert row["source"] == "chatgpt->muse" and row["feature_ids"] == ["WGT-F002"]
+    # Muse -> Claude child keeps its parent; the link is declared, not assumed
+    intake(steward, key="child", text="WGT-F002 implement picker search", parent=f"muse:{task['id']}",
+           source="muse")
+    assert steward.store.intent_by_task("dt_child")["parent_ref"] == f"muse:{task['id']}"
+
+
+def test_context_loss_keeps_the_original_request(world):
+    """The delegating chat or the agent session is lost: a replay under the
+    same key finds the stored intent, and the original request is intact."""
+    steward = world["steward"]
+    first = intake(steward, key="ctx", text="Fix WGT-F002 route picker: search + scroll",
+                   impact={"module": ["routes"]})
+    reborn = world["build"]()
+    again = reborn.on_intake(source="chatgpt", request_key="ctx", task_ref="dt_ctx", target="hp/wgt-claude",
+                             text="(new chat) continue the route picker work", metadata=None)
+    assert again["replayed"] and again["intent_id"] == first["intent_id"]
+    row = reborn.store.intent_by_task("dt_ctx")
+    assert "search + scroll" in row["request_preview"] and row["impact"]["module"] == ["routes"]
+
+
+# --- propose mode, disabled timer, health ---------------------------------------
+
+def test_dry_run_never_dispatches_and_propose_asks_muse_once_per_gap(world):
+    steward = world["steward"]
+    intake(steward, key="k1", text="Fix WGT-F002 route picker")
+    complete(steward, "dt_k1", "TMCP-DONE")
+    steward.run_cycle()
+    assert world["submitted"] == []
+    proposing = world["build"](mode="propose")
+    proposing.run_cycle()
+    proposing.run_cycle()
+    assert len(world["submitted"]) == 1
+    assert world["submitted"][0]["idempotency_key"].startswith("steward:EVIDENCE_MISSING:")
+    assert world["submitted"][0]["source"] == "steward"
+
+
+def test_informational_findings_never_ask_anyone(world):
+    steward = world["build"](mode="propose")
+    add_direct(world, "u1", "untraced")
+    steward.run_cycle()
+    assert world["submitted"] == []
+
+
+def test_daily_audit_runs_once_per_day_and_flags_an_unreadable_spec(world, tmp_path):
+    steward = world["build"](repos={REPO: str(world["tmp"] / "widget"), "acme/gone": str(tmp_path / "nope")})
+    clock = world["clock"]
+    loop = S.SpecStewardLoop(steward, clock=clock, localtime=lambda t: time.struct_time(
+        (2026, 12, 23, 4, 0, 0, 2, 357, 0)))
+    assert loop.tick()["kind"] == "daily"
+    assert loop.tick()["kind"] == "cycle"
+    assert "SPEC_UNAVAILABLE" in kinds(steward)
+
+
+def test_loop_backs_off_on_errors_and_recovers():
+    loop = S.SpecStewardLoop(type("St", (), {"config": S.StewardConfig(interval_seconds=900)})())
+    assert [loop.next_delay({"status": "error"}) for _ in range(6)] == [60, 120, 240, 480, 900, 900]
+    assert loop.next_delay({"status": "ok"}) == 900 and loop.failures == 0
+
+
+def test_health_reports_lag_counts_and_cursor(world):
+    steward = world["steward"]
+    assert steward.health()["status"] == "DEGRADED"           # enabled, never ran
+    steward.run_cycle()
+    health = steward.health()
+    assert health["status"] == "OK" and health["policy"] == S.POLICY_VERSION
+    assert set(health["cursors"]) == {"direct", "muse"}
+    assert world["build"](enabled=False).health()["status"] == "OFF"
+
+
+def test_no_llm_and_bounded_work_per_cycle(world):
+    steward, gh = world["steward"], world["gh"]
+    for n in range(30):
+        add_direct(world, f"t{n}", f"task {n} #4{n}")
+    small = world["build"](batch_limit=10)
+    run = small.run_cycle()
+    assert run["scanned"] == 10 and gh.calls == 0       # untraced rows never call gh
+    assert all(len(json.dumps(f["detail"])) <= 8000 for f in small.store.findings())
+
+
+# --- config + integration with the real ingress / supervisor ---------------------
+
+def test_config_defaults_are_off_and_dry_run():
+    cfg = _load_spec_steward_config({})
+    assert cfg.enabled is False and cfg.mode == "dry_run" and cfg.interval_seconds == 900
+    with pytest.raises(ValueError):
+        _load_spec_steward_config({"mode": "auto_edit"})
+    with pytest.raises(ValueError):
+        _load_spec_steward_config({"interval_seconds": 5})
+    with pytest.raises(ValueError):
+        _load_spec_steward_config({"repos": {"acme/x": "relative/path"}})
+    with pytest.raises(ValueError):
+        _load_spec_steward_config({"target_repos": {"wgt-": "acme/unknown"}})
+    with pytest.raises(ValueError):
+        _load_spec_steward_config({"bogus": 1})
+
+
+def test_supervisor_completion_hook_fires_once_per_settled_task(tmp_path):
+    from tests.test_direct_task_lifecycle import Clock as DClock, FakePane, _run
+    clock, pane = DClock(), FakePane(agent="claude", script=lambda n, text: "TMCP-DONE:" + holder["tid"])
+    holder: dict = {}
+    sup = DirectTaskSupervisor(DirectTaskStore(tmp_path / "d.db"), send=pane.send, status=pane.status,
+                               tail=pane.tail, clock=clock, settle_seconds=5)
+    settled: list[str] = []
+    sup.on_settled = lambda task: settled.append(task["task_id"])
+    holder["tid"] = sup.start("hp/wgt-claude", text="do it", mode="agent")["task"]["task_id"]
+    _run(sup, clock, 20)
+    assert sup.store.get(holder["tid"])["state"] == "DONE" and settled == [holder["tid"]]
+
+
+def test_a_failing_completion_hook_never_stalls_supervision(tmp_path):
+    from tests.test_direct_task_lifecycle import Clock as DClock, FakePane, _run
+    clock, pane = DClock(), FakePane(agent="claude", script=lambda n, text: "TMCP-DONE:" + holder["tid"])
+    holder: dict = {}
+    sup = DirectTaskSupervisor(DirectTaskStore(tmp_path / "d.db"), send=pane.send, status=pane.status,
+                               tail=pane.tail, clock=clock, settle_seconds=5)
+    sup.on_settled = lambda task: 1 / 0
+    holder["tid"] = sup.start("hp/wgt-claude", text="do it", mode="agent")["task"]["task_id"]
+    _run(sup, clock, 20)
+    assert sup.store.get(holder["tid"])["state"] == "DONE"
+
+
+def test_supervise_ingress_attaches_an_advisory_and_never_changes_the_answer(world):
+    from tests.test_issue118_durable_start import build
+    tools, controller, _ = build(world["tmp"] / "ingress")
+    controller.statuses["codex"] = [{"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "macbook"}]
+    controller.tails["codex"] = "› "
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True,
+                              "agent_type": "codex", "enter_count": 1, "submission_id": "sub-1"}
+    tools.spec_steward = world["steward"]
+    out = tools.turn(action="supervise", target="codex", text="Fix WGT-F002 picker", idempotency_key="sv1",
+                     args={"trace": {"repo": REPO, "parent": "muse:muse_1", "impact": {"module": ["routes"]}}})
+    assert out["steward"]["recorded"] and out["steward"]["feature_ids"] == ["WGT-F002"]
+    row = world["steward"].store.intent_by_request("mcp:supervise", "sv1")
+    assert row["parent_ref"] == "muse:muse_1" and row["repo"] == REPO
+    tools.spec_steward = None
+    plain = tools.turn(action="supervise", target="codex", text="other", idempotency_key="sv2")
+    assert "steward" not in plain
+
+
+def test_a_broken_steward_never_costs_a_delegation(world):
+    from tests.test_issue118_durable_start import build
+    tools, controller, _ = build(world["tmp"] / "ingress2")
+    controller.statuses["codex"] = [{"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "macbook"}]
+    controller.tails["codex"] = "› "
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True,
+                              "agent_type": "codex", "enter_count": 1, "submission_id": "sub-1"}
+    tools.spec_steward = type("Broken", (), {"on_intake": lambda self, **kw: 1 / 0})()
+    out = tools.turn(action="supervise", target="codex", text="x", idempotency_key="sv3")
+    assert out.get("task_id") or (out.get("task") or {}).get("task_id")
+    assert "steward" not in out
+
+
+# =============================================================================
+# Owner priority: no lost admin instruction, no silent feature loss
+# =============================================================================
+
+def crits(steward, ref):
+    intent = steward.store.intent_by_task(ref)
+    return [c["text"] for c in steward.store.criteria_of(intent["intent_id"])]
+
+
+def test_criteria_are_versioned_with_receipts_and_follow_ups_amend(world):
+    steward = world["steward"]
+    out = intake(steward, key="k1", text="Fix WGT-F003 albums.\n- albums must reach the same group\n"
+                                         "- the sender caption must be kept")
+    assert len(out["criteria"]) == 2
+    follow = steward.on_intake(source="chatgpt", request_key="k1-followup", task_ref=None, target="hp/wgt-claude",
+                               text="Also: Test2 albums must never be dropped while Forward runs",
+                               metadata={"trace": {"amends": "dt_k1"}})
+    assert follow["version"] == 2 and len(follow["criteria"]) == 1 and follow["receipt"].startswith("rcp_")
+    receipts = steward.store.requests_of(out["intent_id"])
+    assert [(r["version"], r["kind"]) for r in receipts] == [(1, "intake"), (2, "amendment")]
+    rows = steward.store.criteria_of(out["intent_id"])
+    assert [r["version"] for r in rows] == [1, 1, 2] and all(r["receipt_id"] for r in rows)
+    again = steward.on_intake(source="chatgpt", request_key="k1-followup", task_ref=None, target="hp/wgt-claude",
+                              text="Also: Test2 albums must never be dropped", metadata={"trace": {"amends": "dt_k1"}})
+    assert again["replayed"] and len(steward.store.criteria_of(out["intent_id"])) == 3
+
+
+def test_a_follow_up_for_an_unknown_intent_is_an_orphan_never_dropped(world):
+    steward = world["steward"]
+    out = steward.on_intake(source="chatgpt", request_key="lost-1", task_ref=None, target="hp/wgt-claude",
+                            text="also the PIN screen must stay", metadata={"trace": {"amends": "dt_gone"}})
+    assert out["orphan"] is True
+    orphan = [f for f in steward.store.findings() if f["kind"] == "ORPHAN_REQUEST"][0]
+    assert orphan["action"] == "ask_muse" and orphan["detail"]["amends"] == "dt_gone"
+    assert orphan["detail"]["request_sha256"] and "must stay" in orphan["detail"]["request_preview"]
+
+
+def test_dedupe_retains_every_distinct_criterion_on_the_root(world):
+    steward = world["steward"]
+    a = intake(steward, key="a", text="Fix WGT-F001 duplicate auto reply.\n- the bot must reply once per message",
+               impact={"module": ["autobot"]})
+    b = intake(steward, key="b", source="chatgpt->muse", target="dell/wgt-codex",
+               text="WGT-F001 Auto Bot trả lời trùng.\n- bot phải trả lời 1 lần mỗi tin\n"
+                    "- reply must not be blocked by Forward", impact={"module": ["autobot"]})
+    assert b["duplicate_of"] == a["intent_id"] and b["root_version"] == 2
+    root = [c["text"] for c in steward.store.criteria_of(a["intent_id"])]
+    assert any("blocked by Forward" in t for t in root)           # the new criterion survived dedupe
+    assert len(root) == 3                                          # VN rewording kept: distinct wording
+
+
+def test_muse_handoff_carries_the_parents_criteria(world):
+    steward, muse = world["steward"], world["muse"]
+    task = muse.submit("Fix WGT-F003 albums.\n- albums must reach the same group", title="albums",
+                       source="chatgpt", idempotency_key="m-h")
+    steward.run_cycle()
+    intake(steward, key="child", text="WGT-F003 implement", parent=f"muse:{task['id']}", source="muse")
+    assert any("same group" in t for t in crits(steward, "dt_child"))
+
+
+def test_uncovered_criterion_is_routed_and_withholds_status_until_cited(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="k1", text="Fix WGT-F002 route picker.\n- the picker must be searchable\n"
+                                         "- the picker must scroll on mobile", impact={"module": ["routes"]})
+    ac1, ac2 = out["criteria"]
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = f"Covers {ac1}: tests/routes.test.js::search"
+    complete(steward, "dt_k1", "TMCP-DONE #41")
+    gaps = [f for f in steward.store.findings() if f["kind"] == "CRITERION_UNCOVERED"]
+    assert [g["detail"]["criterion"] for g in gaps] == [ac2]
+    assert gaps[0]["detail"]["route_to"] == "hp/wgt-claude" and gaps[0]["detail"]["receipt"].startswith("rcp_")
+    assert "PROPOSED_STATUS" not in kinds(steward)                 # withheld while a criterion is unproven
+    assert steward.report()["withheld_features"] == ["WGT-F002"]
+    # recovery: the owner cites the evidence; the re-evaluation resolves it and only then promotes
+    gh.prs[41]["body"] += f"\nCovers {ac2}: tests/routes.test.js::scroll-mobile"
+    steward.store.update_intent(steward.store.intent_by_task("dt_k1")["intent_id"], evaluated_at=None,
+                                eval_attempts=0)
+    steward.run_cycle()
+    assert kinds(steward, "proposed").count("CRITERION_UNCOVERED") == 0
+    assert "PROPOSED_STATUS" in kinds(steward) and steward.report()["withheld_features"] == []
+
+
+def test_a_late_follow_up_reopens_a_finished_evaluation(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="k1", text="Fix WGT-F002 picker.\n- picker must be searchable")
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    gh.prs[41]["body"] = out["criteria"][0]
+    complete(steward, "dt_k1", "done #41")
+    assert "CRITERION_UNCOVERED" not in kinds(steward)
+    steward.on_amendment(source="chatgpt", request_key="late", amends="dt_k1",
+                         text="- the picker must remember the last group")
+    steward.run_cycle()
+    assert "CRITERION_UNCOVERED" in kinds(steward)
+
+
+def test_retiring_a_criterion_needs_an_explicit_approval(world):
+    steward = world["steward"]
+    out = intake(steward, key="k1", text="WGT-F002.\n- picker must be searchable")
+    with pytest.raises(ValueError):
+        steward.store.retire_criterion(out["criteria"][0], "", world["clock"]())
+    assert steward.store.retire_criterion(out["criteria"][0], "delegation:dlg_123", world["clock"]())
+    assert steward.store.criteria_of(steward.store.intent_by_task("dt_k1")["intent_id"]) == []
+
+
+def test_orphan_audit_finds_a_request_whose_task_never_existed(world):
+    steward, clock = world["steward"], world["clock"]
+    intake(steward, key="ghost", text="WGT-F002 something", task_ref="dt_doesnotexist000")
+    clock.now += 7200
+    steward._integrity_audit(clock.now + 60, 100)
+    assert "ORPHAN_REQUEST" in kinds(steward)
+
+
+# --- ZGH-shaped negative pilot: a real git repo, base release vs candidate ---------
+
+ZGH_SPEC = """| Feature | Status |
+|---|---|
+| ZGH-F001 Forward text to the owner's group | VERIFIED |
+| ZGH-F004 Test2 same-group album forward | VERIFIED |
+"""
+LANE = """class LiveCanaryLane {
+  void forwardText(Msg m) { send(m.text); }
+  void forwardSameGroupAlbum(Album a) { if (ALBUM_ENABLED) { shareAll(a.photos); } }
+}
+"""
+TEST_FWD = """test('forwards text', () => { expect(fwd('hi')).toBe('hi'); });
+"""
+TEST_ALBUM = """test('Test2 album stays in the same group', () => {
+  expect(route(album)).toBe('Test2');
+  expect(album.photos.length).toBe(3);
+});
+test('other', () => { expect(1).toBe(1); });
+"""
+
+
+def git(root, *args):
+    import subprocess
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True,
+                          env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+                               "PATH": "/usr/bin:/bin", "HOME": str(root)}).stdout.strip()
+
+
+@pytest.fixture
+def zgh(tmp_path):
+    root = tmp_path / "zgh"
+    (root / ".projectflow").mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / "app").mkdir()
+    (root / "tests").mkdir()
+    (root / ".projectflow/traceability.json").write_text(json.dumps({
+        "schema": S.MANIFEST_SCHEMA, "repo": "acme/zgh", "feature_prefix": "ZGH-F", "spec": "docs/SPEC.md",
+        "inventory": ".projectflow/feature_inventory.json"}))
+    (root / ".projectflow/feature_inventory.json").write_text(json.dumps({
+        "schema": S.INVENTORY_SCHEMA, "features": {
+            "ZGH-F001": {"owner": "muse:zgh-release", "expected": "text forwarded",
+                         "tests": [{"path": "tests/forward.test.cjs", "name": "forwards text"}],
+                         "markers": [{"path": "app/LiveCanaryLane.java", "contains": "void forwardText("}]},
+            "ZGH-F004": {"owner": "muse:zgh-release", "expected": "a Test2 album is forwarded to the same group",
+                         "tests": [{"path": "tests/album.test.cjs", "name": "Test2 album stays in the same group"}],
+                         "markers": [{"path": "app/LiveCanaryLane.java", "contains": "void forwardSameGroupAlbum(",
+                                      "disabled_if": "ALBUM_ENABLED\\s*=\\s*false"}],
+                         "qa_required": True}}}))
+    (root / "docs/SPEC.md").write_text(ZGH_SPEC)
+    (root / "app/LiveCanaryLane.java").write_text(LANE)
+    (root / "tests/forward.test.cjs").write_text(TEST_FWD)
+    (root / "tests/album.test.cjs").write_text(TEST_ALBUM)
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "release vc380")
+    git(root, "tag", "vc380")
+    steward = S.SpecSteward(S.StewardStore(tmp_path / "zs.db"),
+                            S.StewardConfig(enabled=True, repos={"acme/zgh": str(root)}), clock=Clock())
+    steward.store.accept_release("acme/zgh", "vc380", "release-owner", steward.clock())
+    return root, steward
+
+
+def candidate(root, name, edits):
+    git(root, "checkout", "-q", "-B", name, "vc380")
+    for path, text in edits.items():
+        target = root / path
+        if text is None:
+            target.unlink()
+        else:
+            target.write_text(text)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", name)
+    return git(root, "rev-parse", "HEAD")
+
+
+def qa_for(root, sha):
+    inv = json.loads((root / ".projectflow/feature_inventory.json").read_text())
+    inv["qa_evidence"] = {"ZGH-F004": {"ref": sha[:12], "evidence": "device album QA receipt"}}
+    return json.dumps(inv)
+
+
+def test_zgh_dropping_the_same_group_album_is_caught_while_forward_still_passes(zgh):
+    root, steward = zgh
+    head = candidate(root, "drop-album", {"app/LiveCanaryLane.java": LANE.replace(
+        "  void forwardSameGroupAlbum(Album a) { if (ALBUM_ENABLED) { shareAll(a.photos); } }\n", "")})
+    result = steward.check_release("acme/zgh", head)
+    by_kind = {(f["kind"], f["feature_id"]) for f in result["findings"]}
+    assert ("BEHAVIOR_REMOVED", "ZGH-F004") in by_kind
+    assert not any(f["feature_id"] == "ZGH-F001" for f in result["findings"])   # forward is fine
+    assert result["withheld"] == ["ZGH-F004"] and result["base"] == "vc380"
+    routed = [f for f in steward.store.findings() if f["kind"] == "BEHAVIOR_REMOVED"][0]
+    assert routed["detail"]["route_to"] == "muse:zgh-release" and routed["action"] == "ask_muse"
+
+
+def test_zgh_disabling_the_album_behaviour_by_flag_is_caught(zgh):
+    root, steward = zgh
+    head = candidate(root, "flag-off", {"app/LiveCanaryLane.java": "static final boolean ALBUM_ENABLED = false;\n"
+                                        + LANE})
+    kinds_found = {f["kind"] for f in steward.check_release("acme/zgh", head)["findings"]}
+    assert "BEHAVIOR_DISABLED" in kinds_found
+
+
+def test_zgh_deleting_skipping_or_weakening_its_test_is_caught(zgh):
+    root, steward = zgh
+    deleted = candidate(root, "del-test", {"tests/album.test.cjs": None})
+    assert "TEST_REMOVED" in {f["kind"] for f in steward.check_release("acme/zgh", deleted)["findings"]}
+    skipped = candidate(root, "skip-test", {"tests/album.test.cjs": TEST_ALBUM.replace(
+        "test('Test2 album", "test.skip('Test2 album")})
+    assert "TEST_SKIPPED" in {f["kind"] for f in steward.check_release("acme/zgh", skipped)["findings"]}
+    weakened = candidate(root, "weak-test", {"tests/album.test.cjs": TEST_ALBUM.replace(
+        "  expect(album.photos.length).toBe(3);\n", "")})
+    assert "TEST_WEAKENED" in {f["kind"] for f in steward.check_release("acme/zgh", weakened)["findings"]}
+
+
+def test_zgh_dropping_the_inventory_entry_and_spec_row_does_not_hide_the_loss(zgh):
+    root, steward = zgh
+    inv = json.loads((root / ".projectflow/feature_inventory.json").read_text())
+    del inv["features"]["ZGH-F004"]
+    head = candidate(root, "hide", {".projectflow/feature_inventory.json": json.dumps(inv),
+                                    "docs/SPEC.md": ZGH_SPEC.replace("| ZGH-F004 Test2 same-group album forward | VERIFIED |\n", ""),
+                                    "tests/album.test.cjs": None,
+                                    "app/LiveCanaryLane.java": LANE.replace("forwardSameGroupAlbum", "unused")})
+    found = {f["kind"] for f in steward.check_release("acme/zgh", head)["findings"]}
+    assert {"INVENTORY_ENTRY_REMOVED", "FEATURE_REMOVED_UNAPPROVED", "TEST_REMOVED", "BEHAVIOR_REMOVED"} <= found
+
+
+def test_zgh_green_suite_without_qa_for_this_candidate_is_withheld(zgh):
+    root, steward = zgh
+    head = candidate(root, "no-qa", {"README.md": "docs only\n"})
+    result = steward.check_release("acme/zgh", head)
+    assert [f["kind"] for f in result["findings"]] == ["MISSING_QA_EVIDENCE"]
+
+
+def test_zgh_recovery_resolves_findings_and_retirement_needs_approval(zgh):
+    root, steward = zgh
+    broken = candidate(root, "broken", {"tests/album.test.cjs": None})
+    steward.check_release("acme/zgh", broken)
+    assert "TEST_REMOVED" in kinds(steward, "proposed")
+    # recovery: restore the test (back to the release code), attach QA evidence
+    git(root, "checkout", "-q", "-B", "fixed", "vc380")
+    (root / "app/LiveCanaryLane.java").write_text(LANE + "// unrelated fix\n")
+    git(root, "commit", "-q", "-am", "fix")
+    stale = git(root, "rev-parse", "HEAD~1")             # QA for older code does not count
+    (root / ".projectflow/feature_inventory.json").write_text(qa_for(root, stale))
+    git(root, "commit", "-q", "-am", "qa evidence (stale)")
+    assert "MISSING_QA_EVIDENCE" in {f["kind"] for f in steward.check_release("acme/zgh", "HEAD")["findings"]}
+    tested = git(root, "rev-parse", "HEAD~1")            # the fix commit: the code QA actually ran on
+    (root / ".projectflow/feature_inventory.json").write_text(qa_for(root, tested))
+    git(root, "commit", "-q", "-am", "qa evidence for the fix commit")
+    result = steward.check_release("acme/zgh", "HEAD")    # differs from `tested` only by the inventory
+    assert result["findings"] == [] and steward.report()["withheld_features"] == []
+    assert "TEST_REMOVED" not in kinds(steward, "proposed")
+    # a deletion is only accepted with an explicit, approved retirement intent
+    gone = candidate(root, "retire", {"tests/album.test.cjs": None,
+                                      "app/LiveCanaryLane.java": LANE.replace("forwardSameGroupAlbum", "x")})
+    assert steward.check_release("acme/zgh", gone)["withheld"] == ["ZGH-F004"]
+    steward.on_intake(source="chatgpt", request_key="retire-1", task_ref="dt_r1", target="hp/zgh",
+                      text="Retire ZGH-F004", metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire"}})
+    assert steward.check_release("acme/zgh", gone)["withheld"] == ["ZGH-F004"]          # no approval yet
+    steward.on_intake(source="chatgpt", request_key="retire-2", task_ref="dt_r2", target="hp/zgh",
+                      text="Retire ZGH-F004", metadata={"trace": {"repo": "acme/zgh", "change_kind": "retire",
+                                                                  "approvals": ["dlg_owner_42"]}})
+    retired = steward.check_release("acme/zgh", gone)
+    assert retired["withheld"] == [] and "ZGH-F004" in retired["retired"]
+
+
+def test_zgh_lost_follow_up_is_detected_and_recovered(zgh):
+    root, steward = zgh
+    gh = FakeGh()
+    steward.pr_resolver = gh
+    first = steward.on_intake(source="chatgpt", request_key="z1", task_ref="dt_z1", target="hp/zgh-claude",
+                              text="Fix ZGH-F001 forward.\n- text must reach the owner's group",
+                              metadata={"trace": {"repo": "acme/zgh"}})
+    follow = steward.on_amendment(source="chatgpt", request_key="z1-f", amends="dt_z1",
+                                  text="- Test2 same-group albums must still be forwarded")
+    # the agent never saw the follow-up: it cites only the first criterion
+    gh.prs[7] = merged_pr(7, ["app/LiveCanaryLane.java", "docs/SPEC.md"])
+    gh.prs[7]["body"] = f"{first['criteria'][0]} covered by tests/forward.test.cjs"
+    complete(steward, "dt_z1", "TMCP-DONE https://github.com/acme/zgh/pull/7")
+    gap = [f for f in steward.store.findings() if f["kind"] == "CRITERION_UNCOVERED"]
+    assert [g["detail"]["criterion"] for g in gap] == follow["criteria"]
+    assert gap[0]["detail"]["version"] == 2
+    gh.prs[7]["body"] += f"\n{follow['criteria'][0]}: tests/album.test.cjs::Test2 album stays in the same group"
+    steward.store.update_intent(first["intent_id"], evaluated_at=None, eval_attempts=0)
+    steward._retry_pending(steward.clock() + 60, 10)
+    assert "CRITERION_UNCOVERED" not in kinds(steward, "proposed")
+
+
+# --- SpecGuard V1: name, aliases, change classification ---------------------------
+
+def test_specguard_name_and_aliases_are_discoverable(world):
+    health = world["steward"].health()
+    assert health["name"] == "Terminal MCP – SpecGuard V1"
+    assert "Spec & Task Steward" in health["aliases"] and "Living Spec & Task Traceability" in health["aliases"]
+    assert health["policy"] == "specguard-1.0.0"
+
+
+@pytest.mark.parametrize("text,trace,expected", [
+    ("Sửa lỗi WGT-F002 picker bị crash", {}, ["bug"]),
+    ("Add a new feature: export routes", {}, ["feature"]),
+    ("Upgrade gradle and bump dependency versions", {}, ["upgrade"]),
+    ("Fix PIN auth bypass and add migration for the token table", {}, ["bug", "data", "security"]),
+    ("release vc381 apk", {}, ["release"]),
+    ("anything", {"change_class": ["feature", "release", "bogus"]}, ["feature", "release"]),
+    ("tidy", {"docs_exempt": "refactor"}, ["refactor"]),
+    ("look at it", {}, ["unknown"]),
+])
+def test_intake_change_classification_is_multi_label(text, trace, expected):
+    assert S.classify_intake(text, trace) == expected
+
+
+def test_diff_classification_does_not_mistake_the_spec_for_requirements_txt():
+    assert S.classify_diff(["docs/REQUIREMENTS.md"]) == ["docs_or_tests"]
+    assert "upgrade" in S.classify_diff(["requirements-dev.txt"])
+    assert {"release", "security"} <= set(S.classify_diff(["CHANGELOG.md", "app/auth/pin.py"]))
+
+
+def test_reconcile_flags_a_diff_beyond_the_approved_change_class(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="k1", text="Fix WGT-F002 route picker", change_class="bug")
+    assert out["change_labels"] == ["bug"]
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "app/auth/session_token.py", "docs/REQUIREMENTS.md"])
+    complete(steward, "dt_k1", "done #41")
+    mismatch = [f for f in steward.store.findings() if f["kind"] == "CHANGE_CLASS_MISMATCH"][0]
+    assert mismatch["detail"]["undeclared"] == ["security"] and mismatch["action"] == "ask_muse"
+
+
+def test_a_refactor_that_changes_behavior_is_flagged(world):
+    steward, gh = world["steward"], world["gh"]
+    intake(steward, key="k1", text="WGT-F002 tidy picker", change_class=["refactor"])
+    gh.prs[41] = merged_pr(41, ["app/routes/picker.js", "docs/REQUIREMENTS.md"])
+    complete(steward, "dt_k1", "done #41")
+    assert "CHANGE_CLASS_MISMATCH" in kinds(steward)
+
+
+def test_supervise_status_shows_the_specguard_view(world):
+    steward = world["steward"]
+    intake(steward, key="k1", text="Fix WGT-F002 picker.\n- picker must be searchable")
+    view = steward.task_view("dt_k1")
+    assert view["traced"] and view["criteria"] == 1 and view["change_labels"] == ["bug"]
+    assert steward.task_view("dt_nope") == {"name": S.PRODUCT_NAME, "traced": False}
+
+
+def test_specguard_config_key_and_its_alias():
+    assert _specguard_section({"specguard": {"enabled": True}}) == {"enabled": True}
+    assert _specguard_section({"spec_steward": {"mode": "propose"}}) == {"mode": "propose"}
+    assert _specguard_section({}) == {}
+    with pytest.raises(ValueError):
+        _specguard_section({"specguard": {}, "spec_steward": {}})
+
+
+def test_zgh_an_unresolvable_candidate_ref_is_an_error_not_a_mass_removal(zgh):
+    root, steward = zgh
+    result = steward.check_release("acme/zgh", "no-such-branch")
+    assert result["error"] == "HEAD_REF_UNRESOLVED" and result["findings"] == []
+    assert steward.store.findings() == []

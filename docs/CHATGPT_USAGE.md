@@ -394,6 +394,45 @@ composer and never types into a boot dialog: `initial_prompt_result` is then
 initial prompt carries `execution_confirmed: false`; use `supervise` when you
 need tracking.
 
+### 3a-trace. SpecGuard `trace` metadata (Terminal MCP – SpecGuard V1)
+
+When a delegation adds or changes behavior, attach what it is for. Pass
+`args.trace` on `action=supervise`, or `metadata.trace` on `action=start`.
+SpecGuard (formerly *Spec & Task Steward* / *Living Spec & Task
+Traceability*) records it, never blocks anything, and answers with a
+`steward` advisory in the result:
+
+```json
+{"trace": {
+  "repo": "owner/name",
+  "feature": ["TMCP-F066"],
+  "parent": "muse:muse_… | dt_…",
+  "intended_behavior": "one sentence: what must be true afterwards",
+  "acceptance": ["criterion 1", "criterion 2"],
+  "impact": {"module": ["direct_task"], "api": "unknown", "data": [], "config": [], "ux": [],
+             "dependencies": [], "testcases": []},
+  "change_class": ["bug", "security"],
+  "docs_exempt": "",
+  "approvals": []
+}}
+```
+
+- Anything you do not know, leave out: it is recorded as `unknown`, not
+  guessed.
+- **Follow-ups**: a later instruction for the same work is sent with
+  `"trace": {"amends": "<task id>"}`. It becomes version N+1 of the same
+  intent with its own receipt, and nothing is lost.
+- Advisory fields: `duplicate_of` / `attach_to` mean "same intent is
+  already running: attach to that task, do not start a second writer";
+  `overlaps` means coordinate through the parent.
+- In the completion report or PR body, cite each criterion ID
+  (`int_….acN`) with its test/QA evidence. An uncited criterion keeps the
+  feature from verified.
+- `supervise_status` shows a read-only `specguard` view (version,
+  criteria, change labels, open findings).
+- Pure chore/refactor/read-only work: `"docs_exempt": "refactor"` (or
+  `"chore"` / `"read_only"`). No extra approval is needed.
+
 ## 3. Direct-send flow (canonical for a single, immediate prompt)
 
 **`terminal_send_text(session, text, press_enter=True)`** is the

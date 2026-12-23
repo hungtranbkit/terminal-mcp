@@ -589,6 +589,18 @@ def main() -> None:
         direct_loop.start()
         atexit.register(direct_loop.stop)
 
+    # SpecGuard V1 reconciliation timer (docs/SPECGUARD.md): only
+    # when configured; bounded, non-overlapping, dry_run unless propose.
+    steward = getattr(server, "spec_steward", None)
+    if steward is not None:
+        from .spec_steward import SpecStewardLoop
+
+        steward_loop = SpecStewardLoop(steward)
+        steward_loop.start()
+        atexit.register(steward_loop.stop)
+        _log.info("Terminal MCP – SpecGuard V1 started (mode=%s, interval=%ss)",
+                  steward.config.mode, steward.config.interval_seconds)
+
     # Agent-session lifecycle reconciler (session_reconciler.py). Opt-in per
     # host; with dry_run it only logs what it would close.
     agent_cleanup = config.session_lifecycle.agent_cleanup

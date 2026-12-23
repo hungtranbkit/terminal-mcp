@@ -1,0 +1,34 @@
+{
+  "schema": "tmcp-feature-inventory/1",
+  "baseline": "seed; the release owner accepts a release ref with terminal-mcp-specguard accept-release",
+  "features": {
+    "TMCP-F066": {
+      "owner": "terminal-mcp maintainers",
+      "expected": "SpecGuard records intents, criteria and amendments, and flags silent feature loss; advisory only",
+      "tests": [
+        {
+          "path": "tests/test_spec_steward.py",
+          "name": "test_dedupe_retains_every_distinct_criterion_on_the_root"
+        },
+        {
+          "path": "tests/test_spec_steward.py",
+          "name": "test_zgh_deleting_skipping_or_weakening_its_test_is_caught"
+        },
+        {
+          "path": "tests/test_spec_steward.py",
+          "name": "test_a_follow_up_for_an_unknown_intent_is_an_orphan_never_dropped"
+        }
+      ],
+      "markers": [
+        {
+          "path": "terminal_mcp/spec_steward.py",
+          "contains": "def check_candidate("
+        },
+        {
+          "path": "terminal_mcp/spec_steward.py",
+          "contains": "def on_amendment("
+        }
+      ]
+    }
+  }
+}

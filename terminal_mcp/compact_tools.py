@@ -515,6 +515,9 @@ class CompactTerminalTools:
         # task_labels.TaskLabeler, injected by mcp_app. Records the session's
         # "current task" label for the Live Session Monitor; None = off.
         self.task_labels: Any = None
+        # spec_steward.SpecSteward, injected by mcp_app when enabled. Records
+        # each delegated intent (advisory only, never refuses); None = off.
+        self.spec_steward: Any = None
         # Late-bound implementations for the discovery/lifecycle/queue actions
         # `turn` routes but does not own (see TURN_HANDLER_ACTIONS). They are
         # the very same functions the individual MCP tools are registered
@@ -1491,7 +1494,7 @@ class CompactTerminalTools:
             return self._supervise_turn(normalized, target=target, text=text,
                                         task_id=task_id, args=args,
                                         idempotency_key=idempotency_key,
-                                        title=title)
+                                        title=title, metadata=metadata)
 
         if normalized == "resume":
             if not resume_token:
@@ -1667,10 +1670,31 @@ class CompactTerminalTools:
             response["business_complete"] = False
         return response
 
+    def _steward_intake(self, result: dict[str, Any], *, source: str, request_key: str | None,
+                        task_ref: str | None, target: str, text: str | None, title: str | None,
+                        metadata: Any, trace: Any) -> None:
+        """SpecGuard V1 intake (docs/SPECGUARD.md): advisory only.
+
+        Runs after the task exists, never changes the answer's status and
+        never raises -- a steward fault must not cost a delegation."""
+        if self.spec_steward is None or not task_ref:
+            return
+        merged = {**(metadata if isinstance(metadata, dict) else {})}
+        if isinstance(trace, dict):
+            merged["trace"] = {**(merged.get("trace") if isinstance(merged.get("trace"), dict) else {}),
+                               **trace}
+        caller = merged.get("trace", {}).get("source") if isinstance(merged.get("trace"), dict) else None
+        try:
+            result["steward"] = self.spec_steward.on_intake(
+                source=str(caller or source), request_key=request_key, task_ref=task_ref,
+                target=target, text=text, title=title, metadata=merged)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _supervise_turn(self, action: str, *, target: str | None, text: str | None,
                         task_id: str | None, args: dict | None,
                         idempotency_key: str | None,
-                        title: str | None = None) -> dict[str, Any]:
+                        title: str | None = None, metadata: Any = None) -> dict[str, Any]:
         """Supervised direct task: keep a long task going across turn ends.
 
         - supervise: `target` + `text` (and/or args.steps list). Optional
@@ -1713,6 +1737,13 @@ class CompactTerminalTools:
                 except Exception:  # noqa: BLE001
                     label = None
                 self._with_label(result, label)
+            if isinstance(result, dict) and not result.get("error") and result.get("status") != "FAILED" \
+                    and not result.get("deduplicated"):
+                self._steward_intake(
+                    result, source="mcp:supervise", request_key=idempotency_key,
+                    task_ref=result.get("task_id") or (result.get("task") or {}).get("task_id"),
+                    target=target.strip(), text=text or (steps[0] if steps else None), title=title,
+                    metadata=metadata, trace=args.get("trace"))
         elif action == "supervise_status":
             # Reads the durable task store: any client (a new ChatGPT chat, a
             # reconnected connector) gets the same answer for the same id.
@@ -1725,6 +1756,11 @@ class CompactTerminalTools:
             else:
                 return {"status": "FAILED", "error": "TASK_ID_REQUIRED", "action": action,
                         "accepted": ["task_id", "idempotency_key", "target"]}
+            if self.spec_steward is not None and isinstance(result, dict) and result.get("task_id"):
+                try:
+                    result["specguard"] = self.spec_steward.task_view(str(result["task_id"]))
+                except Exception:  # noqa: BLE001 -- a SpecGuard fault never costs the status read
+                    pass
         elif action == "supervise_complete":
             result = self.direct_tasks.complete(task_id or "", outcome=str(args.get("outcome") or "DONE"),
                                                 reason=args.get("reason"))
@@ -1823,6 +1859,10 @@ class CompactTerminalTools:
                 self._with_label(receipt, label)
             except Exception:
                 pass
+        if receipt.get("task_id") and not receipt.get("deduplicated") and not result.get("error"):
+            self._steward_intake(receipt, source="mcp:start", request_key=key, task_ref=receipt["task_id"],
+                                 target=target, text=text, title=title, metadata=metadata,
+                                 trace=(metadata or {}).get("trace") if isinstance(metadata, dict) else None)
         return receipt
 
     @staticmethod

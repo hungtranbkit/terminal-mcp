@@ -868,6 +868,10 @@ class DirectTaskSupervisor:
         self._tail = tail
         self._activate = activate
         self._send_guarded = send_guarded
+        #: Optional completion hook (Spec & Task Steward): called once per
+        #: task when a tick settles it. Tasks finished outside a tick
+        #: (complete/cancel) are picked up by the steward's own scan.
+        self.on_settled: Callable[[dict[str, Any]], Any] | None = None
         self._admit = admit
         self._repo_probe = repo_probe
         self._admit_first_dispatch = admit_first_dispatch
@@ -1046,6 +1050,11 @@ class DirectTaskSupervisor:
                 _log.exception("direct task tick failed for %s", task.get("task_id"))
                 continue
             counts[task["state"]] = counts.get(task["state"], 0) + 1
+            if task.get("completed_at") is not None and self.on_settled is not None:
+                try:
+                    self.on_settled(task)
+                except Exception:  # noqa: BLE001 -- traceability never stalls supervision
+                    _log.exception("on_settled hook failed for %s", task.get("task_id"))
             try:  # event-driven: a finished task wakes its dependents now
                 self._wake_dependents(task)
             except Exception:  # noqa: BLE001
