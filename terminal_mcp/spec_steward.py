@@ -288,9 +288,9 @@ def _redact_pem(text: str) -> str:
         pos = end + len(end_marker)
 
 
+#: Modal / obligation words: redacting them would erase the obligation.
 _PROSE_AFTER_CREDENTIAL = frozenset("""
-must should shall will would may might can cannot needs need never always only expires expire expiry
-rotates rotate rotation reset resets field fields policy rules length must_not phải không được cần nên
+must should shall will would may might can cannot needs need never always only phải không được cần nên
 """.split())
 
 
@@ -314,7 +314,9 @@ def _credential(m: re.Match) -> str:
     if not bare or not state:
         return f"{m.group(1)}{separator}<REDACTED>"
     plain = value.isalpha() and len(value) < 16 and (value.islower() or value.isupper() or value[1:].islower())
-    if not word and ((bare.isalpha() and bare.lower() in _PROSE_AFTER_CREDENTIAL) or plain):
+    modal = bare.isalpha() and bare.lower() in _PROSE_AFTER_CREDENTIAL and \
+        (bare.islower() or bare.isupper() or bare[1:].islower())
+    if not word and (modal or plain):
         return m.group(0)               # "Token REQUIRED for ...", "Password must ...": prose
     if word in (["is"], ["là"], ["la"]) and state.isalpha() and _STATE_WORD.fullmatch(state.lower()):
         return m.group(0)               # "A password is required", "token is expired": a state, not a value
@@ -615,6 +617,9 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         heading = _MD_HEADING.match(line)
         if in_section and heading and section_level and len(heading.group(1)) > section_level:
             section_items = False        # a sub-heading (### Export): its intro prose is allowed again
+            title = line.lstrip().lstrip("#").strip()
+            if _CRIT_WORDS.search(title) and len(title) >= 6:
+                items.append((title, f"t:{doc}#{len(items)}"))   # "### Must preserve CSV headers"
             continue
         section = _CRIT_SECTION.match(line)
         if section:
@@ -1027,8 +1032,18 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         """A skip mark / decorator / call by its NAME (pytest.mark.skip,
         unittest.skipIf, pytest.skip, a list of marks): parameter values
         such as parametrize("a", [Action.skip]) never count."""
-        items = node.elts if isinstance(node, (ast.List, ast.Tuple, ast.Set)) else [node]
-        return any(_PY_SKIP_NAME.fullmatch(dotted_last(item) or "") for item in items)
+        stack, steps = [node], 0
+        while stack and steps < 512:
+            item, steps = stack.pop(), steps + 1
+            if isinstance(item, (ast.List, ast.Tuple, ast.Set)):
+                stack.extend(item.elts)
+            elif isinstance(item, ast.IfExp):             # skip if win32 else []
+                stack.extend((item.body, item.orelse))
+            elif isinstance(item, ast.BinOp):             # [integration] + [skip]
+                stack.extend((item.left, item.right))
+            elif _PY_SKIP_NAME.fullmatch(dotted_last(item) or ""):
+                return True
+        return False
 
     def is_false(value: Any) -> bool:
         return isinstance(value, ast.Constant) and value.value is False
@@ -1110,7 +1125,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
     def sig(node: Any, stmt: Any = None) -> str:
         """What exactly disables the test: compared with the accepted
         release, so a widened skip (skipif(win32) -> skip) is new."""
-        text = ast.unparse(node)[:200]
+        full = ast.unparse(node)
+        text = full if len(full) <= 200 else f"{full[:160]}…#{hashlib.sha256(full.encode()).hexdigest()[:12]}"
         if stmt is not None and guarded.get(id(stmt)):
             return f"under [{guarded[id(stmt)]}]: {text}"    # widening the guard changes the signature
         return text
@@ -1155,6 +1171,10 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 if isinstance(target, ast.Name) and target.id == "__test__" and is_false(stmt.value):
                     found.add(sig(stmt, stmt))
             value = getattr(stmt, "value", None)
+            if isinstance(stmt, ast.Expr) and isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) \
+                    and isinstance(value.func.value, ast.Name) and value.func.value.id == "pytestmark" \
+                    and value.func.attr in ("append", "extend", "insert") and any(skip_named(a) for a in value.args):
+                found.add(sig(stmt, stmt))   # pytestmark.append(pytest.mark.skip(...))
             if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) and skip_chain(value):
                 found.add(sig(stmt, stmt))   # pytest.skip(..., allow_module_level=True) / pd = importorskip(..)
         return found

@@ -2974,3 +2974,35 @@ def test_r31_setext_acceptance_heading_with_sub_headings():
 ])
 def test_r31_direct_importorskip_conditional_definitions_and_short_circuit(text):
     assert info(text, "test_a")["skipped"]
+
+
+# =============================================================================
+# Independent review round 32 (Codex) regressions
+# =============================================================================
+
+def test_r32_only_modal_words_are_prose_after_a_credential_noun():
+    assert "Reset." not in S.redact("- Must use password Reset. for login")
+    assert "rEsEt" not in S.redact("- Must use password rEsEt for login")
+    assert S.extract_criteria("- Password must expire.") == ["Password must expire."]
+
+
+def test_r32_an_obligation_in_a_sub_heading_is_a_criterion():
+    got = S.extract_criteria("## Acceptance criteria\n### Must preserve CSV headers\n- CSV available\n")
+    assert got == ["Must preserve CSV headers", "CSV available"]
+
+
+@pytest.mark.parametrize("text", [
+    'import sys, pytest\npytestmark = pytest.mark.skip(reason="unsupported") if sys.platform == "win32" else []\n\n\n'
+    'def test_a():\n    assert 1\n',
+    'import pytest\npytestmark = [pytest.mark.integration]\npytestmark.append(pytest.mark.skip(reason="maintenance"))\n\n\n'
+    'def test_a():\n    assert 1\n',
+])
+def test_r32_conditional_and_appended_module_marks(text):
+    assert info(text, "test_a")["skipped"]
+
+
+def test_r32_long_skip_signatures_keep_a_full_digest():
+    reason = "r" * 300
+    base = f'import sys, pytest\npytestmark = [pytest.mark.skipif(sys.platform == "win32", reason="{reason}")]\n\n\ndef test_a():\n    assert 1\n'
+    head = base.replace(")]\n", "), pytest.mark.skip]\n")
+    assert set(info(head, "test_a")["skip_sig"]) - set(info(base, "test_a")["skip_sig"])
