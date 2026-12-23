@@ -114,7 +114,11 @@ redacted previews and IDs.
   đảm bảo …). Criteria are distinct by normalised wording, and a
   retirement needs an explicit approval reference. Plain context bullets
   outside an acceptance section are not criteria, so declare them in
-  `trace.acceptance` when in doubt.
+  `trace.acceptance` when in doubt. An acceptance section stays open across
+  intro prose, sub-headings and prose between lists. It closes at a heading
+  of the same or higher level, or at a label for a different kind of
+  section (`Context:`, `Notes:`, `Out of scope:`, `Ghi chú:` …). When unsure,
+  the steward keeps a line rather than drop it.
 - **Dedupe keeps every distinct criterion.** A duplicate request becomes
   an amendment of the root intent, so its extra criteria survive.
 - **Handoffs inherit.** A child whose `trace.parent` names a recorded
@@ -170,7 +174,13 @@ enclosing classes' decorators and `pytestmark`, the module's `pytestmark`,
 layout, and skip calls in its body. Assertions are counted on the tree, so
 comments never count. If an inventory entry cannot be resolved even in the
 accepted release, the finding is INVENTORY_ITEM_UNRESOLVED (fix the
-inventory), never TEST_REMOVED. For other languages, a named test is found by
+inventory), never TEST_REMOVED. A skip counts as new (TEST_SKIPPED) when
+the candidate disables the test in a way the accepted release did not:
+an added skip, a widened one (`skipif(win32)` becomes `skip`), a module skip
+moved out of its `if`, a `pytest.param(..., marks=skip)` case (also through a
+module-level case list), or a class pytest would no longer collect
+(`TestExport` renamed to `ExportHelper`). Skips the accepted release already
+had are not reported again. For other languages, a named test is found by
 exact identity: the name must start at a word
 boundary, and an identifier name must also end at one. So
 `disabled_test_x` or `test_x_old` counts as the removal of `test_x`, and a

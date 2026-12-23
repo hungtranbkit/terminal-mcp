@@ -2576,3 +2576,46 @@ def test_r21_phone_pattern_stays_linear():
     start = time.monotonic()
     S.redact(text)
     assert time.monotonic() - start < LINEAR_BUDGET_S
+
+
+# =============================================================================
+# Independent review round 22 (Codex) regressions
+# =============================================================================
+
+def test_r22_prose_between_lists_keeps_the_section_and_a_new_label_closes_it():
+    text = "## Acceptance criteria\n- CSV output\n\nFor import, all of the following apply.\n\n- TSV input\n"
+    assert S.extract_criteria(text) == ["CSV output", "TSV input"]
+    assert S.extract_criteria("Acceptance criteria:\n- CSV output\n\nFor import:\n- TSV input\n\nContext:\n- see PR 12\n") \
+        == ["CSV output", "TSV input"]
+    assert S.extract_criteria("## Acceptance criteria\n- CSV output\n\n**Notes:**\n- see PR 12\n") == ["CSV output"]
+
+
+def test_r22_a_body_skip_moved_out_of_its_condition_is_new():
+    guarded = 'import sys, pytest\n\n\ndef test_a():\n    if sys.platform == "win32":\n        pytest.skip("unsupported")\n    assert 1\n'
+    bare = 'import sys, pytest\n\n\ndef test_a():\n    pytest.skip("unsupported")\n    assert 1\n'
+    assert set(info(bare, "test_a")["skip_sig"]) - set(info(guarded, "test_a")["skip_sig"])
+
+
+@pytest.mark.parametrize("text,skipped", [
+    ('import pytest\n\n\n@pytest.mark.parametrize("n", [pytest.param(1, marks=pytest.mark.skip)])\n'
+     'class TestExport:\n    def test_a(self, n):\n        assert n\n', True),
+    ("class TestExport:\n    def __init__(self):\n        pass\n\n    def test_a(self):\n        assert 1\n", True),
+    ('import pytest\n\n\n@pytest.mark.parametrize("n", [])\ndef test_a(n):\n    assert n\n', True),
+    ('import pytest\n\n\n@pytest.mark.parametrize("n", [1])\ndef test_a(n):\n    assert n\n', False),
+])
+def test_r22_class_params_constructors_and_empty_case_lists(text, skipped):
+    assert info(text, "test_a")["skipped"] is skipped
+
+
+@pytest.mark.parametrize("raw,leak", [("password is 123-secret", "secret"), ("password is 123!abc", "abc")])
+def test_r22_numeric_prefix_credentials_are_fully_redacted(raw, leak):
+    assert leak not in S.redact(raw)
+
+
+def test_r22_body_guard_walk_is_linear():
+    depth = 90
+    body = "".join("    " * (n + 1) + "if x:\n" for n in range(depth)) + "    " * (depth + 1) + "pytest.skip('x')\n"
+    text = "import pytest\n\n\ndef test_a():\n" + body + "    assert 1\n"
+    start = time.monotonic()
+    assert info(text, "test_a")["skipped"]
+    assert time.monotonic() - start < LINEAR_BUDGET_S

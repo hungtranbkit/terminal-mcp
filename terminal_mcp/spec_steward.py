@@ -125,10 +125,10 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
-    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)*+(?!\w)|[^\s,;]+)")
+    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++(?![^\s,;])|[^\s,;]+)")
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
-_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?!\w)")
+_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?![^\s,;])")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
@@ -466,6 +466,13 @@ def extract_feature_ids(*texts: str | None) -> list[str]:
 
 
 _CRIT_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)]|AC\d*[:.)-])\s++(\S.*)$")
+#: Labels that start a section of a different kind: they close an open
+#: acceptance section (any other prose keeps it open -- over-inclusion of a
+#: note is safer than losing a criterion).
+_CLOSING_LABEL = re.compile(
+    r"(?i)[ \t]*+(?:\*\*|__)?+(?:context|background|notes?|references?|links?|out[ \t]+of[ \t]+scope|"
+    r"non[- ]goals?|open[ \t]+questions?|risks?|history|related|see[ \t]+also|ghi[ \t]+ch[úu]|"
+    r"b[ốo]i[ \t]+c[ảa]nh|tham[ \t]+kh[ảa]o|ngo[àa]i[ \t]+ph[ạa]m[ \t]+vi)(?:\*\*|__)?+[ \t]*+[:：]")
 _MD_HEADING = re.compile(r"^[ \t]*+(#{1,6})[ \t]")
 _RULE_LINE = re.compile(r"^[ \t]*+(?:=++|-{3,}+|\*{3,}+|_{3,}+)[ \t]*+$")
 _EMPTY_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)])\s*+$")
@@ -566,10 +573,10 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             continue
         if not line.strip() or _EMPTY_BULLET.match(line):
             continue                     # never closes an acceptance section
-        if not (in_section and not section_items and not line.lstrip().startswith("#")):
-            in_section = False           # prose after the list, or another heading, closes the section
-        # (prose before the section's first bullet -- "All of the following
-        # apply." -- keeps it open; its sentences are still read below)
+        if line.lstrip().startswith("#") or (section_items and _CLOSING_LABEL.match(line)):
+            in_section = False           # another heading, or a non-criteria label ("Context:") after the list
+        # Prose inside the section ("All of the following apply.", "For
+        # import:") keeps it open; its sentences are still read below.
         for sentence in re.split(r"(?<=[.!?;])\s++", line):
             if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 6:
                 items.append((sentence, f"t:{doc}#{len(items)}"))
@@ -1019,8 +1026,34 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
 
     def collected(cls: Any) -> bool:
         """pytest collects Test* classes; unittest collects TestCase subclasses."""
-        return cls.name.startswith("Test") or any("TestCase" in dotted_last(b) or "Test" in dotted_full(b)
-                                                  for b in cls.bases)
+        unittest_case = any("TestCase" in dotted_last(b) for b in cls.bases)
+        if unittest_case:
+            return True
+        has_init = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in ("__init__", "__new__")
+                       for n in cls.body)
+        return cls.name.startswith("Test") and not has_init    # pytest skips classes with __init__
+
+    def param_skips(decorators: list[Any]) -> set[str]:
+        """parametrize with a skipped case (pytest.param(..., marks=skip),
+        also via a module-level case list) or with no cases at all."""
+        found: set[str] = set()
+        for decorator in decorators:
+            if dotted_last(decorator) != "parametrize" or not isinstance(decorator, ast.Call):
+                continue
+            values = decorator.args[1] if len(decorator.args) > 1 else next(
+                (k.value for k in decorator.keywords if k.arg == "argvalues"), None)
+            if isinstance(values, ast.Name) and values.id in module_values:
+                values = module_values[values.id]
+            if isinstance(values, (ast.List, ast.Tuple)) and not values.elts:
+                found.add("parametrize with no cases: " + sig(decorator))
+            sources = [decorator] + [module_values[n.id] for n in ast.walk(decorator)
+                                     if isinstance(n, ast.Name) and n.id in module_values]
+            for source in sources:
+                for sub in ast.walk(source):
+                    if isinstance(sub, ast.Call) and dotted_last(sub) == "param":
+                        if any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords):
+                            found.add(sig(sub))
+        return found
 
     def find(body: list[Any], enclosing_skip: set[str]) -> tuple[Any, set[str], bool] | None:
         """The binding Python ends up with: the LAST definition in a scope,
@@ -1047,7 +1080,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position:
                     continue                      # replaced later by another class / binding
                 skip = set(enclosing_skip) | {sig(d) for d in node.decorator_list if skip_named(d)} \
-                    | marks_skip(node.body)
+                    | marks_skip(node.body) | param_skips(node.decorator_list)
                 if test_off.get(node.name, -1) > position:
                     skip.add(f"{node.name}.__test__ = False")
                 if not collected(node):
@@ -1073,24 +1106,23 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             return last, skipped, rebound
         return hit
 
+    module_values = {t.id: stmt.value for stmt in flat(tree.body) for t in target_names(stmt)
+                     if isinstance(t, ast.Name) and getattr(stmt, "value", None) is not None}
     hit = find(tree.body, marks_skip(tree.body))
     if hit is None:
         return {"found": False, "skipped": False, "asserts": 0}
     func, skipped, rebound = hit
     skipped |= {sig(d) for d in func.decorator_list if skip_named(d)}
-    module_values = {t.id: stmt.value for stmt in flat(tree.body) for t in target_names(stmt)
-                     if isinstance(t, ast.Name) and getattr(stmt, "value", None) is not None}
-    for decorator in func.decorator_list:
-        if dotted_last(decorator) == "parametrize":
-            # pytest.param(..., marks=pytest.mark.skip): a skipped case is a
-            # skip, also in a named case list (CASES = [pytest.param(...)])
-            sources = [decorator] + [module_values[n.id] for n in ast.walk(decorator)
-                                     if isinstance(n, ast.Name) and n.id in module_values]
-            for source in sources:
-                for sub in ast.walk(source):
-                    if isinstance(sub, ast.Call) and dotted_last(sub) == "param":
-                        if any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords):
-                            skipped.add(sig(sub))
+    skipped |= param_skips(func.decorator_list)
+    # Statements of the body under a condition (if/try/while/match, a
+    # conditional expression or and/or): one linear pass.
+    walk_stack = [(child, False) for child in ast.iter_child_nodes(func)]
+    while walk_stack:
+        node, cond = walk_stack.pop()
+        if cond:
+            guarded.add(id(node))
+        inner = cond or isinstance(node, (ast.If, ast.Try, ast.While, ast.IfExp, ast.BoolOp, ast.Match))
+        walk_stack.extend((child, inner) for child in ast.iter_child_nodes(node))
     asserts = 0
     for node in ast.walk(func):
         if isinstance(node, ast.Assert):
@@ -1101,10 +1133,10 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             if _PY_ASSERT_CALL.match(callee or ""):
                 asserts += 1
             elif runner_skip_call(node):
-                skipped.add(sig(node))
+                skipped.add(sig(node, node))
         elif isinstance(node, ast.Raise) and node.exc is not None and \
                 _PY_SKIP_NAME.fullmatch(dotted_last(node.exc) or ""):
-            skipped.add(sig(node))                    # raise unittest.SkipTest(...)
+            skipped.add(sig(node, node))              # raise unittest.SkipTest(...)
     if rebound:
         asserts = 0                                   # the name no longer refers to this test
     return {"found": True, "skipped": bool(skipped), "asserts": asserts, "skip_sig": sorted(skipped)}
