@@ -2517,3 +2517,62 @@ def test_r20_a_skip_the_accepted_release_already_had_is_not_new(pyrepo):
     git(root, "tag", "rel-skip")
     steward.accept_release("acme/py", "rel-skip", "release-owner")
     assert "TEST_SKIPPED" not in py_kinds(steward, git(root, "rev-parse", "HEAD"))
+
+
+# =============================================================================
+# Independent review round 21 (Codex) regressions
+# =============================================================================
+
+def test_r21_each_sub_heading_may_have_intro_prose():
+    text = ("## Acceptance criteria\n### Export\n- CSV output\n### Import\nSupported formats include\n"
+            "- TSV input\n")
+    assert S.extract_criteria(text) == ["CSV output", "TSV input"]
+
+
+def test_r21_a_widened_skip_is_new(pyrepo):
+    root, steward = pyrepo
+    git(root, "checkout", "-q", "-B", "skipbase2", "rel")
+    (root / "tests/test_orphans.py").write_text(PY_TESTS.replace(
+        "def test_orphan_is", "@pytest.mark.skipif(sys.platform == 'win32', reason='Windows')\ndef test_orphan_is"))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "accepted: windows skip")
+    git(root, "tag", "rel-win")
+    steward.accept_release("acme/py", "rel-win", "release-owner")
+    (root / "tests/test_orphans.py").write_text(PY_TESTS.replace(
+        "def test_orphan_is", "@pytest.mark.skip(reason='later')\ndef test_orphan_is"))
+    git(root, "commit", "-qam", "skip everywhere")
+    assert "TEST_SKIPPED" in py_kinds(steward, git(root, "rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("text,skipped", [
+    ("class ExportHelper:\n    def test_a(self):\n        assert 1\n", True),
+    ("class TestExport:\n    def test_a(self):\n        assert 1\n", False),
+    ("import unittest\n\n\nclass Export(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(1)\n", False),
+    ('import pytest\nCASES = [pytest.param(1, marks=pytest.mark.skip)]\n\n\n'
+     '@pytest.mark.parametrize("n", CASES)\ndef test_a(n):\n    assert n\n', True),
+    ('import pytest\nif sys.platform == "win32":\n    pytest.skip("win", allow_module_level=True)\n\n\n'
+     'def test_a():\n    assert 1\n', True),
+])
+def test_r21_class_collection_and_named_case_lists(text, skipped):
+    assert info(text, "test_a")["skipped"] is skipped
+
+
+def test_r21_a_skip_moved_out_of_its_guard_is_a_different_skip():
+    guarded = 'import pytest\nif WIN:\n    pytest.skip("x", allow_module_level=True)\n\n\ndef test_a():\n    assert 1\n'
+    bare = 'import pytest\npytest.skip("x", allow_module_level=True)\n\n\ndef test_a():\n    assert 1\n'
+    assert set(info(bare, "test_a")["skip_sig"]) - set(info(guarded, "test_a")["skip_sig"])
+
+
+@pytest.mark.parametrize("raw,leak", [
+    ("call (212) 555-0123 now", "555"), ("call +1 (212) 555-0123 now", "555"),
+    ('password is "alpha beta"', "beta"), ("PIN: 12 34, then", "34"),
+])
+def test_r21_parenthesised_phones_and_multiword_credentials_are_redacted(raw, leak):
+    assert leak not in S.redact(raw)
+
+
+def test_r21_phone_pattern_stays_linear():
+    text = "(1) " * 50_000 + "(" * 50_000
+    start = time.monotonic()
+    S.redact(text)
+    assert time.monotonic() - start < LINEAR_BUDGET_S

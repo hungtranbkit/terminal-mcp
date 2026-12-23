@@ -125,13 +125,16 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
-    r"[ \t]*|[ \t]+)([^\s,;]+)")     # never crosses a line: the next bullet is not a value
+    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)*+(?!\w)|[^\s,;]+)")
+#   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
+#   never crosses a line: the next bullet is not a value
+_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?!\w)")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
 # A maximal run (possessive, never fails, so finditer stays linear); glue to
 # neighbouring words is handled in `_spaced_number`.
-_SPACED_NUMBER = re.compile(r"\+?\d(?:[ .-]?\d)*+")
+_SPACED_NUMBER = re.compile(r"(?:\+[ \t]?+)?+\(?+\d(?:\)?+[ .-]?+\(?+\d)*+")   # also (212) 555-0123
 _DIGITS = re.compile(r"\d+")
 
 
@@ -148,7 +151,8 @@ def _spaced_number(m: re.Match) -> str:
         groups = groups[:-1]          # last group is glued to a following word
     if not groups or sum(len(g.group()) for g in groups) < 9:
         return run
-    first = 0 if groups[0].start() == 1 and run.startswith("+") and not (start > 0 and _is_word(text[start - 1])) \
+    lead = run[:groups[0].start()]
+    first = 0 if lead and not lead.strip("+( \t") and not (start > 0 and _is_word(text[start - 1])) \
         else groups[0].start()
     return run[:first] + "<REDACTED_NUMBER>" + run[groups[-1].end():]
 
@@ -290,6 +294,7 @@ def redact(text: str | None) -> str:
         out = _ESCAPED_PAIR.sub(_escaped_pair, out)
     out = _QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\"", out)
     out = _CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2) or ' '}<REDACTED>", out)
+    out = _REDACTED_DIGIT_TAIL.sub("<REDACTED>", out)   # "PIN: 12 34": the shared pass took only "12"
     out = _EMAIL.sub("<REDACTED_EMAIL>", out)
     out = _SPACED_NUMBER.sub(_spaced_number, out)
     return _LONG_DIGITS.sub("<REDACTED_NUMBER>", out)
@@ -544,7 +549,8 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         lazy = False
         heading = _MD_HEADING.match(line)
         if in_section and heading and section_level and len(heading.group(1)) > section_level:
-            continue                     # a sub-heading (### Export) inside "## Acceptance criteria"
+            section_items = False        # a sub-heading (### Export): its intro prose is allowed again
+            continue
         section = _CRIT_SECTION.match(line)
         if section:
             in_section, section_items = True, False
@@ -969,14 +975,28 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         while stack:
             stmt = stack.popleft()
             out.append(stmt)
+            nested = []
             for field in ("body", "orelse", "finalbody"):
                 if isinstance(stmt, (ast.If, ast.Try, ast.With, ast.For, ast.While, ast.AsyncWith, ast.AsyncFor)) \
                         and isinstance(getattr(stmt, field, None), list):
-                    stack.extend(getattr(stmt, field))
+                    nested.extend(getattr(stmt, field))
             if isinstance(stmt, ast.Try):
                 for handler in stmt.handlers:
-                    stack.extend(handler.body)
+                    nested.extend(handler.body)
+            if nested and isinstance(stmt, (ast.If, ast.Try, ast.While)):
+                guarded.update(id(n) for n in nested)
+            if id(stmt) in guarded:
+                guarded.update(id(n) for n in nested)
+            stack.extend(nested)
         return out
+
+    guarded: set[int] = set()
+
+    def sig(node: Any, stmt: Any = None) -> str:
+        """What exactly disables the test: compared with the accepted
+        release, so a widened skip (skipif(win32) -> skip) is new."""
+        text = ast.unparse(node)[:200]
+        return ("guarded: " + text) if stmt is not None and id(stmt) in guarded else text
 
     def target_names(stmt: Any) -> list[Any]:
         if isinstance(stmt, ast.Assign):
@@ -985,18 +1005,24 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             return [stmt.target]
         return []
 
-    def marks_skip(body: list[Any]) -> bool:
+    def marks_skip(body: list[Any]) -> set[str]:
+        found: set[str] = set()
         for stmt in flat(body):
             for target in target_names(stmt):
                 if isinstance(target, ast.Name) and target.id == "pytestmark" and skip_named(stmt.value):
-                    return True
+                    found.add(sig(stmt, stmt))
                 if isinstance(target, ast.Name) and target.id == "__test__" and is_false(stmt.value):
-                    return True
+                    found.add(sig(stmt, stmt))
             if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and runner_skip_call(stmt.value):
-                return True        # pytest.skip(..., allow_module_level=True), even inside `if`
-        return False
+                found.add(sig(stmt, stmt))   # pytest.skip(..., allow_module_level=True), even inside `if`
+        return found
 
-    def find(body: list[Any], enclosing_skip: bool) -> tuple[Any, bool, bool] | None:
+    def collected(cls: Any) -> bool:
+        """pytest collects Test* classes; unittest collects TestCase subclasses."""
+        return cls.name.startswith("Test") or any("TestCase" in dotted_last(b) or "Test" in dotted_full(b)
+                                                  for b in cls.bases)
+
+    def find(body: list[Any], enclosing_skip: set[str]) -> tuple[Any, set[str], bool] | None:
         """The binding Python ends up with: the LAST definition in a scope,
         unless rebound or disabled afterwards (`test_a = ...`,
         `test_a.__test__ = False`) -> (node, skipped, rebound)."""
@@ -1020,25 +1046,29 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             if isinstance(node, ast.ClassDef):
                 if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position:
                     continue                      # replaced later by another class / binding
-                skip = enclosing_skip or test_off.get(node.name, -1) > position \
-                    or any(skip_named(d) for d in node.decorator_list) or marks_skip(node.body)
+                skip = set(enclosing_skip) | {sig(d) for d in node.decorator_list if skip_named(d)} \
+                    | marks_skip(node.body)
+                if test_off.get(node.name, -1) > position:
+                    skip.add(f"{node.name}.__test__ = False")
+                if not collected(node):
+                    skip.add(f"class {node.name} is not collected")   # TestExport -> ExportHelper
                 inner = find(node.body, skip)
                 if inner:
                     hit = inner
-        last, skipped, rebound = None, enclosing_skip, False
+        last, skipped, rebound = None, set(enclosing_skip), False
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
-                last, skipped, rebound = stmt, enclosing_skip, False
+                last, skipped, rebound = stmt, set(enclosing_skip), False
             elif last is not None:
                 for target in target_names(stmt):
                     if isinstance(target, ast.Name) and target.id == name:
                         if skip_named(stmt.value):
-                            skipped = True
+                            skipped.add(sig(stmt, stmt))
                         else:
                             rebound = True          # replaced by something that is not this test
                     if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
                             target.value.id == name and target.attr == "__test__" and is_false(stmt.value):
-                        skipped = True
+                        skipped.add(sig(stmt, stmt))
         if last is not None:
             return last, skipped, rebound
         return hit
@@ -1047,14 +1077,20 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
     if hit is None:
         return {"found": False, "skipped": False, "asserts": 0}
     func, skipped, rebound = hit
-    skipped = skipped or any(skip_named(d) for d in func.decorator_list)
+    skipped |= {sig(d) for d in func.decorator_list if skip_named(d)}
+    module_values = {t.id: stmt.value for stmt in flat(tree.body) for t in target_names(stmt)
+                     if isinstance(t, ast.Name) and getattr(stmt, "value", None) is not None}
     for decorator in func.decorator_list:
         if dotted_last(decorator) == "parametrize":
-            # pytest.param(..., marks=pytest.mark.skip): a skipped case is a skip
-            for sub in ast.walk(decorator):
-                if isinstance(sub, ast.Call) and dotted_last(sub) == "param":
-                    if any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords):
-                        skipped = True
+            # pytest.param(..., marks=pytest.mark.skip): a skipped case is a
+            # skip, also in a named case list (CASES = [pytest.param(...)])
+            sources = [decorator] + [module_values[n.id] for n in ast.walk(decorator)
+                                     if isinstance(n, ast.Name) and n.id in module_values]
+            for source in sources:
+                for sub in ast.walk(source):
+                    if isinstance(sub, ast.Call) and dotted_last(sub) == "param":
+                        if any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords):
+                            skipped.add(sig(sub))
     asserts = 0
     for node in ast.walk(func):
         if isinstance(node, ast.Assert):
@@ -1065,13 +1101,13 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             if _PY_ASSERT_CALL.match(callee or ""):
                 asserts += 1
             elif runner_skip_call(node):
-                skipped = True
+                skipped.add(sig(node))
         elif isinstance(node, ast.Raise) and node.exc is not None and \
                 _PY_SKIP_NAME.fullmatch(dotted_last(node.exc) or ""):
-            skipped = True                            # raise unittest.SkipTest(...)
+            skipped.add(sig(node))                    # raise unittest.SkipTest(...)
     if rebound:
         asserts = 0                                   # the name no longer refers to this test
-    return {"found": True, "skipped": skipped, "asserts": asserts}
+    return {"found": True, "skipped": bool(skipped), "asserts": asserts, "skip_sig": sorted(skipped)}
 
 
 def _test_info(text: str, path: str | None, name: str | None) -> dict[str, Any]:
@@ -1312,10 +1348,12 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
             if not head_info["found"]:
                 flag("TEST_REMOVED", item, {"test": test})
                 continue
-            if head_info["skipped"] and not base_info["skipped"]:
+            widened = set(head_info.get("skip_sig") or ()) - set(base_info.get("skip_sig") or ())
+            if head_info["skipped"] and (not base_info["skipped"] or widened):
                 # Newly skipped against the accepted release (a skip the
-                # release already had, e.g. skipif(win32), was accepted then).
-                flag("TEST_SKIPPED", item, {"test": test})
+                # release already had, e.g. skipif(win32), was accepted then);
+                # a changed/added skip (skipif(win32) -> skip) is new.
+                flag("TEST_SKIPPED", item, {"test": test, "new_skip": sorted(widened)[:3]})
             if head_info["asserts"] < base_info["asserts"]:
                 flag("TEST_WEAKENED", item, {"test": test, "base_assertions": base_info["asserts"],
                                              "head_assertions": head_info["asserts"]})
