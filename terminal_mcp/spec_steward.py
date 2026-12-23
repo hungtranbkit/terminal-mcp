@@ -313,8 +313,8 @@ def _credential(m: re.Match) -> str:
     state = value.rstrip(".!?:…,;")   # "A password is required!" -- only an exact state word qualifies
     if not bare or not state:
         return f"{m.group(1)}{separator}<REDACTED>"
-    plain = bare.isalpha() and len(bare) < 16 and (bare.islower() or bare.isupper() or bare[1:].islower())
-    if not word and bare.isalpha() and (bare.lower() in _PROSE_AFTER_CREDENTIAL or plain):
+    plain = value.isalpha() and len(value) < 16 and (value.islower() or value.isupper() or value[1:].islower())
+    if not word and ((bare.isalpha() and bare.lower() in _PROSE_AFTER_CREDENTIAL) or plain):
         return m.group(0)               # "Token REQUIRED for ...", "Password must ...": prose
     if word in (["is"], ["là"], ["la"]) and state.isalpha() and _STATE_WORD.fullmatch(state.lower()):
         return m.group(0)               # "A password is required", "token is expired": a state, not a value
@@ -593,9 +593,14 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
     lazy = False                               # the line above belongs to the pending bullet
     section_items = False                      # the open section already has a bullet
     section_level = 0                          # '#' depth of the open section's heading (0: a label)
+    section_line = False                       # the previous line opened the section (setext title?)
     for line in redacted_text.splitlines():
         if _RULE_LINE.match(line):
+            if section_line and in_section and not section_level and line.strip()[:1] in "=-":
+                section_level = 1 if line.strip()[0] == "=" else 2   # "Acceptance criteria" + "===" is an h1
+            section_line = False
             continue                              # setext underline / rule: never closes a section
+        section_line = False
         if pending is not None and not line.strip():
             lazy = False
             continue                              # a blank line inside a bullet keeps it open
@@ -615,6 +620,7 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         if section:
             in_section, section_items = True, False
             section_level = len(heading.group(1)) if heading else 0
+            section_line = not heading
             if (section.group(1) or "").strip():
                 items.append((section.group(1), f"t:{doc}#{len(items)}"))   # "Acceptance criteria: Must log."
             continue
@@ -967,7 +973,7 @@ def _enclosing_headers(text: str, decl_start: int) -> list[str]:
     return out
 
 
-_PY_SKIP_NAME = re.compile(r"skip\w*|xfail|expectedFailure|SkipTest")
+_PY_SKIP_NAME = re.compile(r"skip\w*|xfail|expectedFailure|SkipTest|importorskip")
 _PY_ASSERT_CALL = re.compile(r"^(?:assert\w*|fail\w*|expect\w*|raises|warns|deprecated_call|approx)$", re.I)
 
 
@@ -1119,15 +1125,19 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
     def skip_chain(node: Any) -> bool:
         """importorskip(...), also reached through .attr / [i] / (...):
         Client = pytest.importorskip("fast").Client"""
-        for _ in range(64):
+        stack, steps = [node], 0
+        while stack and steps < 256:
+            node, steps = stack.pop(), steps + 1
             if isinstance(node, ast.Call):
                 if runner_skip_call(node):
                     return True
-                node = node.func
+                stack.append(node.func)
             elif isinstance(node, (ast.Attribute, ast.Subscript)):
-                node = node.value
-            else:
-                return False
+                stack.append(node.value)
+            elif isinstance(node, ast.BoolOp):
+                stack.extend(node.values)        # win and pytest.skip(..., allow_module_level=True)
+            elif isinstance(node, ast.IfExp):
+                stack.extend((node.body, node.orelse))
         return False
 
     def marks_skip(body: list[Any], local: dict[str, list[tuple[int, Any]]] | None = None) -> set[str]:
@@ -1268,6 +1278,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                     extra.add(f"{node.name}.{name}.__test__ = False")
                 if not collected(node):
                     extra.add(f"class {node.name} is not collected")   # TestExport -> ExportHelper
+                if guarded.get(id(node)):
+                    extra.add(f"class {node.name} defined under [{guarded[id(node)]}]")
                 inner = find(node.body, enclosing_skip | extra if extra else enclosing_skip)
                 if inner:
                     hit = inner
@@ -1275,6 +1287,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
                 last, skipped, rebound = stmt, enclosing_skip, False
+                if guarded.get(id(stmt)):        # def under `if sys.version_info >= (3, 12):`
+                    skipped = skipped | {f"defined under [{guarded[id(stmt)]}]"}
             elif last is not None and isinstance(stmt, ast.Delete) and any(
                     isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
                 last = None                         # `del test_a`: no longer collected

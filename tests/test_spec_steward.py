@@ -2949,3 +2949,28 @@ def test_r30_long_parameter_values_stay_distinct():
     head = {c for g in info(two, "test_a")["skip_cases"].values() for c in g}
     base = {c for g in info(one, "test_a")["skip_cases"].values() for c in g}
     assert head - base
+
+
+# =============================================================================
+# Independent review round 31 (Codex) regressions
+# =============================================================================
+
+def test_r31_period_after_a_capitalised_value_keeps_it_secret():
+    assert "Hunter." not in S.redact("- Must use password Hunter. for login")
+    assert S.extract_criteria("- Password must expire.") == ["Password must expire."]
+
+
+def test_r31_setext_acceptance_heading_with_sub_headings():
+    text = "Acceptance criteria\n===\n\n## Export\n- CSV available\n## Import\n- TSV accepted\n"
+    assert S.extract_criteria(text) == ["CSV available", "TSV accepted"]
+
+
+@pytest.mark.parametrize("text", [
+    'from pytest import importorskip\nfast = importorskip("fast")\n\n\ndef test_a():\n    assert 1\n',
+    'import sys\nif sys.version_info >= (3, 12):\n    def test_a():\n        assert 1\n',
+    'import sys\nif sys.version_info >= (3, 12):\n    class TestA:\n        def test_a(self):\n            assert 1\n',
+    'import sys, pytest\nsys.platform == "win32" and pytest.skip("unsupported", allow_module_level=True)\n\n\n'
+    'def test_a():\n    assert 1\n',
+])
+def test_r31_direct_importorskip_conditional_definitions_and_short_circuit(text):
+    assert info(text, "test_a")["skipped"]
