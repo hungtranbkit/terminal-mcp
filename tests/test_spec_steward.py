@@ -3329,7 +3329,8 @@ def test_orf_uncovered_owner_requirement_is_still_flagged(world):
 
 def test_orf_owner_amendment_makes_the_added_behavior_requested(world):
     """An explicit owner amendment is the requirement too: once the owner asks
-    for it, citing the amendment's criterion clears the flag (recovery)."""
+    for it, a report citing the amendment's criterion is not flagged. The
+    earlier flag is not cleared automatically (it was already routed)."""
     steward, gh = world["steward"], world["gh"]
     out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
     ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
@@ -3343,10 +3344,11 @@ def test_orf_owner_amendment_makes_the_added_behavior_requested(world):
                               metadata={"trace": {"amends": "dt_pin"}})
     ac3 = steward.store.criteria_of(out["intent_id"])[-1]["criterion_id"]
     assert amend["version"] == 2 and ac3.endswith(".ac3")
-    gh.prs[52]["body"] = f"Covers {ac1} {ac2}.\nAdded behavior: lock the app after 5 wrong PINs ({ac3})"
-    complete(steward, "dt_pin", "TMCP-DONE: #52, re-verified after the owner amendment")
-    assert added_findings(steward, state="proposed") == []
-    assert {f["state"] for f in added_findings(steward)} == {"resolved"}
+    gh.prs[52]["body"] = (f"Covers {ac1} {ac2}.\nAdded behavior: lock the app after 5 wrong PINs ({ac3})\n"
+                          f"Added behavior: lockout message on the PIN screen ({ac3})")
+    result = complete(steward, "dt_pin", "TMCP-DONE: #52, re-verified after the owner amendment")
+    assert not any(k.startswith("UNAPPROVED_ADDED_BEHAVIOR") for k in result.get("new_findings") or [])
+    assert len(added_findings(steward)) == 1
 
 
 def test_orf_recorded_approval_ref_covers_an_addition_but_is_never_inferred(world):
@@ -3545,17 +3547,17 @@ def test_orf_r2_negation_elsewhere_does_not_cancel_an_explicit_approval(world):
         "lockout banner (not approved: owner:2026-12-23/lockout)"]
 
 
-def test_orf_r2_missing_or_clipped_pr_body_never_resolves(world):
+def test_orf_r2_missing_clipped_or_cited_later_never_clears(world):
     steward, gh, _ = _pin_world(world, 72, "Added behavior: mandatory PIN rotation")
     del gh.prs[72]["body"]                                   # resolver omitted the field
     complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check)")
     assert len(added_findings(steward, state="proposed")) == 1
-    gh.prs[72]["body"] = "x" * S.MAX_PR_BODY                 # clipped at the resolver limit
+    gh.prs[72]["body"] = "x" * 20000                 # clipped at the resolver limit
     complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check 2)")
     assert len(added_findings(steward, state="proposed")) == 1
     gh.prs[72]["body"] = "Added behavior: mandatory PIN rotation (owner:2026-12-23/lockout)"
-    complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check 3)")    # full evidence, now cited
-    assert added_findings(steward, state="proposed") == []
+    complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check 3)")    # a later claim never clears a flag
+    assert len(added_findings(steward, state="proposed")) == 1
 
 
 def test_orf_r2_a_list_never_crosses_from_one_pr_body_into_the_next(world):
@@ -3589,7 +3591,7 @@ def test_orf_r3_clipped_completion_reason_never_resolves(world):
     assert len(added_findings(steward, state="proposed")) == 1
     steward.store.update_intent(out["intent_id"], evaluated_at=None)
     with steward.store._tx() as c:      # the only settlement now holds a reason clipped at the limit
-        c.execute("UPDATE settlements SET reason = ?", ("v" * S.MAX_SETTLEMENT_REASON,))
+        c.execute("UPDATE settlements SET reason = ?", ("v" * 2000,))
     steward.evaluate(out["intent_id"])
     assert len(added_findings(steward, state="proposed")) == 1
 
@@ -3647,14 +3649,10 @@ def test_orf_r5_wrapped_items_are_joined_and_a_vanished_report_never_clears(worl
     assert len(added_findings(steward, state="proposed")) == 2
 
 
-def test_orf_r5_key_is_the_behavior_not_its_citation_or_comment():
-    import re
-    cite = re.compile(r"int_0e58d31eb2904bc9\.ac3|owner:2026-12-23/lockout")
-    assert S._added_key("Lock the app after 5 wrong PINs", cite) == \
-        S._added_key("Lock the app after 5 wrong PINs (int_0e58d31eb2904bc9.ac3).", cite) == \
-        S._added_key("Lock the app after 5 wrong PINs, per owner:2026-12-23/lockout", cite) == \
-        S._added_key("Lock the app after 5 wrong PINs [approved by owner:2026-12-23/lockout]", cite)
-    assert S._added_key("Lock the app after 5 wrong PINs", cite) != S._added_key("Lock the app after 3 wrong PINs", cite)
+def test_orf_r5_key_ignores_spacing_and_a_final_period_only():
+    assert S._added_key("Lock the app after 5 wrong PINs") == S._added_key("  Lock the  app after 5 wrong PINs.")
+    assert S._added_key("Lock the app after 5 wrong PINs") != S._added_key("Lock the app after 3 wrong PINs")
+    assert S._added_key("Lock the app") != S._added_key("lock the app")
 
 
 # --- Owner Requirement First: independent review round 6 (codex-review-orf-6) --
@@ -3679,20 +3677,15 @@ def test_orf_r6_identifiers_and_plain_remarks_keep_behaviors_distinct(world):
 # --- Owner Requirement First: independent review round 7 (codex-review-orf-7) --
 
 def test_orf_r7_huge_item_is_bounded_and_linear():
-    import re
-    cite = re.compile(r"int_0e58d31eb2904bc9\.ac1|owner:export")
     start = time.monotonic()
-    S._added_key("SMS" + " " * 19000 + "confirmation", cite)
+    S._added_key("SMS" + " " * 19000 + "confirmation")
     S.extract_added_behavior("Added behavior: SMS" + " " * 19000 + "confirmation")
     assert time.monotonic() - start < LINEAR_BUDGET_S
     assert all(len(x) <= S.MAX_ADDED_ITEM_CHARS for x in S.extract_added_behavior("Added behavior: " + "x" * 5000))
 
 
-def test_orf_r7_connectives_never_eat_the_behavior_text():
-    import re
-    cite = re.compile(r"owner:export")
-    assert S._added_key("Expose /users/", cite) != S._added_key("Expose /users/by owner:export", cite)
-    assert S._added_key("Expose /users", cite) == S._added_key("Expose /users, approved by owner:export", cite)
+def test_orf_r7_key_keeps_the_behavior_text():
+    assert S._added_key("Expose /users/") != S._added_key("Expose /users/by owner:export")
 
 
 # --- Owner Requirement First: independent review round 8 (codex-review-orf-8) --
@@ -3707,7 +3700,8 @@ def test_orf_r8_a_clipped_item_never_yields_a_citation_or_resolves(world):
     gh.prs[97]["body"] = (f"Covers {ac1} {ac2}.\nAdded behavior: "
                           + "mandatory SMS".ljust(S.MAX_ADDED_ITEM_CHARS - 12) + "owner:export-v2")
     complete(steward, "dt_pin", "TMCP-DONE: #97 (re-check)")
-    assert [f["detail"]["added"] for f in added_findings(steward, state="proposed")] == ["mandatory SMS"]
+    added = [f["detail"]["added"] for f in added_findings(steward, state="proposed")]
+    assert "mandatory SMS" in added and len(added) == 2          # the clipped item is not "cited"
 
 
 def test_orf_r8_case_distinct_paths_stay_distinct(world):
@@ -3715,3 +3709,26 @@ def test_orf_r8_case_distinct_paths_stay_distinct(world):
     gh.prs[98]["body"] = "Added behavior: Expose /admin (owner:2026-12-23/lockout)"
     complete(steward, "dt_pin", "TMCP-DONE: #98 (re-check)")
     assert [f["detail"]["added"] for f in added_findings(steward, state="proposed")] == ["Expose /Admin"]
+
+
+# --- Owner Requirement First: independent review round 9 (codex-review-orf-9) --
+# Rounds 1-9 kept finding ways an automatic clear could hide a flag. Design:
+# a flag is raised once and never cleared here; its route decides.
+
+def test_orf_r9_punctuation_only_behaviors_stay_distinct(world):
+    steward, gh, _ = _pin_world(world, 99, "Added behavior: Allow usernames starting with -")
+    gh.prs[99]["body"] = "Added behavior: Allow usernames starting with ."
+    complete(steward, "dt_pin", "TMCP-DONE: #99 (re-check)")
+    assert len(added_findings(steward, state="proposed")) == 2
+
+
+def test_orf_r9_a_narrower_re_settlement_never_clears(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]}, approvals=["owner:sms"])
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[41] = {**merged_pr(41, ["app/routes/login.js"]), "body": f"Covers {ac1}.\nAdded behavior: mandatory SMS"}
+    gh.prs[42] = {**merged_pr(42, ["docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac2}.\nAdded behavior: mandatory SMS (owner:sms)"}
+    complete(steward, "dt_pin", "TMCP-DONE: #41 #42")
+    complete(steward, "dt_pin", "TMCP-DONE: #42 (rechecked)")
+    assert [f["detail"]["added"] for f in added_findings(steward, state="proposed")] == ["mandatory SMS"]
