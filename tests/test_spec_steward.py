@@ -3107,3 +3107,30 @@ def test_r35_a_markdown_formatted_retirement_is_caught(zgh, status):
     head = candidate(root, f"retire-{status.strip('*_`').lower()}", {"docs/SPEC.md": ZGH_SPEC.replace(
         "| ZGH-F004 Test2 same-group album forward | VERIFIED |", f"| ZGH-F004 Test2 same-group album forward | {status} |")})
     assert "FEATURE_REMOVED_UNAPPROVED" in {f["kind"] for f in steward.check_release("acme/zgh", head)["findings"]}
+
+
+# =============================================================================
+# Independent review round 36 (Codex) regressions
+# =============================================================================
+
+def test_r36_glued_separators_stay_inside_a_secret():
+    assert "2026" not in S.redact("password summer;2026") and "summer" not in S.redact("password summer;2026")
+    assert "CD!23" not in S.redact("password: ab;CD!23")
+    assert S.redact("password: abc, then login") .endswith(", then login")
+
+
+def test_r36_a_bullet_whose_text_starts_on_the_next_line():
+    assert S.extract_criteria("Acceptance criteria:\n- Login works\n-\n  CSV available") == ["Login works", "CSV available"]
+
+
+def test_r36_function_pytestmark_and_chained_class_marks():
+    text = ('import pytest\n\n\ndef test_export():\n    assert 1\n\n\n'
+            'test_export.pytestmark = [pytest.mark.skip(reason="offline")]\n')
+    assert info(text, "test_export")["skipped"]
+    names = [f"T{i}" for i in range(3000)]
+    chained = ("import pytest\n" + "".join(f"class {n}:\n    pass\n" for n in names)
+               + " = ".join(f"{n}.pytestmark" for n in names) + ' = pytest.mark.skip(reason="offline")\n'
+               + "def test_a():\n    assert 1\n")
+    start = time.monotonic()
+    info(chained, "test_a")
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 2

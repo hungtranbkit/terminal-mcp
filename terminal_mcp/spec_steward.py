@@ -126,10 +126,11 @@ _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|(?:\bis\b|\blà\b|\bla\b)(?:[ \t]*[:=])?)"
     r"[ \t]*|[ \t]+)(\"[^\"\n]*+(?:\"|(?=\n)|$)|'[^'\n]*+(?:'|(?=\n)|$)|“[^”\n]*+(?:”|(?=\n)|$)|"
-    r"‘[^’\n]*+(?:’|(?=\n)|$)|«[^»\n]*+(?:»|(?=\n)|$)|„[^“”\n]*+(?:[“”]|(?=\n)|$)|\d++(?:[ \t]\d++)++[^\s,;]*+|[^\s,;]+)")
+    r"‘[^’\n]*+(?:’|(?=\n)|$)|«[^»\n]*+(?:»|(?=\n)|$)|„[^“”\n]*+(?:[“”]|(?=\n)|$)|\d++(?:[ \t]\d++)++[^\s,;]*+(?:[,;][^\s,;]++)*+|[^\s,;]++(?:[,;][^\s,;]++)*+)")
+#   a , or ; glued inside a value (ab;CD!23) is part of it; ", " ends it;
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
-_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++[^\s,;]*+")
+_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:(?:[ \t]++\d++)++[^\s,;]*+(?:[,;][^\s,;]++)*+|(?:[,;][^\s,;]++)++)")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
@@ -603,8 +604,8 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
     def flush() -> None:
         nonlocal pending
         if pending is not None:
-            bullet_text = " ".join(pending[0])
-            if pending[1] or _CRIT_WORDS.search(bullet_text):
+            bullet_text = " ".join(part for part in pending[0] if part)
+            if bullet_text and (pending[1] or _CRIT_WORDS.search(bullet_text)):
                 items.append((bullet_text, f"t:{doc}#{len(items)}"))
             pending = None
 
@@ -659,7 +660,12 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             section_items = section_items or in_section
             lazy = True
             continue
-        if not line.strip() or _EMPTY_BULLET.match(line):
+        if _EMPTY_BULLET.match(line):
+            pending = [[""], in_section]  # "-" with its text on the next, indented line
+            section_items = section_items or in_section
+            lazy = True
+            continue
+        if not line.strip():
             continue                     # never closes an acceptance section
         if heading or (section_items and _CLOSING_LABEL.match(line)):
             in_section = False           # another heading, or a non-criteria label ("Context:") after the list
@@ -1157,11 +1163,16 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             return repr(node.value)[:40]
         return dotted_full(node) or type(node).__name__
 
+    sig_cache: dict[int, str] = {}
+
     def sig(node: Any, stmt: Any = None) -> str:
         """What exactly disables the test: compared with the accepted
         release, so a widened skip (skipif(win32) -> skip) is new."""
-        full = ast.unparse(node)
-        text = full if len(full) <= 200 else f"{full[:160]}…#{hashlib.sha256(full.encode()).hexdigest()[:12]}"
+        if id(node) not in sig_cache:     # a chained assignment is rendered once, not per target
+            full = ast.unparse(node)
+            sig_cache[id(node)] = full if len(full) <= 200 else \
+                f"{full[:160]}…#{hashlib.sha256(full.encode()).hexdigest()[:12]}"
+        text = sig_cache[id(node)]
         if stmt is not None and guarded.get(id(stmt)):
             return f"under [{guarded[id(stmt)]}]: {text}"    # widening the guard changes the signature
         return text
@@ -1372,6 +1383,10 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                         else:
                             last = None             # test_a = None: no longer collected
                             break
+                    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
+                            target.value.id == name and target.attr == "pytestmark" and \
+                            skip_named(getattr(stmt, "value", None)):
+                        skipped = skipped | {sig(stmt, stmt)}   # test_export.pytestmark = [skip]
                     if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
                             target.value.id == name and target.attr == "__test__" and is_false(stmt.value):
                         skipped = skipped | {sig(stmt, stmt)}
