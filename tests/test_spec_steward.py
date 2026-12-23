@@ -3553,8 +3553,8 @@ def test_orf_r2_missing_or_clipped_pr_body_never_resolves(world):
     gh.prs[72]["body"] = "x" * S.MAX_PR_BODY                 # clipped at the resolver limit
     complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check 2)")
     assert len(added_findings(steward, state="proposed")) == 1
-    gh.prs[72]["body"] = "Added behavior: none"              # full evidence, no longer reported
-    complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check 3)")
+    gh.prs[72]["body"] = "Added behavior: mandatory PIN rotation (owner:2026-12-23/lockout)"
+    complete(steward, "dt_pin", "TMCP-DONE: #72 (re-check 3)")    # full evidence, now cited
     assert added_findings(steward, state="proposed") == []
 
 
@@ -3632,3 +3632,24 @@ def test_orf_r4_covered_report_never_resolves_on_partial_evidence(world):
 def test_orf_r4_loose_list_items_are_all_read():
     assert S.extract_added_behavior("Added behavior:\n- Mandatory PIN rotation\n\n- Mandatory phone confirmation\n"
                                     "\nNext section") == ["Mandatory PIN rotation", "Mandatory phone confirmation"]
+
+
+# --- Owner Requirement First: independent review round 5 (codex-review-orf-5) --
+
+def test_orf_r5_wrapped_items_are_joined_and_a_vanished_report_never_clears(world):
+    assert S.extract_added_behavior("Added behavior:\n- Mandatory PIN rotation every 90 days\n"
+                                    "  for all existing accounts.\n- Mandatory phone confirmation\n") == [
+        "Mandatory PIN rotation every 90 days for all existing accounts.", "Mandatory phone confirmation"]
+    steward, gh, _ = _pin_world(world, 95, "Added behavior:\n- mandatory PIN rotation\n- mandatory phone confirmation")
+    assert len(added_findings(steward, state="proposed")) == 2
+    gh.prs[95]["body"] = "Added behavior: none"          # whatever the reason, absence is not approval
+    complete(steward, "dt_pin", "TMCP-DONE: #95 (re-check)")
+    assert len(added_findings(steward, state="proposed")) == 2
+
+
+def test_orf_r5_key_is_the_behavior_not_its_citation_or_comment():
+    assert S._added_key("Lock the app after 5 wrong PINs") == \
+        S._added_key("lock the app after 5 wrong PINs (int_0e58d31eb2904bc9.ac3).") == \
+        S._added_key("Lock the app after 5 wrong PINs, per owner:2026-12-23/lockout") == \
+        S._added_key("Lock the app after 5 wrong PINs [approved by owner:2026-12-23/lockout]")
+    assert S._added_key("Lock the app after 5 wrong PINs") != S._added_key("Lock the app after 3 wrong PINs")

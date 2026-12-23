@@ -802,6 +802,8 @@ def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
                 bullet = _LIST_ITEM.match(nxt)
                 if bullet:
                     found.append(bullet.group(1).strip())
+                elif found and nxt[:1] in (" ", "\t") and nxt.strip():
+                    found[-1] += " " + nxt.strip()     # a wrapped item continues, indented
                 elif nxt.strip():
                     break                  # blank lines may separate items (a loose list)
         items += [x for x in found if not _ADDED_NONE.match(x)]
@@ -813,10 +815,19 @@ def extract_added_behavior(text: str | None) -> list[str]:
     return added_behavior_items(text)[0]
 
 
+_CITATION_TOKEN = re.compile(r"\b(?:int_[0-9a-f]+\.ac\d+|ac:[0-9a-f]{8,})\b|\b(?:dlg_|(?:delegation|scope|approval|owner"
+                             r"|grant)[:_])[\w.:/-]+", re.IGNORECASE)
+
+
 def _added_key(item: str) -> str:
-    """Stable across cosmetic edits (case, spacing, final punctuation)."""
-    norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", item)).strip().rstrip(".;,!").casefold()
-    return hashlib.sha256(norm.encode()).hexdigest()[:12]
+    """The behavior itself, so a later report that only adds a citation or
+    a comment is the same finding: parenthetical/bracketed remarks and
+    citation tokens are dropped, then case, spacing and final punctuation."""
+    text = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", unicodedata.normalize("NFC", item))
+    text = re.sub(r"[,;]?\s*(?:per|see|via|approved by|by)?\s*(?:" + _CITATION_TOKEN.pattern + ")", " ", text,
+                  flags=re.IGNORECASE)
+    norm = re.sub(r"\s+", " ", text).strip().rstrip(".;,!:-— ").casefold()
+    return hashlib.sha256((norm or item.casefold()).encode()).hexdigest()[:12]
 
 
 def extract_pr_refs(text: str | None, default_repo: str | None) -> list[tuple[str, int]]:
@@ -2973,9 +2984,10 @@ class SpecSteward:
         reported adding beyond the request is advisory unless it cites an
         active criterion of this intent (an amendment counts) or one of the
         intent's recorded approval refs. Never inferred, never a block: it
-        does not withhold the feature."""
+        does not withhold the feature. A finding clears only when the same
+        behavior is re-reported with a valid citation on complete evidence
+        (or by review); a report that disappears never clears it."""
         crits = self.store.criteria_of(intent["intent_id"])
-        still: set[str] = set()
         items: list[str] = []
         truncated = False
         for source in sources:                   # each report/PR body parsed on its own
@@ -3004,8 +3016,12 @@ class SpecSteward:
                 by_key[key] = (item, covered)     # keep (and show) an uncovered report
         for key, (item, covered) in by_key.items():
             if covered:
-                continue                          # resolved below, on complete evidence only
-            still.add(key)
+                # Positive evidence only: the same behavior re-reported with a
+                # valid citation, and every source fully read. Absence of a
+                # report never clears a finding (a parse gap must not hide one).
+                if complete and not truncated:
+                    self.store.resolve_finding(key, now)
+                continue
             if self.store.upsert_finding(
                     key, "UNAPPROVED_ADDED_BEHAVIOR", intent_id=intent["intent_id"], task_ref=intent["task_ref"],
                     feature_id=(intent["feature_ids"] or [None])[0], repo=intent["repo"],
@@ -3016,13 +3032,6 @@ class SpecSteward:
                                    "or approval ref; the owner decides, nothing is blocked"},
                     now=now):
                 new.append(key)
-        if complete and not truncated:
-            # Re-evaluation on full evidence (e.g. after an owner amendment):
-            # an addition no longer reported uncovered is resolved. Partial
-            # (offline) evidence never clears anything.
-            for f in self.store.findings(intent_id=intent["intent_id"], open_only=True):
-                if f["kind"] == "UNAPPROVED_ADDED_BEHAVIOR" and f["finding_key"] not in still:
-                    self.store.resolve_finding(f["finding_key"], now)
 
     def withheld(self, feature_id: str) -> list[str]:
         """Open silent-loss findings that keep a feature from verified."""
