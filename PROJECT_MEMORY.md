@@ -20,6 +20,22 @@ Còn vướng:
 - Bật autonomy trên controller cần rollout riêng có kiểm chứng: controller chưa có resolver CI, nên wait `ci:` bị từ chối và quay về đường cũ.
 - 10 test `test_direct_start_ownership_fence` đã đỏ sẵn trên main.
 
+### Terminal MCP – SpecGuard V1 · 2026-12-23 (task dt_415b804ec8144ca5)
+
+Tên cũ, vẫn là cùng ID và cùng lịch sử: Spec & Task Steward; Living Spec & Task Traceability.
+
+- [#210](https://github.com/hungtranbkit/terminal-mcp/pull/210) (draft): nhánh `agent/claude/spec-steward-v1-20261223`.
+  - Code: `terminal_mcp/spec_steward.py`, `steward_cli.py`. Tài liệu: `docs/SPECGUARD.md`.
+  - Feature TMCP-F066. Đã gắn ID TMCP-F001..F066 vào ma trận REQUIREMENTS.
+  - **Tắt mặc định**, dry_run. Timer 900 s, kiểm toán hằng ngày lúc 3 giờ.
+  - Codex vòng 1 tìm 13 P1 / 11 P2, đã sửa ở 1094786.
+- Pilot ZGH: [zalo-group-hub#349](https://github.com/hungtranbkit/zalo-group-hub/pull/349) (draft, chỉ docs).
+  - Đã chạy các ca âm tính trên bản clone tạm: mất album trong khi Forward vẫn xanh, xóa test, giấu mất mát, skip test.
+  - Ca nào cũng bị phát hiện, và khôi phục thì tự hết.
+- Canary trên controller: 2 chu kỳ dry-run, đọc DB live ở chế độ chỉ đọc, store riêng.
+  - Không restart, không bật gì. Controller vẫn là pid 3838789.
+- Còn vướng: bật trên controller cần cổng deploy và quyết định của owner/release owner. Lịch sử chat admin trước 2026-12-23 không backfill được.
+
 ## Quy ước bàn giao
 
 Đọc AGENTS.md, hồ sơ này và tài liệu liên quan khi bắt đầu. Cập nhật điểm tiếp tục sau mỗi phân tích hoặc thay đổi và trước khi bàn giao. Ghi mục tiêu, ID task, người phụ trách, trạng thái, bằng chứng, điều còn vướng và hành động kế tiếp. Phân biệt đã kiểm thử, đã merge và đã triển khai.
@@ -79,3 +95,9 @@ Nối thêm vào lịch sử theo ngày. Tóm tắt phát hiện, căn cứ, quy
   - Ngoài phạm vi (quyết định owner):
     - tiến trình cùng user Unix nằm trong ranh giới tin cậy của ủy quyền;
     - ProtectHome không có hiệu lực vì controller dùng chung mount namespace với host.
+- 2026-12-23 · SpecGuard V1, PR #210 (359fc84 → 1094786 → ee5339b).
+  - Ghi intent, tiêu chí nghiệm thu có version và receipt; follow-up, handoff Muse và yêu cầu trùng thành amendment, không mất tiêu chí.
+  - Phân loại thay đổi đa nhãn, đối chiếu với diff thật.
+  - So ứng viên với inventory của bản phát hành đã chấp nhận (SHA cố định): xóa, tắt hoặc làm yếu hành vi/test đều bị gắn cờ dù suite xanh; giữ trạng thái verified cho tới khi có bằng chứng hoặc có retire kèm approval.
+  - Test đỏ trên commit cũ, xanh sau khi sửa.
+  - Pilot ZGH #349, canary dry-run trên controller.
