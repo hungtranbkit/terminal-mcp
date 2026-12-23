@@ -2766,3 +2766,69 @@ def test_r26_shared_skipped_lists_across_classes_stay_linear():
     start = time.monotonic()
     assert info(text, "test_a")["skipped"]
     assert time.monotonic() - start < LINEAR_BUDGET_S / 2
+
+
+# =============================================================================
+# Independent review round 27 (Codex) regressions
+# =============================================================================
+
+def test_r27_a_password_is_required_stays_a_criterion_and_typographic_quotes_redact():
+    assert S.extract_criteria("- A password is required for login.") == ["A password is required for login."]
+    assert "beta" not in S.redact("- Must use password: “alpha beta”")
+    assert "letmein" not in S.redact("password is letmein1")
+
+
+def test_r27_a_reused_case_list_name_is_resolved_at_the_decorator():
+    text = ('import pytest\nCASES = [pytest.param(1, marks=pytest.mark.skip)]\n\n\n'
+            '@pytest.mark.parametrize("n", CASES)\ndef test_export(n):\n    assert n\n\n\n'
+            'CASES = [2]\n\n\n@pytest.mark.parametrize("n", CASES)\ndef test_other(n):\n    assert n\n')
+    assert info(text, "test_export")["skipped"]
+    assert not info(text, "test_other")["skipped"]
+
+
+def test_r27_match_statements_guard_module_skips():
+    text = ('import sys, pytest\nmatch sys.platform:\n    case "win32":\n'
+            '        pytest.skip("unsupported", allow_module_level=True)\n\n\ndef test_a():\n    assert 1\n')
+    got = info(text, "test_a")
+    assert got["skipped"] and any("case" in s for s in got["skip_sig"])
+
+
+def test_r27_re_enabling_a_case_is_not_a_new_skip(pyrepo):
+    root, steward = pyrepo
+    two = PY_TESTS.replace("def test_orphan_is", '@pytest.mark.parametrize("n", [pytest.param(1, marks=pytest.mark.skip), '
+                           'pytest.param(2, marks=pytest.mark.skip), 3])\ndef test_orphan_is')
+    git(root, "checkout", "-q", "-B", "cases", "rel")
+    (root / "tests/test_orphans.py").write_text(two)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "accepted: two skipped cases")
+    git(root, "tag", "rel-cases")
+    steward.accept_release("acme/py", "rel-cases", "release-owner")
+    (root / "tests/test_orphans.py").write_text(two.replace("pytest.param(2, marks=pytest.mark.skip)", "2"))
+    git(root, "commit", "-qam", "re-enable case 2")
+    assert "TEST_SKIPPED" not in py_kinds(steward, git(root, "rev-parse", "HEAD"))
+    (root / "tests/test_orphans.py").write_text(two.replace(", 3]", ", pytest.param(3, marks=pytest.mark.skip)]"))
+    git(root, "commit", "-qam", "skip case 3 too")
+    assert "TEST_SKIPPED" in py_kinds(steward, git(root, "rev-parse", "HEAD"))
+
+
+def test_r27_module_skips_and_many_classes_stay_linear():
+    n = 4000
+    skips = "".join(f'if P == {i}:\n    pytest.skip("p{i}", allow_module_level=True)\n' for i in range(n))
+    classes = "".join(f"class Helper{i}:\n    pass\n\n\n" for i in range(n))
+    text = "import pytest\n" + skips + classes + "class TestA:\n    def test_a(self):\n        assert 1\n"
+    start = time.monotonic()
+    assert info(text, "test_a")["skipped"]
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 2
+
+
+@pytest.mark.parametrize("value,expected", [(False, False), (True, True), ("false", False), ("False", False),
+                                            ("no", False), ("true", True), ("yes", True)])
+def test_r27_specguard_enabled_is_a_strict_boolean(value, expected):
+    from terminal_mcp.config import _load_spec_steward_config
+    assert _load_spec_steward_config({"enabled": value}).enabled is expected
+
+
+def test_r27_an_unknown_enabled_value_is_a_config_error():
+    from terminal_mcp.config import _load_spec_steward_config
+    with pytest.raises(ValueError):
+        _load_spec_steward_config({"enabled": "sometimes"})

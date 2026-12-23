@@ -288,7 +288,7 @@ blocker.
 
 ```yaml
 specguard:               # alias: spec_steward
-  enabled: false          # default
+  enabled: false          # default; a YAML boolean ("false" as a string is also off; anything else is a config error)
   mode: dry_run           # dry_run | propose
   interval_seconds: 900
   batch_limit: 200
@@ -357,7 +357,8 @@ accept-release --repo owner/name --ref R --by WHO` and `check-candidate
   case, or 16 or more letters. That keeps obligations such as "Password
   must expire after 30 days" readable. A plain word (one case) written right
   after the noun with no separator (`password hunter`, `token REQUIRED`) is
-  not redacted.
+  not redacted. After `is` / `là`, a state word (`required`, `expired`,
+  `missing`, `optional` …) is prose; any other value is redacted.
   Caller-supplied labels
   (`source`, `change_kind`) are stored only if they are plain labels;
   otherwise only their hash is kept.

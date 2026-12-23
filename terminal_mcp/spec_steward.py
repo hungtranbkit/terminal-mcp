@@ -125,7 +125,7 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
-    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++[^\s,;]*+|[^\s,;]+)")
+    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|“[^”\n]*+”|‘[^’\n]*+’|«[^»\n]*+»|„[^“”\n]*+[“”]|\d++(?:[ \t]\d++)++[^\s,;]*+|[^\s,;]+)")
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
 _REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++[^\s,;]*+")
@@ -293,21 +293,34 @@ rotates rotate rotation reset resets field fields policy rules length must_not p
 """.split())
 
 
+#: After "password is": a state of the credential, never its value.
+_STATE_WORD = re.compile(r"\w+ed|mandatory|optional|missing|invalid|wrong|empty|blank|set|unset|not|never|"
+                         r"always|still|only|now|too|sensitive|secret|private|bắt|buộc|sai|trống")
+
+
 def _credential(m: re.Match) -> str:
     """`password: x`, `pin = x`, `token is x` always redact. Without a
     separator (`password hunter2`) only a secret-looking value does -- one
     with a digit or symbol, mixed case, or 12+ letters -- so an obligation
     like "Password must expire after 30 days" stays readable."""
     separator, value = m.group(2) or " ", m.group(3)
-    if not separator.strip() and value.isalpha() and (
-            value.lower() in _PROSE_AFTER_CREDENTIAL
-            or (len(value) < 16 and (value.islower() or value.isupper() or value[1:].islower()))):
+    word = separator.strip().lower().split()[-1:]
+    plain = value.isalpha() and len(value) < 16 and (value.islower() or value.isupper() or value[1:].islower())
+    if not word and value.isalpha() and (value.lower() in _PROSE_AFTER_CREDENTIAL or plain):
         return m.group(0)               # "Token REQUIRED for ...", "Password must ...": prose
+    if word in (["is"], ["là"], ["la"]) and plain and _STATE_WORD.fullmatch(value.lower()):
+        return m.group(0)               # "A password is required", "token is expired": a state, not a value
     return f"{m.group(1)}{separator}<REDACTED>"
 
 
+_TYPO_QUOTED_CREDENTIAL = re.compile(
+    r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|mật\s*khẩu|secret|token|api[_ -]?key)\b"
+    r"([ \t]*(?:[:=]|\bis\b|\blà\b)[ \t]*)(?:“[^”\n]*+”|‘[^’\n]*+’|«[^»\n]*+»|„[^“”\n]*+[“”])")
+
+
 def redact(text: str | None) -> str:
-    out = redact_text(_redact_pem(text or ""))
+    text = _TYPO_QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}<REDACTED>", text or "")
+    out = redact_text(_redact_pem(text))
     out = _redact_quoted_pairs(out)
     if '\\"' in out:
         out = _ESCAPED_PAIR.sub(_escaped_pair, out)
@@ -1009,6 +1022,14 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             if isinstance(stmt, ast.Try):
                 for handler in stmt.handlers:
                     nested.extend(handler.body)
+            if isinstance(stmt, ast.Match):
+                outer = guarded.get(id(stmt), "")
+                for case in stmt.cases:          # match sys.platform: case "win32": pytest.skip(...)
+                    text = (outer + " " + guard_text(stmt) + " " + guard_text(case)).strip()[:2000]
+                    for n in case.body:
+                        guarded[id(n)] = text
+                    stack.extend(case.body)
+                continue
             if nested:
                 outer = guarded.get(id(stmt), "")
                 own = guard_text(stmt)
@@ -1032,8 +1053,13 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             # the operands that are conditions, shallow (bounded, linear):
             # `(win or linux) and pytest.skip()` differs from `win and ...`
             return f"{type(node.op).__name__.lower()} [{', '.join(operand(v) for v in node.values)[:200]}];"
-        if isinstance(node, (ast.Try, ast.Match)):
-            return type(node).__name__.lower() + ";"
+        if isinstance(node, ast.Match):
+            return "match " + ast.unparse(node.subject)[:120] + ";"
+        if isinstance(node, ast.match_case):
+            guard = (" if " + ast.unparse(node.guard)[:80]) if node.guard is not None else ""
+            return "case " + ast.unparse(node.pattern)[:120] + guard + ";"
+        if isinstance(node, ast.Try):
+            return "try;"
         return ""
 
     def operand(node: Any) -> str:
@@ -1097,12 +1123,15 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             values = decorator.args[1] if len(decorator.args) > 1 else next(
                 (k.value for k in decorator.keywords if k.arg == "argvalues"), None)
             if isinstance(values, ast.Name) and values.id in module_values:
-                values = module_values[values.id]
+                values = value_at(values.id, decorator.lineno)
             if isinstance(values, (ast.List, ast.Tuple)) and not values.elts:
                 found.add("parametrize with no cases: " + sig(decorator))
             found |= param_marks(decorator)
-            lists = {id(module_values[n.id]): module_values[n.id] for n in ast.walk(decorator)
-                     if isinstance(n, ast.Name) and n.id in module_values}
+            lists = {}
+            for n in ast.walk(decorator):
+                if isinstance(n, ast.Name) and n.id in module_values:
+                    value = value_at(n.id, decorator.lineno)   # the binding the decorator sees
+                    lists[id(value)] = value
             for key, value in lists.items():       # each case list (node) read and merged once: linear
                 if key not in param_cache:
                     param_cache[key] = param_marks(value)
@@ -1110,19 +1139,27 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         return found
 
     param_cache: dict[int, set[str]] = {}
+    case_sets: dict[str, frozenset[str]] = {}
 
     def param_marks(source: Any) -> set[str]:
-        """One signature per case list: a digest of its skipped cases, so
-        adding a skipped case changes it, and merging stays O(1) per use."""
-        cases = sorted(sig(sub) for sub in ast.walk(source) if isinstance(sub, ast.Call)
-                       and dotted_last(sub) == "param"
-                       and any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords))
+        """One token per case list (merging stays O(1) per use); its skipped
+        cases are kept once in `case_sets`, so the release comparison can
+        tell a re-enabled case (fewer skips) from a newly skipped one."""
+        cases = frozenset(sig(sub) for sub in ast.walk(source) if isinstance(sub, ast.Call)
+                          and dotted_last(sub) == "param"
+                          and any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords))
         if not cases:
             return set()
-        digest = hashlib.sha256("\n".join(cases).encode()).hexdigest()[:16]
-        return {f"{len(cases)} skipped case(s) [{digest}]: {cases[0][:120]}"}
+        digest = hashlib.sha256("\n".join(sorted(cases)).encode()).hexdigest()[:16]
+        case_sets[digest] = cases
+        return {f"param-cases:{digest}"}
 
-    def find(body: list[Any], enclosing_skip: set[str]) -> tuple[Any, set[str], bool] | None:
+    def value_at(named: str, line: int) -> Any:
+        bindings = module_values[named]
+        before = [value for lineno, value in bindings if lineno < line]
+        return before[-1] if before else bindings[-1][1]
+
+    def find(body: list[Any], enclosing_skip: frozenset[str]) -> tuple[Any, frozenset[str], bool] | None:
         """The binding Python ends up with: the LAST definition in a scope,
         unless rebound or disabled afterwards (`test_a = ...`,
         `test_a.__test__ = False`) -> (node, skipped, rebound)."""
@@ -1156,21 +1193,23 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position \
                         or member_gone.get(node.name, -1) > position:
                     continue                      # replaced later, or the test removed from it
-                skip = set(enclosing_skip) | {sig(d) for d in node.decorator_list if skip_named(d)} \
+                if id(node) not in relevant:
+                    continue                      # holds no definition of the test
+                extra = {sig(d) for d in node.decorator_list if skip_named(d)} \
                     | marks_skip(node.body) | param_skips(node.decorator_list)
                 if test_off.get(node.name, -1) > position:
-                    skip.add(f"{node.name}.__test__ = False")
+                    extra.add(f"{node.name}.__test__ = False")
                 if member_off.get(node.name, -1) > position:
-                    skip.add(f"{node.name}.{name}.__test__ = False")
+                    extra.add(f"{node.name}.{name}.__test__ = False")
                 if not collected(node):
-                    skip.add(f"class {node.name} is not collected")   # TestExport -> ExportHelper
-                inner = find(node.body, skip)
+                    extra.add(f"class {node.name} is not collected")   # TestExport -> ExportHelper
+                inner = find(node.body, enclosing_skip | extra if extra else enclosing_skip)
                 if inner:
                     hit = inner
-        last, skipped, rebound = None, set(enclosing_skip), False
+        last, skipped, rebound = None, enclosing_skip, False
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
-                last, skipped, rebound = stmt, set(enclosing_skip), False
+                last, skipped, rebound = stmt, enclosing_skip, False
             elif last is not None and isinstance(stmt, ast.Delete) and any(
                     isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
                 last = None                         # `del test_a`: no longer collected
@@ -1181,7 +1220,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                         wraps = isinstance(value, ast.Call) and any(
                             isinstance(n, ast.Name) and n.id == name for n in ast.walk(value))
                         if skip_named(value):
-                            skipped.add(sig(stmt, stmt))
+                            skipped = skipped | {sig(stmt, stmt)}
                         elif wraps:
                             rebound = True          # test_a = wrap(test_a): still a test, assertions unknown
                         else:
@@ -1189,17 +1228,34 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                             break
                     if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
                             target.value.id == name and target.attr == "__test__" and is_false(stmt.value):
-                        skipped.add(sig(stmt, stmt))
+                        skipped = skipped | {sig(stmt, stmt)}
         if last is not None:
             return last, skipped, rebound
         return hit
 
-    module_values = {t.id: stmt.value for stmt in flat(tree.body) for t in target_names(stmt)
-                     if isinstance(t, ast.Name) and getattr(stmt, "value", None) is not None}
-    hit = find(tree.body, marks_skip(tree.body))
+    module_values: dict[str, list[tuple[int, Any]]] = {}
+    for stmt in flat(tree.body):
+        for t in target_names(stmt):
+            if isinstance(t, ast.Name) and getattr(stmt, "value", None) is not None:
+                module_values.setdefault(t.id, []).append((stmt.lineno, stmt.value))
+    # Classes that (transitively) hold a definition of `name`: only those
+    # are searched, so unrelated classes never copy inherited skips (linear).
+    parents: dict[int, Any] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    relevant: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            up = parents.get(id(node))
+            while up is not None and id(up) not in relevant:
+                relevant.add(id(up))
+                up = parents.get(id(up))
+    hit = find(tree.body, frozenset(marks_skip(tree.body)))
     if hit is None:
         return {"found": False, "skipped": False, "asserts": 0}
-    func, skipped, rebound = hit
+    func, inherited, rebound = hit
+    skipped = set(inherited)
     skipped |= {sig(d) for d in func.decorator_list if skip_named(d)}
     skipped |= {"turned into a fixture: " + sig(d) for d in func.decorator_list if dotted_last(d) == "fixture"}
     skipped |= param_skips(func.decorator_list)
@@ -1238,7 +1294,10 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             skipped.add(sig(node, node))              # raise unittest.SkipTest(...)
     if rebound:
         asserts = 0                                   # the name no longer refers to this test
-    return {"found": True, "skipped": bool(skipped), "asserts": asserts, "skip_sig": sorted(skipped)}
+    cases = {key[len("param-cases:"):]: sorted(case_sets[key[len("param-cases:"):]])
+             for key in skipped if key.startswith("param-cases:")}
+    return {"found": True, "skipped": bool(skipped), "asserts": asserts, "skip_sig": sorted(skipped),
+            "skip_cases": cases}
 
 
 def _test_info(text: str, path: str | None, name: str | None) -> dict[str, Any]:
@@ -1480,6 +1539,11 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
                 flag("TEST_REMOVED", item, {"test": test})
                 continue
             widened = set(head_info.get("skip_sig") or ()) - set(base_info.get("skip_sig") or ())
+            base_cases = {case for group in (base_info.get("skip_cases") or {}).values() for case in group}
+            for token in [t for t in widened if t.startswith("param-cases:")]:
+                # a case list that only lost skips (a case re-enabled) is not new
+                if set((head_info.get("skip_cases") or {}).get(token[len("param-cases:"):], ())) <= base_cases:
+                    widened.discard(token)
             if head_info["skipped"] and (not base_info["skipped"] or widened):
                 # Newly skipped against the accepted release (a skip the
                 # release already had, e.g. skipif(win32), was accepted then);

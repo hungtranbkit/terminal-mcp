@@ -2437,6 +2437,21 @@ def _safe_specguard_config(raw: dict) -> SpecStewardConfig:
         return SpecStewardConfig()
 
 
+def _strict_bool(value: object, name: str) -> bool:
+    """A YAML boolean, never a truthy string: `enabled: "false"` must not
+    switch anything on. Unknown values are a config error (SpecGuard then
+    stays disabled)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "yes", "on", "1"):
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("false", "no", "off", "0", ""):
+        return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"{name} must be true or false")
+
+
 def _load_spec_steward_config(raw: object) -> SpecStewardConfig:
     if raw is None:
         raw = {}
@@ -2470,7 +2485,7 @@ def _load_spec_steward_config(raw: object) -> SpecStewardConfig:
                                                 and v in repos for k, v in targets.items()):
         raise ValueError("spec_steward.target_repos must map a session prefix to a configured repo")
     return SpecStewardConfig(
-        enabled=bool(raw.get("enabled", False)), mode=mode, interval_seconds=interval,
+        enabled=_strict_bool(raw.get("enabled", False), "specguard.enabled"), mode=mode, interval_seconds=interval,
         batch_limit=batch, budget_seconds=budget, daily_audit_hour=hour, daily_batch_limit=daily,
         max_eval_attempts=int(raw.get("max_eval_attempts", 6)),
         trace_since=float(raw.get("trace_since", 0.0)),
