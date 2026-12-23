@@ -97,6 +97,9 @@ ASK_KINDS = REGRESSION_KINDS | frozenset({"ORPHAN_REQUEST", "CHANGE_CLASS_MISMAT
                        "CI_FAILED", "FALSE_DONE_RISK", "EVIDENCE_MISSING", "STATUS_AHEAD_OF_EVIDENCE",
                        "UNAPPROVED_ADDED_BEHAVIOR"})
 OWNER_KINDS = frozenset({"CONFLICTING_SPEC", "RETIREMENT_REQUESTED"})
+#: Advisory flags whose route decides: once resolved, a repeat report does not
+#: reopen them (a settled point is not asked again).
+STAY_RESOLVED_KINDS = frozenset({"UNAPPROVED_ADDED_BEHAVIOR"})
 SEVERITY = {"CONFLICTING_SPEC": "high", "FALSE_DONE_RISK": "high", "DUPLICATE_WRITER": "high",
             "STATUS_AHEAD_OF_EVIDENCE": "high", "CI_FAILED": "medium", "MISSED_SPEC_UPDATE": "medium",
             "SCOPE_DRIFT": "medium", "UNAPPROVED_ADDED_BEHAVIOR": "medium", "MISSING_FEATURE_LINK": "medium", "EVIDENCE_MISSING": "medium",
@@ -2332,6 +2335,8 @@ class StewardStore:
         with self._tx() as c:
             row = c.execute("SELECT state FROM findings WHERE finding_key = ?", (key,)).fetchone()
             if row is not None:
+                if row["state"] == "resolved" and kind in STAY_RESOLVED_KINDS:
+                    return False          # decided on its route: never reopened or re-sent
                 if row["state"] == "resolved":
                     # Detected again after it was resolved: a recurring
                     # regression is open again (and routed again).
@@ -2991,9 +2996,6 @@ class SpecSteward:
         patterns += [re.compile(r"(?<![\w.])ac:" + c["sha"][:8] + r"(?![\w-])") for c in crits]
         patterns += [re.compile(r"(?<![\w.:/#-])" + re.escape(ref) + r"(?![\w:/-]|\.[\w.:/-])")
                      for ref in intent["approvals"] if ref]
-        # A flag its route already resolved is never reopened or re-sent.
-        settled = {f["finding_key"] for f in self.store.findings(intent_id=intent["intent_id"], state="resolved")
-                   if f["kind"] == "UNAPPROVED_ADDED_BEHAVIOR"}
         for item in list(dict.fromkeys(items))[:MAX_ADDED_ITEMS]:
             # A citation counts unless a negation sits just before it
             # ("not authorized by owner:x"); a negation elsewhere in the item
@@ -3005,8 +3007,6 @@ class SpecSteward:
             if covered:
                 continue
             key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:{_added_key(item)}"
-            if key in settled:
-                continue
             if self.store.upsert_finding(
                     key, "UNAPPROVED_ADDED_BEHAVIOR", intent_id=intent["intent_id"], task_ref=intent["task_ref"],
                     feature_id=(intent["feature_ids"] or [None])[0], repo=intent["repo"],

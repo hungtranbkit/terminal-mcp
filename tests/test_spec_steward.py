@@ -3752,3 +3752,21 @@ def test_orf_r10_a_bulleted_label_owns_only_its_nested_items():
         "Mandatory PIN rotation"]
     assert S.extract_added_behavior("Added behavior:\n- Mandatory PIN rotation\n- Phone confirmation") == [
         "Mandatory PIN rotation", "Phone confirmation"]
+
+
+# --- Owner Requirement First: independent review round 11 (codex-review-orf-11)
+
+def test_orf_r11_resolution_is_respected_inside_the_upsert(world):
+    steward, _, _ = _pin_world(world, 101, "Added behavior: mandatory PIN rotation")
+    flag = added_findings(steward)[0]
+    steward.store.resolve_finding(flag["finding_key"], steward.clock())   # resolved between read and write
+    assert steward.store.upsert_finding(flag["finding_key"], "UNAPPROVED_ADDED_BEHAVIOR", intent_id=flag["intent_id"],
+                                        task_ref=flag["task_ref"], feature_id=None, repo=REPO,
+                                        detail={"added": "mandatory PIN rotation"}, now=steward.clock()) is False
+    assert [f["state"] for f in added_findings(steward)] == ["resolved"]
+    # regression kinds keep their reopen-on-recurrence semantics
+    steward.store.upsert_finding("TEST_REMOVED:x", "TEST_REMOVED", intent_id=None, task_ref=None, feature_id=None,
+                                 repo=REPO, detail={}, now=steward.clock())
+    steward.store.resolve_finding("TEST_REMOVED:x", steward.clock())
+    assert steward.store.upsert_finding("TEST_REMOVED:x", "TEST_REMOVED", intent_id=None, task_ref=None,
+                                        feature_id=None, repo=REPO, detail={}, now=steward.clock()) is True
