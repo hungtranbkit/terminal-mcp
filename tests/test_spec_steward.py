@@ -2694,3 +2694,33 @@ def test_r24_chained_case_lists_are_read_once():
     start = time.monotonic()
     info(text, "test_a")
     assert time.monotonic() - start < 1.0
+
+
+# =============================================================================
+# Independent review round 25 (Codex) regressions
+# =============================================================================
+
+def test_r25_uppercase_obligations_survive_and_wrapped_pins_are_redacted():
+    assert S.extract_criteria("- Password MUST expire daily.\n- Token MUST rotate.") == [
+        "Password MUST expire daily.", "Token MUST rotate."]
+    assert "ABCDEFGH" not in S.redact("token ABCDEFGH")
+    assert "34" not in S.redact("**PIN: 12 34**")
+
+
+def test_r25_widened_comparison_and_method_test_flag():
+    old = 'import sys, pytest\n\n\ndef test_a():\n    sys.version_info < (3, 9) and pytest.skip("old")\n    assert 1\n'
+    new = old.replace("(3, 9)", "(3, 12)")
+    assert set(info(new, "test_a")["skip_sig"]) - set(info(old, "test_a")["skip_sig"])
+    method_off = "class TestA:\n    def test_a(self):\n        assert 1\n\n\nTestA.test_a.__test__ = False\n"
+    assert info(method_off, "test_a")["skipped"]
+
+
+def test_r25_shared_skipped_case_lists_merge_once():
+    n = 3000
+    names = [f"a{i}" for i in range(n)]
+    cases = ", ".join(f"pytest.param({i}, marks=pytest.mark.skip)" for i in range(n))
+    text = ("import pytest\n" + " = ".join(names) + f" = [{cases}]\n\n\n"
+            '@pytest.mark.parametrize("n", [' + ", ".join("*" + x for x in names) + "])\ndef test_a(n):\n    assert n\n")
+    start = time.monotonic()
+    assert info(text, "test_a")["skipped"]
+    assert time.monotonic() - start < 1.5

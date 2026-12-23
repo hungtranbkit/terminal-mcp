@@ -125,10 +125,10 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
-    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++(?=[.!?:)\]\"'>]*+(?:[\s,;]|$))|[^\s,;]+)")
+    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++(?=[.!?:)\]\"'>*_~`]*+(?:[\s,;]|$))|[^\s,;]+)")
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
-_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?=[.!?:)\]\"'>]*+(?:[\s,;]|$))")
+_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?=[.!?:)\]\"'>*_~`]*+(?:[\s,;]|$))")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
@@ -287,14 +287,21 @@ def _redact_pem(text: str) -> str:
         pos = end + len(end_marker)
 
 
+_PROSE_AFTER_CREDENTIAL = frozenset("""
+must should shall will would may might can cannot needs need never always only expires expire expiry
+rotates rotate rotation reset resets field fields policy rules length must_not phải không được cần nên
+""".split())
+
+
 def _credential(m: re.Match) -> str:
     """`password: x`, `pin = x`, `token is x` always redact. Without a
     separator (`password hunter2`) only a secret-looking value does -- one
     with a digit or symbol, mixed case, or 12+ letters -- so an obligation
     like "Password must expire after 30 days" stays readable."""
     separator, value = m.group(2) or " ", m.group(3)
-    if not separator.strip() and value.isalpha() and len(value) < 12 and \
-            (value.islower() or value[1:].islower()):
+    if not separator.strip() and value.isalpha() and (
+            value.lower() in _PROSE_AFTER_CREDENTIAL
+            or (len(value) < 12 and (value.islower() or value[1:].islower()))):
         return m.group(0)
     return f"{m.group(1)}{separator}<REDACTED>"
 
@@ -1032,6 +1039,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             return f"{type(node.op).__name__.lower()}({inner})"
         if isinstance(node, ast.UnaryOp):
             return "not " + (dotted_full(node.operand) or type(node.operand).__name__)
+        if isinstance(node, ast.Compare):
+            return ast.unparse(node)[:80]          # sys.version_info < (3, 12)
         if isinstance(node, ast.Constant):
             return repr(node.value)[:40]
         return dotted_full(node) or type(node).__name__
@@ -1089,11 +1098,12 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             if isinstance(values, (ast.List, ast.Tuple)) and not values.elts:
                 found.add("parametrize with no cases: " + sig(decorator))
             found |= param_marks(decorator)
-            for named in {n.id for n in ast.walk(decorator) if isinstance(n, ast.Name) and n.id in module_values}:
-                value = module_values[named]
-                if id(value) not in param_cache:   # each case list (node) is read once: linear
-                    param_cache[id(value)] = param_marks(value)
-                found |= param_cache[id(value)]
+            lists = {id(module_values[n.id]): module_values[n.id] for n in ast.walk(decorator)
+                     if isinstance(n, ast.Name) and n.id in module_values}
+            for key, value in lists.items():       # each case list (node) read and merged once: linear
+                if key not in param_cache:
+                    param_cache[key] = param_marks(value)
+                found |= param_cache[key]
         return found
 
     param_cache: dict[int, set[str]] = {}
@@ -1114,6 +1124,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         last_bind: dict[str, int] = {}
         test_off: dict[str, int] = {}
         member_gone: dict[str, int] = {}
+        member_off: dict[str, int] = {}
         for position, stmt in enumerate(statements):
             if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 last_def[stmt.name] = position
@@ -1126,6 +1137,10 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
                         target.attr == name:
                     member_gone[target.value.id] = position   # del TestA.test_a / TestA.test_a = None
+                elif isinstance(target, ast.Attribute) and target.attr == "__test__" and \
+                        isinstance(target.value, ast.Attribute) and target.value.attr == name and \
+                        isinstance(target.value.value, ast.Name) and is_false(getattr(stmt, "value", None)):
+                    member_off[target.value.value.id] = position   # TestA.test_a.__test__ = False
         for position, node in enumerate(statements):
             if isinstance(node, ast.ClassDef):
                 if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position \
@@ -1135,6 +1150,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                     | marks_skip(node.body) | param_skips(node.decorator_list)
                 if test_off.get(node.name, -1) > position:
                     skip.add(f"{node.name}.__test__ = False")
+                if member_off.get(node.name, -1) > position:
+                    skip.add(f"{node.name}.{name}.__test__ = False")
                 if not collected(node):
                     skip.add(f"class {node.name} is not collected")   # TestExport -> ExportHelper
                 inner = find(node.body, skip)
