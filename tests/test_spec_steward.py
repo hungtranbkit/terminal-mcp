@@ -2477,3 +2477,43 @@ def test_r19_python_traversal_is_linear():
     start = time.monotonic()
     assert info(text, "test_a")["found"]
     assert time.monotonic() - start < LINEAR_BUDGET_S
+
+
+# =============================================================================
+# Independent review round 20 (Codex) regressions
+# =============================================================================
+
+def test_r20_sub_headings_inside_an_acceptance_section_keep_it_open():
+    text = "## Acceptance criteria\n### Export\n- CSV output\n### Import\n- TSV input\n## Notes\n- not a criterion"
+    assert S.extract_criteria(text) == ["CSV output", "TSV input"]
+
+
+@pytest.mark.parametrize("text,skipped,found", [
+    ('import pytest\n\n\n@pytest.mark.parametrize("n", [pytest.param(1, marks=pytest.mark.skip)])\n'
+     'def test_a(n):\n    assert n\n', True, True),
+    ("class TestA:\n    def test_a(self):\n        assert 1\n\n\nclass TestA:\n    pass\n", False, False),
+    ("def test_a():\n    rows = cursor.skip(2)\n    assert rows\n", False, True),
+    ("from pytest import skip\n\n\ndef test_a():\n    skip('later')\n    assert 1\n", True, True),
+])
+def test_r20_python_param_marks_class_replacement_and_app_skip_methods(text, skipped, found):
+    got = info(text, "test_a")
+    assert got["found"] is found and (not found or got["skipped"] is skipped)
+
+
+def test_r20_class_traversal_is_linear():
+    text = "".join(f"class C{n}:\n    pass\n" for n in range(6000)) + "class TestA:\n    def test_a(self):\n        assert 1\n"
+    start = time.monotonic()
+    assert info(text, "test_a")["found"]
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 5
+
+
+def test_r20_a_skip_the_accepted_release_already_had_is_not_new(pyrepo):
+    root, steward = pyrepo
+    git(root, "checkout", "-q", "-B", "skipbase", "rel")
+    (root / "tests/test_orphans.py").write_text(PY_TESTS.replace(
+        "def test_orphan_is", "@pytest.mark.skipif(True, reason='win32')\ndef test_orphan_is") + "\n\ndef keep():\n    return 1\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "accepted with a platform skip")
+    git(root, "tag", "rel-skip")
+    steward.accept_release("acme/py", "rel-skip", "release-owner")
+    assert "TEST_SKIPPED" not in py_kinds(steward, git(root, "rev-parse", "HEAD"))

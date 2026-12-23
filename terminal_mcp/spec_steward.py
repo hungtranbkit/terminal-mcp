@@ -461,6 +461,7 @@ def extract_feature_ids(*texts: str | None) -> list[str]:
 
 
 _CRIT_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)]|AC\d*[:.)-])\s++(\S.*)$")
+_MD_HEADING = re.compile(r"^[ \t]*+(#{1,6})[ \t]")
 _RULE_LINE = re.compile(r"^[ \t]*+(?:=++|-{3,}+|\*{3,}+|_{3,}+)[ \t]*+$")
 _EMPTY_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)])\s*+$")
 _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|required?|ensure|preserve|keep|"
@@ -526,6 +527,7 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
 
     lazy = False                               # the line above belongs to the pending bullet
     section_items = False                      # the open section already has a bullet
+    section_level = 0                          # '#' depth of the open section's heading (0: a label)
     for line in redacted_text.splitlines():
         if _RULE_LINE.match(line):
             continue                              # setext underline / rule: never closes a section
@@ -540,9 +542,13 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
             continue
         flush()
         lazy = False
+        heading = _MD_HEADING.match(line)
+        if in_section and heading and section_level and len(heading.group(1)) > section_level:
+            continue                     # a sub-heading (### Export) inside "## Acceptance criteria"
         section = _CRIT_SECTION.match(line)
         if section:
             in_section, section_items = True, False
+            section_level = len(heading.group(1)) if heading else 0
             if (section.group(1) or "").strip():
                 items.append((section.group(1), f"t:{doc}#{len(items)}"))   # "Acceptance criteria: Must log."
             continue
@@ -923,6 +929,28 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
             return node.id
         return ""
 
+    def dotted_full(node: Any) -> str:
+        if isinstance(node, ast.Call):
+            node = node.func
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+        return ".".join(reversed(parts))
+
+    imported_skips = {alias.asname or alias.name for stmt in ast.walk(tree) if isinstance(stmt, ast.ImportFrom)
+                      and (stmt.module or "").split(".")[0] in ("pytest", "unittest", "_pytest")
+                      for alias in stmt.names if _PY_SKIP_NAME.fullmatch(alias.name)}
+
+    def runner_skip_call(node: Any) -> bool:
+        """pytest.skip(...), pytest.xfail(...), self.skipTest(...), or a skip
+        imported from pytest/unittest -- never an app method like cursor.skip(2)."""
+        full = dotted_full(node)
+        return full in ("pytest.skip", "pytest.xfail", "pytest.importorskip") or full.endswith(".skipTest") \
+            or full in imported_skips
+
     def skip_named(node: Any) -> bool:
         """A skip mark / decorator / call by its NAME (pytest.mark.skip,
         unittest.skipIf, pytest.skip, a list of marks): parameter values
@@ -964,7 +992,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                     return True
                 if isinstance(target, ast.Name) and target.id == "__test__" and is_false(stmt.value):
                     return True
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and skip_named(stmt.value.func):
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and runner_skip_call(stmt.value):
                 return True        # pytest.skip(..., allow_module_level=True), even inside `if`
         return False
 
@@ -974,14 +1002,26 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         `test_a.__test__ = False`) -> (node, skipped, rebound)."""
         hit = None
         statements = flat(body)
+        # One pass (linear): where each name is last defined / rebound, and
+        # which names get `X.__test__ = False` afterwards.
+        last_def: dict[str, int] = {}
+        last_bind: dict[str, int] = {}
+        test_off: dict[str, int] = {}
+        for position, stmt in enumerate(statements):
+            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                last_def[stmt.name] = position
+            for target in target_names(stmt):
+                if isinstance(target, ast.Name):
+                    last_bind[target.id] = position
+                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
+                        target.attr == "__test__" and is_false(stmt.value):
+                    test_off[target.value.id] = position
         for position, node in enumerate(statements):
             if isinstance(node, ast.ClassDef):
-                # Disabled after the class: `TestA.__test__ = False`
-                later_off = any(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
-                                and t.value.id == node.name and t.attr == "__test__" and is_false(stmt.value)
-                                for stmt in statements[position + 1:] for t in target_names(stmt))
-                skip = enclosing_skip or later_off or any(skip_named(d) for d in node.decorator_list) \
-                    or marks_skip(node.body)
+                if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position:
+                    continue                      # replaced later by another class / binding
+                skip = enclosing_skip or test_off.get(node.name, -1) > position \
+                    or any(skip_named(d) for d in node.decorator_list) or marks_skip(node.body)
                 inner = find(node.body, skip)
                 if inner:
                     hit = inner
@@ -1008,6 +1048,13 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         return {"found": False, "skipped": False, "asserts": 0}
     func, skipped, rebound = hit
     skipped = skipped or any(skip_named(d) for d in func.decorator_list)
+    for decorator in func.decorator_list:
+        if dotted_last(decorator) == "parametrize":
+            # pytest.param(..., marks=pytest.mark.skip): a skipped case is a skip
+            for sub in ast.walk(decorator):
+                if isinstance(sub, ast.Call) and dotted_last(sub) == "param":
+                    if any(k.arg == "marks" and skip_named(k.value) for k in sub.keywords):
+                        skipped = True
     asserts = 0
     for node in ast.walk(func):
         if isinstance(node, ast.Assert):
@@ -1017,7 +1064,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 node.func.id if isinstance(node.func, ast.Name) else ""
             if _PY_ASSERT_CALL.match(callee or ""):
                 asserts += 1
-            elif callee in ("skip", "skipTest", "xfail"):
+            elif runner_skip_call(node):
                 skipped = True
         elif isinstance(node, ast.Raise) and node.exc is not None and \
                 _PY_SKIP_NAME.fullmatch(dotted_last(node.exc) or ""):
@@ -1265,7 +1312,9 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
             if not head_info["found"]:
                 flag("TEST_REMOVED", item, {"test": test})
                 continue
-            if head_info["skipped"]:
+            if head_info["skipped"] and not base_info["skipped"]:
+                # Newly skipped against the accepted release (a skip the
+                # release already had, e.g. skipif(win32), was accepted then).
                 flag("TEST_SKIPPED", item, {"test": test})
             if head_info["asserts"] < base_info["asserts"]:
                 flag("TEST_WEAKENED", item, {"test": test, "base_assertions": base_info["asserts"],
