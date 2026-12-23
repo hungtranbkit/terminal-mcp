@@ -1580,8 +1580,11 @@ def test_r4_json_quoted_credentials_are_redacted():
 
 
 def test_r4_redaction_does_not_merge_distinct_criteria():
-    got = S.extract_criteria("", ["Support token refresh", "Support token revocation"])
-    assert len(got) == 2 and all("refresh" not in g and "revocation" not in g for g in got)
+    got = S.extract_criteria("", ["Support token ab12cd34", "Support token ef56gh78"])
+    assert len(got) == 2 and all("ab12cd34" not in g and "ef56gh78" not in g for g in got)
+    # r24: a plain word after a credential noun is prose, not a secret
+    assert S.extract_criteria("", ["Support token refresh", "Support token revocation"]) == [
+        "Support token refresh", "Support token revocation"]
 
 
 def test_r4_deeply_nested_muse_context_cannot_stall_the_scan(world):
@@ -2656,6 +2659,38 @@ def test_r23_shared_case_lists_are_read_once():
     n = 1500
     text = ("import pytest\nCASES = [" + ", ".join(str(i) for i in range(n)) + "]\n\n\n"
             '@pytest.mark.parametrize("n", [' + ", ".join(["*CASES"] * n) + "])\ndef test_a(n):\n    assert n\n")
+    start = time.monotonic()
+    info(text, "test_a")
+    assert time.monotonic() - start < 1.0
+
+
+# =============================================================================
+# Independent review round 24 (Codex) regressions
+# =============================================================================
+
+def test_r24_obligations_about_credentials_survive_redaction():
+    assert S.extract_criteria("- Password must expire after 30 days.\n- Token must rotate daily.") == [
+        "Password must expire after 30 days.", "Token must rotate daily."]
+    for leak, raw in (("hunter2", "password hunter2"), ("abc123def", "token abc123def"), ("1234", "PIN 1234"),
+                      ("letmein", "password: letmein"), ("letmein", "password is letmein"),
+                      ("34", "(PIN: 12 34)")):
+        assert leak not in S.redact(raw), raw
+
+
+def test_r24_widened_boolean_skip_fixture_and_member_deletion():
+    narrow = 'import pytest\n\n\ndef test_a():\n    win and pytest.skip("x")\n    assert 1\n'
+    wide = 'import pytest\n\n\ndef test_a():\n    (win or linux) and pytest.skip("x")\n    assert 1\n'
+    assert set(info(wide, "test_a")["skip_sig"]) - set(info(narrow, "test_a")["skip_sig"])
+    assert info("import pytest\n\n\n@pytest.fixture\ndef test_a():\n    assert 1\n", "test_a")["skipped"]
+    assert not info("class TestA:\n    def test_a(self):\n        assert 1\n\n\ndel TestA.test_a\n", "test_a")["found"]
+    assert info("class TestA:\n    def test_a(self):\n        assert 1\n\n\nTestA.other = 1\n", "test_a")["found"]
+
+
+def test_r24_chained_case_lists_are_read_once():
+    n = 1500
+    names = [f"a{i}" for i in range(n)]
+    text = ("import pytest\n" + " = ".join(names) + " = [" + ", ".join(str(i) for i in range(n)) + "]\n\n\n"
+            '@pytest.mark.parametrize("n", [' + ", ".join("*" + x for x in names) + "])\ndef test_a(n):\n    assert n\n")
     start = time.monotonic()
     info(text, "test_a")
     assert time.monotonic() - start < 1.0

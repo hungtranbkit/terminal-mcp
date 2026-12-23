@@ -350,7 +350,14 @@ accept-release --repo owner/name --ref R --by WHO` and `check-candidate
 - Redaction covers the known shapes: key=value, quoted JSON keys
   (`password`, `client_secret`, `*token*`, `pin` …), emails, phone-like
   numbers and long digit runs. Free-form customer names cannot be detected.
-  `PIN screen` is over-redacted, which is accepted. Caller-supplied labels
+  A credential written with a separator (`password: x`, `pin = x`,
+  `token is x`, `mật khẩu là x`) is always redacted, and so is a quoted or
+  spaced value (`"alpha beta"`, `12 34`). Without a separator, only a value
+  that looks like a secret is redacted: one with a digit or a symbol, mixed
+  case, or 12 or more letters. That keeps obligations such as "Password
+  must expire after 30 days" readable. A plain lowercase word written right
+  after the noun with no separator (`password hunter`) is not redacted.
+  Caller-supplied labels
   (`source`, `change_kind`) are stored only if they are plain labels;
   otherwise only their hash is kept.
 - When redaction would make two criteria identical, each keeps a salted

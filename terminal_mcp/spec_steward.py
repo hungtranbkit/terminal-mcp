@@ -125,10 +125,10 @@ MAX_PREVIEW = 240
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
     r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
-    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++(?=[.!?:]?+(?:[\s,;]|$))|[^\s,;]+)")
+    r"[ \t]*|[ \t]+)(\"[^\"\n]*+\"|'[^'\n]*+'|\d++(?:[ \t]\d++)++(?=[.!?:)\]\"'>]*+(?:[\s,;]|$))|[^\s,;]+)")
 #   a quoted value ("alpha beta") or spaced digits (PIN: 12 34) is one value;
 #   never crosses a line: the next bullet is not a value
-_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?=[.!?:]?+(?:[\s,;]|$))")
+_REDACTED_DIGIT_TAIL = re.compile(r"<REDACTED>(?:[ \t]++\d++)++(?=[.!?:)\]\"'>]*+(?:[\s,;]|$))")
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
@@ -287,13 +287,25 @@ def _redact_pem(text: str) -> str:
         pos = end + len(end_marker)
 
 
+def _credential(m: re.Match) -> str:
+    """`password: x`, `pin = x`, `token is x` always redact. Without a
+    separator (`password hunter2`) only a secret-looking value does -- one
+    with a digit or symbol, mixed case, or 12+ letters -- so an obligation
+    like "Password must expire after 30 days" stays readable."""
+    separator, value = m.group(2) or " ", m.group(3)
+    if not separator.strip() and value.isalpha() and len(value) < 12 and \
+            (value.islower() or value[1:].islower()):
+        return m.group(0)
+    return f"{m.group(1)}{separator}<REDACTED>"
+
+
 def redact(text: str | None) -> str:
     out = redact_text(_redact_pem(text or ""))
     out = _redact_quoted_pairs(out)
     if '\\"' in out:
         out = _ESCAPED_PAIR.sub(_escaped_pair, out)
     out = _QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\"", out)
-    out = _CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2) or ' '}<REDACTED>", out)
+    out = _CREDENTIAL.sub(_credential, out)
     out = _REDACTED_DIGIT_TAIL.sub("<REDACTED>", out)   # "PIN: 12 34": the shared pass took only "12"
     out = _EMAIL.sub("<REDACTED_EMAIL>", out)
     out = _SPACED_NUMBER.sub(_spaced_number, out)
@@ -1004,9 +1016,25 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
     def guard_text(node: Any) -> str:
         if isinstance(node, (ast.If, ast.While)):
             return "if " + ast.unparse(node.test)[:160] + ";"
-        if isinstance(node, (ast.Try, ast.Match, ast.IfExp, ast.BoolOp)):
+        if isinstance(node, ast.IfExp):
+            return "ifexp " + ast.unparse(node.test)[:160] + ";"
+        if isinstance(node, ast.BoolOp):
+            # the operands that are conditions, shallow (bounded, linear):
+            # `(win or linux) and pytest.skip()` differs from `win and ...`
+            return f"{type(node.op).__name__.lower()} [{', '.join(operand(v) for v in node.values)[:200]}];"
+        if isinstance(node, (ast.Try, ast.Match)):
             return type(node).__name__.lower() + ";"
         return ""
+
+    def operand(node: Any) -> str:
+        if isinstance(node, ast.BoolOp):
+            inner = ", ".join(dotted_full(v) or type(v).__name__ for v in node.values[:8])
+            return f"{type(node.op).__name__.lower()}({inner})"
+        if isinstance(node, ast.UnaryOp):
+            return "not " + (dotted_full(node.operand) or type(node.operand).__name__)
+        if isinstance(node, ast.Constant):
+            return repr(node.value)[:40]
+        return dotted_full(node) or type(node).__name__
 
     def sig(node: Any, stmt: Any = None) -> str:
         """What exactly disables the test: compared with the accepted
@@ -1062,12 +1090,13 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 found.add("parametrize with no cases: " + sig(decorator))
             found |= param_marks(decorator)
             for named in {n.id for n in ast.walk(decorator) if isinstance(n, ast.Name) and n.id in module_values}:
-                if named not in param_cache:       # each case list is read once (linear)
-                    param_cache[named] = param_marks(module_values[named])
-                found |= param_cache[named]
+                value = module_values[named]
+                if id(value) not in param_cache:   # each case list (node) is read once: linear
+                    param_cache[id(value)] = param_marks(value)
+                found |= param_cache[id(value)]
         return found
 
-    param_cache: dict[str, set[str]] = {}
+    param_cache: dict[int, set[str]] = {}
 
     def param_marks(source: Any) -> set[str]:
         return {sig(sub) for sub in ast.walk(source) if isinstance(sub, ast.Call) and dotted_last(sub) == "param"
@@ -1084,6 +1113,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         last_def: dict[str, int] = {}
         last_bind: dict[str, int] = {}
         test_off: dict[str, int] = {}
+        member_gone: dict[str, int] = {}
         for position, stmt in enumerate(statements):
             if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 last_def[stmt.name] = position
@@ -1091,12 +1121,16 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 if isinstance(target, ast.Name):
                     last_bind[target.id] = position     # rebound or `del Name`
                 elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
-                        target.attr == "__test__" and is_false(stmt.value):
+                        target.attr == "__test__" and is_false(getattr(stmt, "value", None)):
                     test_off[target.value.id] = position
+                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
+                        target.attr == name:
+                    member_gone[target.value.id] = position   # del TestA.test_a / TestA.test_a = None
         for position, node in enumerate(statements):
             if isinstance(node, ast.ClassDef):
-                if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position:
-                    continue                      # replaced later by another class / binding
+                if last_def.get(node.name) != position or last_bind.get(node.name, -1) > position \
+                        or member_gone.get(node.name, -1) > position:
+                    continue                      # replaced later, or the test removed from it
                 skip = set(enclosing_skip) | {sig(d) for d in node.decorator_list if skip_named(d)} \
                     | marks_skip(node.body) | param_skips(node.decorator_list)
                 if test_off.get(node.name, -1) > position:
@@ -1134,6 +1168,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         return {"found": False, "skipped": False, "asserts": 0}
     func, skipped, rebound = hit
     skipped |= {sig(d) for d in func.decorator_list if skip_named(d)}
+    skipped |= {"turned into a fixture: " + sig(d) for d in func.decorator_list if dotted_last(d) == "fixture"}
     skipped |= param_skips(func.decorator_list)
     # Statements of the body under a condition (if/try/while/match, a
     # conditional expression or and/or): one linear pass.
