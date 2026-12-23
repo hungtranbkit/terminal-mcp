@@ -790,8 +790,10 @@ MAX_SETTLEMENT_REASON = 2000  # likewise for a stored completion reason
 
 def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
     """(items, truncated): items an executor reported as added beyond the
-    request ("none" is none); truncated when more than MAX_ADDED_ITEMS."""
+    request ("none" is none); truncated when more than MAX_ADDED_ITEMS or
+    when an item was clipped (a clipped citation must never count)."""
     items: list[str] = []
+    clipped = False
     lines = (text or "").splitlines()
     for i, line in enumerate(lines):
         match = _ADDED_BEHAVIOR.match(line)
@@ -807,9 +809,11 @@ def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
                     found[-1] += " " + nxt.strip()     # a wrapped item continues, indented
                 elif nxt.strip():
                     break                  # blank lines may separate items (a loose list)
-        items += [x[:MAX_ADDED_ITEM_CHARS] for x in found if not _ADDED_NONE.match(x)]
+        kept = [x for x in found if not _ADDED_NONE.match(x)]
+        clipped |= any(len(x) > MAX_ADDED_ITEM_CHARS for x in kept)
+        items += [x[:MAX_ADDED_ITEM_CHARS] for x in kept]
     items = list(dict.fromkeys(items))
-    return items[:MAX_ADDED_ITEMS], len(items) > MAX_ADDED_ITEMS
+    return items[:MAX_ADDED_ITEMS], clipped or len(items) > MAX_ADDED_ITEMS
 
 
 def extract_added_behavior(text: str | None) -> list[str]:
@@ -821,17 +825,17 @@ def _added_key(item: str, citation: re.Pattern[str] | None = None) -> str:
     the same finding. Only this intent's own citations (``citation``: its
     criterion IDs, ac-hashes and recorded approval refs) are dropped, with a
     bracketed remark holding one; other text, identifiers and remarks stay,
-    then case, spacing and final punctuation are normalized."""
+    then spacing and final punctuation are normalized (case is kept)."""
     text = re.sub(r"\s+", " ", unicodedata.normalize("NFC", item[:MAX_ADDED_ITEM_CHARS]))
     if citation is not None:
         text = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", lambda m: " " if citation.search(m.group(0)) else m.group(0),
                       text)
         # A connective counts only as a whole word after a space ("/users/by"
         # keeps its path); single spaces only, so no overlapping quantifiers.
-        text = re.sub(r"(?:[,;]? (?:(?:approved by|per|see|via|by) )?|^)(?:" + citation.pattern + ")", " ", text,
-                      flags=re.IGNORECASE)
-    norm = re.sub(r"\s+", " ", text).strip().rstrip(".;,!:-— ").casefold()
-    return hashlib.sha256((norm or item.casefold()).encode()).hexdigest()[:12]
+        text = re.sub(r"(?:[,;]? (?:(?:approved by|per|see|via|by) )?|^)(?:" + citation.pattern + ")", " ", text)
+    # Case is kept: /Admin and /admin may be different behaviors.
+    norm = re.sub(r"\s+", " ", text).strip().rstrip(".;,!:-— ")
+    return hashlib.sha256((norm or item).encode()).hexdigest()[:12]
 
 
 def extract_pr_refs(text: str | None, default_repo: str | None) -> list[tuple[str, int]]:
@@ -3008,7 +3012,7 @@ class SpecSteward:
         # One decision per normalized key: open if ANY report of it is
         # uncovered, whatever order the sources came in.
         by_key: dict[str, tuple[str, bool]] = {}
-        citation = re.compile("|".join(p.pattern for p in patterns), re.IGNORECASE) if patterns else None
+        citation = re.compile("|".join(p.pattern for p in patterns)) if patterns else None
         for item in items[:MAX_ADDED_ITEMS]:
             key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:{_added_key(item, citation)}"
             # A citation counts unless a negation sits just before it

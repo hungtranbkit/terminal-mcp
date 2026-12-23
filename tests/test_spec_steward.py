@@ -3510,7 +3510,7 @@ def test_orf_r1_cosmetic_edit_keeps_the_same_finding(world):
     gh.prs[62] = {**merged_pr(62, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
                   "body": f"Covers {ac1} {ac2}.\nAdded behavior: Mandatory PIN rotation"}
     complete(steward, "dt_pin", "TMCP-DONE: #62")
-    gh.prs[62]["body"] = f"Covers {ac1} {ac2}.\nAdded behavior:  mandatory  PIN rotation."
+    gh.prs[62]["body"] = f"Covers {ac1} {ac2}.\nAdded behavior:  Mandatory  PIN rotation."
     result = complete(steward, "dt_pin", "TMCP-DONE: #62 (typo fixed)")
     assert len(added_findings(steward)) == 1 and added_findings(steward)[0]["state"] == "proposed"
     assert not any(k.startswith("UNAPPROVED_ADDED_BEHAVIOR") for k in result.get("new_findings") or [])
@@ -3651,7 +3651,7 @@ def test_orf_r5_key_is_the_behavior_not_its_citation_or_comment():
     import re
     cite = re.compile(r"int_0e58d31eb2904bc9\.ac3|owner:2026-12-23/lockout")
     assert S._added_key("Lock the app after 5 wrong PINs", cite) == \
-        S._added_key("lock the app after 5 wrong PINs (int_0e58d31eb2904bc9.ac3).", cite) == \
+        S._added_key("Lock the app after 5 wrong PINs (int_0e58d31eb2904bc9.ac3).", cite) == \
         S._added_key("Lock the app after 5 wrong PINs, per owner:2026-12-23/lockout", cite) == \
         S._added_key("Lock the app after 5 wrong PINs [approved by owner:2026-12-23/lockout]", cite)
     assert S._added_key("Lock the app after 5 wrong PINs", cite) != S._added_key("Lock the app after 3 wrong PINs", cite)
@@ -3693,3 +3693,25 @@ def test_orf_r7_connectives_never_eat_the_behavior_text():
     cite = re.compile(r"owner:export")
     assert S._added_key("Expose /users/", cite) != S._added_key("Expose /users/by owner:export", cite)
     assert S._added_key("Expose /users", cite) == S._added_key("Expose /users, approved by owner:export", cite)
+
+
+# --- Owner Requirement First: independent review round 8 (codex-review-orf-8) --
+
+def test_orf_r8_a_clipped_item_never_yields_a_citation_or_resolves(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]}, approvals=["owner:export"])
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[97] = {**merged_pr(97, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}.\nAdded behavior: mandatory SMS"}
+    complete(steward, "dt_pin", "TMCP-DONE: #97")
+    gh.prs[97]["body"] = (f"Covers {ac1} {ac2}.\nAdded behavior: "
+                          + "mandatory SMS".ljust(S.MAX_ADDED_ITEM_CHARS - 12) + "owner:export-v2")
+    complete(steward, "dt_pin", "TMCP-DONE: #97 (re-check)")
+    assert [f["detail"]["added"] for f in added_findings(steward, state="proposed")] == ["mandatory SMS"]
+
+
+def test_orf_r8_case_distinct_paths_stay_distinct(world):
+    steward, gh, _ = _pin_world(world, 98, "Added behavior: Expose /Admin")
+    gh.prs[98]["body"] = "Added behavior: Expose /admin (owner:2026-12-23/lockout)"
+    complete(steward, "dt_pin", "TMCP-DONE: #98 (re-check)")
+    assert [f["detail"]["added"] for f in added_findings(steward, state="proposed")] == ["Expose /Admin"]
