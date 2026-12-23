@@ -783,6 +783,7 @@ _LIST_ITEM = re.compile(r"^[ \t>]*(?:[-*+•]|\d{1,3}[.)])[ \t]+(.+)$")
 _NEGATED = re.compile(r"(?i)\b(?:not|never|without|no|unapproved|unauthori[sz]ed|denied|rejected|"
                       r"chưa|không)\b")
 MAX_ADDED_ITEMS = 20
+MAX_ADDED_ITEM_CHARS = 500   # per item: bounds matching and keys
 MAX_PR_BODY = 20000          # a body at this length was clipped by the resolver
 MAX_SETTLEMENT_REASON = 2000  # likewise for a stored completion reason
 
@@ -806,7 +807,7 @@ def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
                     found[-1] += " " + nxt.strip()     # a wrapped item continues, indented
                 elif nxt.strip():
                     break                  # blank lines may separate items (a loose list)
-        items += [x for x in found if not _ADDED_NONE.match(x)]
+        items += [x[:MAX_ADDED_ITEM_CHARS] for x in found if not _ADDED_NONE.match(x)]
     items = list(dict.fromkeys(items))
     return items[:MAX_ADDED_ITEMS], len(items) > MAX_ADDED_ITEMS
 
@@ -821,11 +822,13 @@ def _added_key(item: str, citation: re.Pattern[str] | None = None) -> str:
     criterion IDs, ac-hashes and recorded approval refs) are dropped, with a
     bracketed remark holding one; other text, identifiers and remarks stay,
     then case, spacing and final punctuation are normalized."""
-    text = unicodedata.normalize("NFC", item)
+    text = re.sub(r"\s+", " ", unicodedata.normalize("NFC", item[:MAX_ADDED_ITEM_CHARS]))
     if citation is not None:
         text = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", lambda m: " " if citation.search(m.group(0)) else m.group(0),
                       text)
-        text = re.sub(r"[,;]?\s*(?:per|see|via|approved by|by)?\s*(?:" + citation.pattern + ")", " ", text,
+        # A connective counts only as a whole word after a space ("/users/by"
+        # keeps its path); single spaces only, so no overlapping quantifiers.
+        text = re.sub(r"(?:[,;]? (?:(?:approved by|per|see|via|by) )?|^)(?:" + citation.pattern + ")", " ", text,
                       flags=re.IGNORECASE)
     norm = re.sub(r"\s+", " ", text).strip().rstrip(".;,!:-— ").casefold()
     return hashlib.sha256((norm or item.casefold()).encode()).hexdigest()[:12]

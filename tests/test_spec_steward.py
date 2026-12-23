@@ -3674,3 +3674,22 @@ def test_orf_r6_identifiers_and_plain_remarks_keep_behaviors_distinct(world):
     complete(steward, "dt_pin", "TMCP-DONE: #96 (re-check)")
     assert sorted(f["detail"]["added"] for f in added_findings(steward, state="proposed")) == [
         "Expose owner_email in public profiles", "Show customer data (emails)"]
+
+
+# --- Owner Requirement First: independent review round 7 (codex-review-orf-7) --
+
+def test_orf_r7_huge_item_is_bounded_and_linear():
+    import re
+    cite = re.compile(r"int_0e58d31eb2904bc9\.ac1|owner:export")
+    start = time.monotonic()
+    S._added_key("SMS" + " " * 19000 + "confirmation", cite)
+    S.extract_added_behavior("Added behavior: SMS" + " " * 19000 + "confirmation")
+    assert time.monotonic() - start < LINEAR_BUDGET_S
+    assert all(len(x) <= S.MAX_ADDED_ITEM_CHARS for x in S.extract_added_behavior("Added behavior: " + "x" * 5000))
+
+
+def test_orf_r7_connectives_never_eat_the_behavior_text():
+    import re
+    cite = re.compile(r"owner:export")
+    assert S._added_key("Expose /users/", cite) != S._added_key("Expose /users/by owner:export", cite)
+    assert S._added_key("Expose /users", cite) == S._added_key("Expose /users, approved by owner:export", cite)
