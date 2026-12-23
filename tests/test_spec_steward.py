@@ -2088,3 +2088,113 @@ def test_r13_nested_and_multi_paragraph_acceptance_bullets_are_kept():
         "Export CSV with headers", "Import TSV"]
     assert S.extract_criteria("Acceptance criteria:\n- Export CSV\n\nContext: see PR 12\n- not a criterion") == [
         "Export CSV"]
+
+
+# =============================================================================
+# Independent review round 14 (Codex) regressions
+# =============================================================================
+
+PY_TESTS = '''import pytest
+
+
+def test_orphan_is_never_dropped():
+    assert keep() == 1
+    assert len(store()) == 2
+
+
+def test_next_one():
+    assert True
+'''
+
+
+@pytest.fixture
+def pyrepo(tmp_path):
+    root = tmp_path / "py"
+    (root / ".projectflow").mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / "tests").mkdir()
+    (root / ".projectflow/traceability.json").write_text(json.dumps({
+        "schema": S.MANIFEST_SCHEMA, "repo": "acme/py", "feature_prefix": "PY-F", "spec": "docs/SPEC.md",
+        "inventory": ".projectflow/feature_inventory.json"}))
+    (root / ".projectflow/feature_inventory.json").write_text(json.dumps({
+        "schema": S.INVENTORY_SCHEMA, "features": {
+            "PY-F001": {"owner": "muse:py", "expected": "orphans kept",
+                        "tests": [{"path": "tests/test_orphans.py", "name": "test_orphan_is_never_dropped"}],
+                        "markers": [{"path": "tests/test_orphans.py", "contains": "def keep",
+                                     "disabled_if": [f"FLAG_{n} = False" for n in range(21)]}]}}}))
+    (root / "docs/SPEC.md").write_text("| Feature | Status |\n|---|---|\n| PY-F001 Orphans kept | VERIFIED |\n")
+    (root / "tests/test_orphans.py").write_text(PY_TESTS + "\n\ndef keep():\n    return 1\n")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "release")
+    git(root, "tag", "rel")
+    steward = S.SpecSteward(S.StewardStore(tmp_path / "py.db"),
+                            S.StewardConfig(enabled=True, repos={"acme/py": str(root)}), clock=Clock())
+    steward.accept_release("acme/py", "rel", "release-owner")
+    return root, steward
+
+
+def py_candidate(root, name, text):
+    git(root, "checkout", "-q", "-B", name, "rel")
+    (root / "tests/test_orphans.py").write_text(text + "\n\ndef keep():\n    return 1\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "--allow-empty", "-m", name)
+    return git(root, "rev-parse", "HEAD")
+
+
+def py_kinds(steward, head):
+    return {f["kind"] for f in steward.check_release("acme/py", head)["findings"]}
+
+
+def test_r14_an_unchanged_release_is_clean(pyrepo):
+    root, steward = pyrepo
+    assert py_kinds(steward, py_candidate(root, "same", PY_TESTS)) == set()
+
+
+def test_r14_renaming_a_test_so_the_runner_ignores_it_is_a_removal(pyrepo):
+    root, steward = pyrepo
+    head = py_candidate(root, "renamed", PY_TESTS.replace("def test_orphan_is", "def disabled_test_orphan_is"))
+    assert "TEST_REMOVED" in py_kinds(steward, head)
+    head = py_candidate(root, "renamed2", PY_TESTS.replace("test_orphan_is_never_dropped",
+                                                           "test_orphan_is_never_dropped_old"))
+    assert "TEST_REMOVED" in py_kinds(steward, head)
+
+
+@pytest.mark.parametrize("skip", ['@unittest.skip("later")', "@pytest.mark.skipif(True, reason='x')",
+                                  "@unittest.expectedFailure"])
+def test_r14_unittest_and_skipif_decorators_are_skips(pyrepo, skip):
+    root, steward = pyrepo
+    head = py_candidate(root, "skip", PY_TESTS.replace("def test_orphan_is", f"{skip}\ndef test_orphan_is"))
+    assert "TEST_SKIPPED" in py_kinds(steward, head)
+
+
+def test_r14_module_level_skip_disables_the_inventoried_test(pyrepo):
+    root, steward = pyrepo
+    head = py_candidate(root, "modskip", PY_TESTS.replace("import pytest\n",
+                                                           "import pytest\npytestmark = pytest.mark.skip\n"))
+    assert "TEST_SKIPPED" in py_kinds(steward, head)
+
+
+def test_r14_skipping_the_next_test_does_not_implicate_this_one(pyrepo):
+    root, steward = pyrepo
+    head = py_candidate(root, "adjacent", PY_TESTS.replace("def test_next_one", "@pytest.mark.skip\ndef test_next_one"))
+    assert "TEST_SKIPPED" not in py_kinds(steward, head)
+
+
+def test_r14_the_twenty_first_disabling_condition_still_counts(pyrepo):
+    root, steward = pyrepo
+    head = py_candidate(root, "flag20", PY_TESTS + "\nFLAG_20 = False\n")
+    assert "BEHAVIOR_DISABLED" in py_kinds(steward, head)
+
+
+def test_r14_a_duplicate_handoff_carries_the_inherited_parent_criteria(world):
+    steward = world["steward"]
+    parent = intake(steward, key="p", text="Plan WGT-F003 albums.\n- albums must keep favourites")
+    root = intake(steward, key="r", text="Fix WGT-F002 picker search.\n- search must be fast",
+                  impact={"module": ["picker"]})
+    child = steward.on_intake(source="muse", request_key="c", task_ref="dt_child", target="hp/wgt-claude",
+                              text="Fix WGT-F002 picker search.\n- search must be fast", title=None,
+                              metadata={"trace": {"repo": REPO, "parent": "dt_p", "impact": {"module": ["picker"]}}})
+    assert child.get("duplicate_of") == root["intent_id"]
+    texts = [c["text"] for c in steward.store.criteria_of(root["intent_id"])]
+    assert any("keep favourites" in t for t in texts) and parent["intent_id"] != root["intent_id"]

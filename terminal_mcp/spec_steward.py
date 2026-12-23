@@ -734,7 +734,11 @@ def behavior_changing(changed_paths: list[str]) -> bool:
 
 INVENTORY_SCHEMA = "tmcp-feature-inventory/1"
 _SKIP = re.compile(r"(@pytest\.mark\.(skip|xfail)|pytest\.skip\(|\b(?:it|test|describe)\.(?:skip|todo)\(|"
-                   r"\bx(?:it|test|describe)\(|@Disabled\b|@Ignore\b|\bt\.skip\(|\{\s*skip\s*:\s*true)")
+                   r"\bx(?:it|test|describe)\(|@Disabled\b|@Ignore\b|\bt\.skip\(|\{\s*+skip\s*+:\s*+true|"
+                   r"@unittest\.(?:skip|expectedFailure)|\bskipTest\(|@(?:skip|skipIf|skipUnless)\b)")
+#: Skips that disable every test of a file.
+_FILE_SKIP = re.compile(r"^(?:pytestmark[ \t]*+=.*\b(?:skip|xfail)|__test__[ \t]*+=[ \t]*+False|"
+                        r"[ \t]*+pytest\.skip\(.*allow_module_level|(?:describe|test|it)\.skip\b)", re.M)
 _ASSERT = re.compile(r"\b(assert\w*|expect\s*\(|should\.|check\w*\(|verify\w*\()")
 _TEST_START = re.compile(r"^[ \t]*+(?:async[ \t]++)?(?:def[ \t]++test_|(?:it|test|describe)[ \t]*+\(|@Test\b|"
                          r"(?:public[ \t]++)?void[ \t]++test)", re.M)
@@ -797,7 +801,7 @@ def git_rev(repo_root: str | Path, ref: str) -> str | None:
 def _test_block(text: str, name: str) -> str | None:
     """The named test's source: decorator/annotation lines directly above it,
     its own line, and everything up to the next test declaration."""
-    index = text.find(name)
+    index = _find_test(text, name)
     if index < 0:
         return None
     line_start = text.rfind("\n", 0, index) + 1
@@ -812,7 +816,35 @@ def _test_block(text: str, name: str) -> str | None:
         else:
             break
     decorators.reverse()
-    return "\n".join(decorators + [text[line_start:end]])
+    body = text[line_start:end].split("\n")
+    while len(body) > 1 and (not body[-1].strip() or body[-1].strip().startswith("@")):
+        body.pop()            # the NEXT test's decorators / blank lines are not this test's
+    return "\n".join(decorators + body)
+
+
+def _find_test(text: str, name: str) -> int:
+    """Index of the named test's declaration: the name must start at a
+    word boundary (`disabled_test_x` is not `test_x`) and, for an identifier,
+    end at one; a declaration line is preferred over a mention."""
+    identifier = bool(re.fullmatch(r"\w+", name))
+    first, pos, seen = -1, 0, 0
+    while seen < 1000:
+        index = text.find(name, pos)
+        if index < 0:
+            break
+        seen += 1
+        pos = index + 1
+        before = text[index - 1] if index else ""
+        after = text[index + len(name)] if index + len(name) < len(text) else ""
+        if (before and (before.isalnum() or before == "_")) or \
+                (identifier and after and (after.isalnum() or after == "_")):
+            continue
+        line_start = text.rfind("\n", 0, index) + 1
+        if _TEST_START.match(text, line_start) or re.match(r"[ \t]*+(?:async[ \t]++)?def[ \t]", text[line_start:index]):
+            return index
+        if first < 0:
+            first = index
+    return first
 
 
 def _qa_names_candidate(repo_root: str | Path, ref: str, head_sha: str, inventory_path: str) -> bool:
@@ -899,8 +931,10 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
     base_ref_label = base_ref
     base_ref = base_sha
     for fid, feature in (base_inv.get("features") or {}).items():
+        disabling = sum(len(m.get("disabled_if") or []) if isinstance(m.get("disabled_if"), list) else 1
+                        for m in feature.get("markers") or [] if isinstance(m, dict))
         if len(feature.get("tests") or []) > MAX_ITEMS_PER_FEATURE or \
-                len(feature.get("markers") or []) > MAX_ITEMS_PER_FEATURE:
+                len(feature.get("markers") or []) > MAX_ITEMS_PER_FEATURE or disabling > MAX_ITEMS_PER_FEATURE:
             return {"error": "INVENTORY_TOO_LARGE", "feature_id": fid, "findings": [], "withheld": []}
     findings: list[dict[str, Any]] = []
     retired: dict[str, str] = {}
@@ -933,7 +967,7 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
             if head_block is None:
                 flag("TEST_REMOVED", item, {"test": test})
                 continue
-            if _SKIP.search(head_block):
+            if _SKIP.search(head_block) or _FILE_SKIP.search(head_text):
                 flag("TEST_SKIPPED", item, {"test": test})
             base_block = _test_block(git_show(repo_root, base_ref, path) or "", name) or ""
             if len(_ASSERT.findall(head_block)) < len(_ASSERT.findall(base_block)):
@@ -949,7 +983,7 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
                 # Literal substrings only (no user regex: bounded CPU).
                 needles = marker["disabled_if"]
                 needles = [needles] if isinstance(needles, str) else list(needles)
-                if any(isinstance(n, str) and n and n in text for n in needles[:20]):
+                if any(isinstance(n, str) and n and n in text for n in needles):
                     flag("BEHAVIOR_DISABLED", item, {"marker": marker})
         if feature.get("qa_required"):
             qa = (head_inv.get("qa_evidence") or {}).get(fid) or {}
@@ -1735,9 +1769,12 @@ class SpecSteward:
             self.store.update_intent(stored["intent_id"], duplicate_of=root, state="duplicate")
             # Dedupe keeps every distinct criterion: the duplicate's request is
             # an amendment of the root (its own receipt, a new version).
+            # The child's STORED criteria go along (inherited parent criteria
+            # included), not only its own text: nothing is lost in the merge.
+            carried = _merge_acceptance(acceptance, [c["text"] for c in self.store.criteria_of(stored["intent_id"])])
             merged = self.on_amendment(source=f"{stored['source']}#dup", request_key=stored["request_key"],
                                        amends=root, text=full, task_ref=task_ref,
-                                       acceptance=acceptance, kind="duplicate")
+                                       acceptance=carried, kind="duplicate")
             advisory.update(duplicate_of=root, attach_to=duplicate_of.get("task_ref"),
                             root_version=merged.get("version"), criteria_added_to_root=merged.get("criteria"),
                             advice="same intent as an active task: attach to it; do not start a second writer")
