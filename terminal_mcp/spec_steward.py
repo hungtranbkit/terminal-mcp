@@ -798,14 +798,12 @@ def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
             continue
         found = [match.group(1).strip()] if match.group(1).strip() else []
         if not found:
-            started = False
             for nxt in lines[i + 1:]:
                 bullet = _LIST_ITEM.match(nxt)
                 if bullet:
-                    started = True
                     found.append(bullet.group(1).strip())
-                elif nxt.strip() or started:
-                    break                  # blank lines only before the first item
+                elif nxt.strip():
+                    break                  # blank lines may separate items (a loose list)
         items += [x for x in found if not _ADDED_NONE.match(x)]
     items = list(dict.fromkeys(items))
     return items[:MAX_ADDED_ITEMS], len(items) > MAX_ADDED_ITEMS
@@ -3006,8 +3004,7 @@ class SpecSteward:
                 by_key[key] = (item, covered)     # keep (and show) an uncovered report
         for key, (item, covered) in by_key.items():
             if covered:
-                self.store.resolve_finding(key, now)
-                continue
+                continue                          # resolved below, on complete evidence only
             still.add(key)
             if self.store.upsert_finding(
                     key, "UNAPPROVED_ADDED_BEHAVIOR", intent_id=intent["intent_id"], task_ref=intent["task_ref"],

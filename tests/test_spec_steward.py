@@ -3498,7 +3498,8 @@ def test_orf_r1_truncated_report_never_resolves_an_open_addition(world):
 
 def test_orf_r1_blank_line_and_numbered_lists_are_read():
     assert S.extract_added_behavior("Added behavior:\n\n1. Mandatory PIN rotation\n2) Phone confirmation\n\n"
-                                    "- not part of the list") == ["Mandatory PIN rotation", "Phone confirmation"]
+                                    "Next paragraph\n- not part of the list") == ["Mandatory PIN rotation",
+                                                                                 "Phone confirmation"]
     assert S.extract_added_behavior("Added behavior:\n\nSome later paragraph\n- a bullet elsewhere") == []
 
 
@@ -3606,3 +3607,28 @@ def test_orf_r3_coverage_is_decided_per_key_regardless_of_source_order(world):
                       "body": f"Covers {ac2}.\nAdded behavior: mandatory SMS ({second})"}
         complete(steward, "dt_pin", "TMCP-DONE: #82 #83")
         assert len(added_findings(steward, state="proposed")) == 1
+
+
+# --- Owner Requirement First: independent review round 4 (codex-review-orf-4) --
+
+def test_orf_r4_covered_report_never_resolves_on_partial_evidence(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]},
+                 approvals=["owner:2026-12-23/lockout"])
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[90] = {**merged_pr(90, ["app/routes/login.js"]),
+                  "body": f"Covers {ac1}.\nAdded behavior: mandatory SMS (owner:2026-12-23/LOCKOUT)"}
+    gh.prs[91] = {**merged_pr(91, ["docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac2}.\nAdded behavior: mandatory SMS (owner:2026-12-23/lockout)"}
+    complete(steward, "dt_pin", "TMCP-DONE: #90 #91")
+    assert len(added_findings(steward, state="proposed")) == 1
+    gh.prs.pop(90)                                   # #90 now unreadable, #91 still says "covered"
+    for _ in range(10):
+        steward.store.update_intent(out["intent_id"], evaluated_at=None)
+        steward.evaluate(out["intent_id"])
+    assert len(added_findings(steward, state="proposed")) == 1
+
+
+def test_orf_r4_loose_list_items_are_all_read():
+    assert S.extract_added_behavior("Added behavior:\n- Mandatory PIN rotation\n\n- Mandatory phone confirmation\n"
+                                    "\nNext section") == ["Mandatory PIN rotation", "Mandatory phone confirmation"]
