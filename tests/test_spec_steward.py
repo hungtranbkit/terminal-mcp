@@ -3071,3 +3071,39 @@ def test_r34_an_import_rebinding_the_test_name_removes_it():
     assert not info(text, "test_export")["found"]
     cls = "class TestA:\n    def test_a(self):\n        assert 1\n\n\nfrom app import TestA\n"
     assert not info(cls, "test_a")["found"]
+
+
+# =============================================================================
+# Independent review round 35 (Codex) regressions
+# =============================================================================
+
+def test_r35_a_value_with_an_embedded_equals_is_redacted_whole():
+    assert "summer" not in S.redact("password summer=2026")
+
+
+def test_r35_an_inline_criterion_in_a_sub_heading_is_kept():
+    text = "## Acceptance criteria\n- Login works\n### Acceptance criteria: CSV available\n"
+    assert S.extract_criteria(text) == ["Login works", "CSV available"]
+
+
+def test_r35_class_pytestmark_set_after_the_class():
+    text = ('import pytest\n\n\nclass TestExport:\n    def test_a(self):\n        assert 1\n\n\n'
+            'TestExport.pytestmark = pytest.mark.skip(reason="offline")\n')
+    assert info(text, "test_a")["skipped"]
+
+
+def test_r35_match_subjects_are_rendered_once():
+    subject = "[" + ", ".join(str(i) for i in range(2000)) + "]"
+    cases = "".join(f"    case {i}:\n        pass\n" for i in range(2000))
+    text = f"import pytest\nmatch {subject}:\n{cases}\n\ndef test_a():\n    assert 1\n"
+    start = time.monotonic()
+    info(text, "test_a")
+    assert time.monotonic() - start < LINEAR_BUDGET_S / 2
+
+
+@pytest.mark.parametrize("status", ["**RETIRED**", "_Deprecated_", "`REMOVED`"])
+def test_r35_a_markdown_formatted_retirement_is_caught(zgh, status):
+    root, steward = zgh
+    head = candidate(root, f"retire-{status.strip('*_`').lower()}", {"docs/SPEC.md": ZGH_SPEC.replace(
+        "| ZGH-F004 Test2 same-group album forward | VERIFIED |", f"| ZGH-F004 Test2 same-group album forward | {status} |")})
+    assert "FEATURE_REMOVED_UNAPPROVED" in {f["kind"] for f in steward.check_release("acme/zgh", head)["findings"]}

@@ -316,8 +316,9 @@ def _credential(m: re.Match) -> str:
         words = words[:-1]                       # the separator word itself
     for at in words:
         part = parts[at]
-        if not (part.isalpha() and (part.islower() or part.isupper() or part[1:].islower())):
-            parts[at] = "<REDACTED>"             # password Hunter2 is ... / password Hunter2==
+        attached = at + 1 < len(parts) and parts[at + 1][:1] in (":", "=")   # summer=2026: one value
+        if attached or not (part.isalpha() and (part.islower() or part.isupper() or part[1:].islower())):
+            parts[at] = "<REDACTED>"             # password Hunter2 is ... / password Hunter2== / summer=2026
     separator = "".join(parts)
     word = separator.strip().lower().split()[-1:]
     bare = value.rstrip(".,;:")       # "Password must expire." -- the period is not the value
@@ -638,7 +639,10 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         if in_section and heading and section_level and len(heading.group(1)) > section_level:
             section_items = False        # a sub-heading (### Export): its intro prose is allowed again
             title = line.lstrip().lstrip("#").strip()
-            if _CRIT_WORDS.search(title) and len(title) >= 6:
+            inline = _CRIT_SECTION.match(line)
+            if inline and (inline.group(1) or "").strip():
+                items.append((inline.group(1), f"t:{doc}#{len(items)}"))   # "### Acceptance criteria: CSV available"
+            elif _CRIT_WORDS.search(title) and len(title) >= 6:
                 items.append((title, f"t:{doc}#{len(items)}"))   # "### Must preserve CSV headers"
             continue
         section = _CRIT_SECTION.match(line)
@@ -1086,8 +1090,9 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                     stack.extend(handler.body)
             if isinstance(stmt, ast.Match):
                 outer = guarded.get(id(stmt), "")
+                subject = guard_text(stmt)       # once per match, not per case (linear)
                 for case in stmt.cases:          # match sys.platform: case "win32": pytest.skip(...)
-                    text = (outer + " " + guard_text(stmt) + " " + guard_text(case)).strip()[:2000]
+                    text = (outer + " " + subject + " " + guard_text(case)).strip()[:2000]
                     for n in case.body:
                         guarded[id(n)] = text
                     stack.extend(case.body)
@@ -1297,6 +1302,7 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
         test_off: dict[str, int] = {}
         member_gone: dict[str, int] = {}
         member_off: dict[str, int] = {}
+        class_marks: dict[str, tuple[int, str]] = {}
         for position, stmt in enumerate(statements):
             if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 last_def[stmt.name] = position
@@ -1309,6 +1315,9 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                 elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
                         target.attr == "__test__" and is_false(getattr(stmt, "value", None)):
                     test_off[target.value.id] = position
+                elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
+                        target.attr == "pytestmark" and skip_named(getattr(stmt, "value", None)):
+                    class_marks[target.value.id] = (position, sig(stmt, stmt))   # TestA.pytestmark = skip
                 elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and \
                         target.attr == name:
                     member_gone[target.value.id] = position   # del TestA.test_a / TestA.test_a = None
@@ -1327,6 +1336,8 @@ def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
                     | marks_skip(node.body, bindings_of(node.body)) | param_skips(node.decorator_list)
                 if test_off.get(node.name, -1) > position:
                     extra.add(f"{node.name}.__test__ = False")
+                if class_marks.get(node.name, (-1, ""))[0] > position:
+                    extra.add(class_marks[node.name][1])
                 if member_off.get(node.name, -1) > position:
                     extra.add(f"{node.name}.{name}.__test__ = False")
                 if not collected(node):
@@ -1674,7 +1685,8 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
                                                           "inventory entry"})
         if fid in base_spec:
             row = head_spec.get(fid)
-            if row is None or row.status_text.upper().startswith(("DEPRECATED", "RETIRED", "REMOVED")):
+            status = re.sub(r"[*_`~\[\]()]+", "", row.status_text if row else "").strip().upper()
+            if row is None or status.startswith(("DEPRECATED", "RETIRED", "REMOVED", "DISABLED")):
                 flag("FEATURE_REMOVED_UNAPPROVED", "spec", {"base_status": base_spec[fid].status_text,
                                                             "head_status": row.status_text if row else None})
         for test in feature.get("tests") or []:
