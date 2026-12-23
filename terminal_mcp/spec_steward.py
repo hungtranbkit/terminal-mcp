@@ -129,7 +129,28 @@ _CREDENTIAL = re.compile(
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
-_SPACED_NUMBER = re.compile(r"(?<![\w])\+?\d(?:[ .-]?\d)++(?![\w])")
+# A maximal run (possessive, never fails, so finditer stays linear); glue to
+# neighbouring words is handled in `_spaced_number`.
+_SPACED_NUMBER = re.compile(r"\+?\d(?:[ .-]?\d)*+")
+_DIGITS = re.compile(r"\d+")
+
+
+def _is_word(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _spaced_number(m: re.Match) -> str:
+    run, start, end, text = m.group(0), m.start(), m.end(), m.string
+    groups = list(_DIGITS.finditer(run))
+    if start > 0 and _is_word(text[start - 1]):
+        groups = groups[1:]           # first group is glued to a preceding word
+    if end < len(text) and _is_word(text[end]):
+        groups = groups[:-1]          # last group is glued to a following word
+    if not groups or sum(len(g.group()) for g in groups) < 9:
+        return run
+    first = 0 if groups[0].start() == 1 and run.startswith("+") and not (start > 0 and _is_word(text[start - 1])) \
+        else groups[0].start()
+    return run[:first] + "<REDACTED_NUMBER>" + run[groups[-1].end():]
 
 
 def redact_obj(value: Any) -> Any:
@@ -150,7 +171,7 @@ _QUOTED_CREDENTIAL = re.compile(
     r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)""")
 
 
-_QUOTED_KEY = re.compile(r"""(["'])([^"'\n\\]{1,512}+)\1(\s*+[:=]\s*+)("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|[^\s,;}\]]++)""")
+_QUOTED_KEY = re.compile(r"""(["'])([^"'\n\\]++)\1(\s*+[:=]\s*+)("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|[^\s,;}\]]++)""")
 _KEY_CUE = re.compile(r"(?i)pass(?:word|wd|code)?|pwd|\bpin\b|_pin|pin_|otp|secret|token|api[_ -]?key|apikey|cookie|"
                       r"session[_ -]?id|authorization|credential|private[_ -]?key")
 
@@ -167,8 +188,7 @@ def redact(text: str | None) -> str:
     out = _QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\"", out)
     out = _CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2) or ' '}<REDACTED>", out)
     out = _EMAIL.sub("<REDACTED_EMAIL>", out)
-    out = _SPACED_NUMBER.sub(lambda m: "<REDACTED_NUMBER>" if sum(ch.isdigit() for ch in m.group(0)) >= 9
-                             else m.group(0), out)
+    out = _SPACED_NUMBER.sub(_spaced_number, out)
     return _LONG_DIGITS.sub("<REDACTED_NUMBER>", out)
 MAX_BEHAVIOR = 600
 MAX_PR_REFS = 5
@@ -344,7 +364,8 @@ _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|re
                          r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam|giữ|giu|đảm bảo|dam bao)\b")
 #: A heading that opens an acceptance list: every bullet under it is a criterion.
 _CRIT_SECTION = re.compile(r"(?i)^\s*(?:#+\s*|\*\*)?(?:acceptance(?:\s+criteria)?|AC|done when|definition of done|"
-                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)\b[^\n]{0,40}$")
+                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)\b\s*(?:\*\*)?\s*"
+                           r"(?:[:：]\s*(?:\*\*)?\s*(.*))?$")
 
 
 _WORD = re.compile(r"[\w]+", re.UNICODE)
@@ -373,39 +394,43 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
     """Acceptance criteria, deterministic: the declared list wins; else
     bullet lines and sentences that state an obligation. Redacted, clipped,
     distinct by normalised wording (reworded duplicates collapse)."""
-    items: list[str] = []
+    # (text, salt source): the salt keeps obligations apart that redaction
+    # would make identical ("token refresh" / "token revocation").
+    items: list[tuple[str, str]] = []
     if isinstance(declared, str):
         declared = [declared]
     if isinstance(declared, (list, tuple)):
-        items = [str(x) for x in declared if isinstance(x, (str, int, float)) and str(x).strip()]
-    # Obligations in the text are kept too (declared + bullets + prose): a
-    # request mixing formats never loses the part in the other format.
-    prose: list[str] = []
+        items = [(str(x), str(x)) for x in declared if isinstance(x, (str, int, float)) and str(x).strip()]
+    # Obligations in the text are kept too (declared + acceptance sections +
+    # bullets + prose): a request mixing formats never loses a part.
     in_section = False
     for line in (text or "").splitlines():
-        if _CRIT_SECTION.match(line):
+        section = _CRIT_SECTION.match(line)
+        if section:
             in_section = True
+            if (section.group(1) or "").strip():
+                items.append((section.group(1), section.group(1)))   # "Acceptance criteria: Must log."
             continue
         bullet = _CRIT_BULLET.match(line)
         if bullet:
             if in_section or _CRIT_WORDS.search(bullet.group(1)):
-                items.append(bullet.group(1))
+                items.append((bullet.group(1), bullet.group(1)))
             continue
-        if not line.strip() or line.lstrip().startswith("#"):
-            in_section = False
-        prose.append(line)
-    for sentence in re.split(r"(?<=[.!?;])\s+|\n", "\n".join(prose)):
-        if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 6:
-            items.append(sentence)
+        if not line.strip():
+            continue                     # a blank line never closes an acceptance section
+        in_section = False               # prose or another heading does
+        # Redact the whole line BEFORE splitting into sentences: a secret
+        # never gets separated from the key that marks it.
+        redacted = redact(line)
+        for k, sentence in enumerate(re.split(r"(?<=[.!?;])\s+", redacted)):
+            if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 6:
+                items.append((sentence, f"{line}#{k}" if redacted != line else sentence))
     out, seen = [], set()
-    for item in items:
+    for item, salt_source in items:
         raw = item.strip()
         clean = redact(raw)
-        if clean != raw:
-            # Redaction can make distinct obligations look equal ("token
-            # refresh" / "token revocation"): keep them apart with a salted
-            # digest of the original (the secret itself is never stored).
-            clean += f" [ac:{_salted(raw)}]"
+        if clean != raw or salt_source != item:      # only when redaction changed something
+            clean += f" [ac:{_salted(salt_source)}]"
         sha = criterion_sha(clean)
         if len(clean) > MAX_CRITERION_CHARS:      # clipped text carries the full text's hash: stays distinct
             clean = clean[:MAX_CRITERION_CHARS - 20] + f" …[ac:{sha[:12]}]"

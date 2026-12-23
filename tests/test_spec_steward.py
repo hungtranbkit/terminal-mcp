@@ -1878,3 +1878,43 @@ def test_r7_sweep_serves_the_oldest_unseen_row_first(world):
     connection.close()
     untraced = {f["task_ref"] for f in steward.store.findings(limit=1000) if f["kind"] == "UNTRACED_TASK"}
     assert older in untraced
+
+
+# =============================================================================
+# Independent review round 8 (Codex) regressions
+# =============================================================================
+
+def test_r8_quoted_keys_of_any_length_are_redacted():
+    assert "hunter22" not in S.redact('{"' + "a" * 513 + 'token":"hunter22"}')
+    start = time.monotonic()
+    S.redact('"' + "a" * 200_000 + '": 1')
+    assert time.monotonic() - start < 1
+
+
+@pytest.mark.parametrize("text", ["1 " * 50_000 + "1x", "1." * 50_000 + "a", "+1-" * 30_000 + "z"])
+def test_r8_spaced_number_redaction_is_linear(text):
+    start = time.monotonic()
+    S.redact(text)
+    assert time.monotonic() - start < 1.5
+
+
+@pytest.mark.parametrize("text,gone,kept", [
+    ("call 0903 123 456, ref 12345", "0903 123 456", "12345"),
+    ("tel +84 903 123 456.", "903 123 456", "tel"),
+    ("x0903 123 456 789", "123 456 789", "x0903"),
+    ("short 12 34 56", None, "12 34 56"),
+])
+def test_r8_spaced_number_semantics_are_kept(text, gone, kept):
+    out = S.redact(text)
+    assert (gone is None or gone not in out) and kept in out
+
+
+def test_r8_a_secret_is_never_split_from_its_key_by_sentence_splitting():
+    got = S.extract_criteria('Must use {"password":"hello. hunter22 must work"}')
+    assert got and all("hunter22" not in g for g in got)
+
+
+def test_r8_acceptance_sections_survive_blank_lines_and_inline_criteria():
+    assert S.extract_criteria("Acceptance criteria:\n\n- Export CSV") == ["Export CSV"]
+    assert S.extract_criteria("Acceptance criteria: Must log.") == ["Must log."]
+    assert S.extract_criteria("Acceptance of the gift is optional.\n- see notes") == []
