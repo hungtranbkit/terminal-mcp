@@ -3455,3 +3455,61 @@ def test_orf_offline_re_evaluation_never_clears_an_open_addition(world):
         steward.run_cycle()
     assert steward.store.intent_by_task("dt_pin")["evidence"]["evidence_unavailable"] is True
     assert len(added_findings(steward, state="proposed")) == 1       # unknown never resolves a finding
+
+
+# --- Owner Requirement First: independent review round 1 (codex-review-orf-1) --
+
+def test_orf_r1_executor_is_told_to_report_in_the_pr_description():
+    """A bare DONE marker carries no detail, so a report line printed before
+    it never reaches SpecGuard; the PR description does."""
+    from terminal_mcp import orchestration_policy as op
+    assert "In the PR description" in op.EXECUTOR_OWNER_REQUIREMENT_FIRST
+    assert "best effort" not in op.EXECUTOR_OWNER_REQUIREMENT_FIRST.lower()   # optional hint, no new format
+    assert len(op.SERVER_INSTRUCTIONS.split()) <= 1300                       # original budget kept
+
+
+def test_orf_r1_negated_citation_is_never_coverage(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]},
+                 approvals=["owner:2026-12-23/lockout"])
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[60] = {**merged_pr(60, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}.\n"
+                          "Added behavior: mandatory SMS confirmation (not authorized by owner:2026-12-23/lockout)\n"
+                          f"Added behavior: PIN expiry, not part of {ac1}"}
+    complete(steward, "dt_pin", "TMCP-DONE: #60")
+    assert len(added_findings(steward, state="proposed")) == 2
+
+
+def test_orf_r1_truncated_report_never_resolves_an_open_addition(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[61] = {**merged_pr(61, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}.\nAdded behavior: mandatory PIN rotation"}
+    complete(steward, "dt_pin", "TMCP-DONE: #61")
+    gh.prs[61]["body"] = (f"Covers {ac1} {ac2}.\nAdded behavior:\n"
+                          + "".join(f"- extra item {n}\n" for n in range(S.MAX_ADDED_ITEMS))
+                          + "- mandatory PIN rotation\n")
+    complete(steward, "dt_pin", "TMCP-DONE: #61 (updated)")
+    rotation = [f for f in added_findings(steward) if f["detail"]["added"] == "mandatory PIN rotation"]
+    assert [f["state"] for f in rotation] == ["proposed"]
+
+
+def test_orf_r1_blank_line_and_numbered_lists_are_read():
+    assert S.extract_added_behavior("Added behavior:\n\n1. Mandatory PIN rotation\n2) Phone confirmation\n\n"
+                                    "- not part of the list") == ["Mandatory PIN rotation", "Phone confirmation"]
+    assert S.extract_added_behavior("Added behavior:\n\nSome later paragraph\n- a bullet elsewhere") == []
+
+
+def test_orf_r1_cosmetic_edit_keeps_the_same_finding(world):
+    steward, gh = world["steward"], world["gh"]
+    out = intake(steward, key="pin", text=PIN_REQUEST, impact={"module": ["routes"]})
+    ac1, ac2 = (c["criterion_id"] for c in steward.store.criteria_of(out["intent_id"]))
+    gh.prs[62] = {**merged_pr(62, ["app/routes/login.js", "docs/REQUIREMENTS.md"]),
+                  "body": f"Covers {ac1} {ac2}.\nAdded behavior: Mandatory PIN rotation"}
+    complete(steward, "dt_pin", "TMCP-DONE: #62")
+    gh.prs[62]["body"] = f"Covers {ac1} {ac2}.\nAdded behavior:  mandatory  PIN rotation."
+    result = complete(steward, "dt_pin", "TMCP-DONE: #62 (typo fixed)")
+    assert len(added_findings(steward)) == 1 and added_findings(steward)[0]["state"] == "proposed"
+    assert not any(k.startswith("UNAPPROVED_ADDED_BEHAVIOR") for k in result.get("new_findings") or [])

@@ -23,7 +23,7 @@ Design commitments:
   so the doc cannot disagree with what a client actually receives. The doc
   adds rationale around it; it never paraphrases it.
 * **Concise on purpose.** These instructions occupy client context on every
-  connection. The budget is roughly 500-1400 words -- enough to state the
+  connection. The budget is roughly 500-1300 words -- enough to state the
   workflow and its invariants, not enough to become a manual. The manual is
   `docs/CHATGPT_ORCHESTRATION_POLICY.md`, which the instructions point at.
 * **Tool descriptions stay short.** The policy lives at server level exactly
@@ -107,9 +107,8 @@ AUTONOMY_FIRST_POLICY = (
 )
 
 OWNER_REQUIREMENT_FIRST = (
-    "OWNER REQUIREMENT FIRST. The owner's explicit decisions and amendments, verbatim, are the requirement: pass them on unchanged, never re-ask a settled point or infer an approval. "
-    "Ask for the smallest change that meets them; add no user-visible behavior, restriction, mandatory step or confirmation the owner did not request, and report a real risk with evidence instead. "
-    "Existing security, safety, governance and data protections stay unless the owner removes them."
+    "OWNER REQUIREMENT FIRST. Owner decisions and amendments, verbatim, are the requirement. Never re-ask settled points or infer approvals; "
+    "ask for the smallest change; add no unrequested user-visible behavior, restriction/confirmation (report risks with evidence); keep existing security/data protections."
 )
 
 #: The executor form, appended to every supervised task's contract
@@ -119,8 +118,8 @@ EXECUTOR_OWNER_REQUIREMENT_FIRST = (
     "Owner requirement first: the owner's explicit words and amendments are the requirement. Make the "
     "smallest change that meets them, keep existing security, safety and data protections, and add no "
     "user-visible behavior, restriction or confirmation the owner did not ask for (report a real risk "
-    "with evidence instead). In the final report or PR description name any requirement not met and, "
-    "on a line starting 'Added behavior:', anything user-visible added beyond the request."
+    "with evidence instead). In the PR description, name any requirement not met and anything "
+    "user-visible added beyond the request (SpecGuard reads lines starting 'Added behavior:')."
 )
 
 PARALLELISM = (
@@ -145,8 +144,8 @@ FAILURE_RECOVERY = (
 
 EFFICIENCY = (
     "EFFICIENCY. Prefer compact/batch inspection when inspection is actually needed, and avoid repeated status/tail polling. A normal coding dispatch is create_session once, then one supervise (or direct send/send_wait) to that session. "
-    "Do not call start/enqueue/route_start as a shortcut. Do not keep completed sessions, worktrees or obsolete branches around. Reuse a still-valid active session for the same task; create a new one for a new task when resources allow. "
-    "Terminal MCP stays the single control plane; auxiliary coding/review tools do not become a second dispatcher. "
+    "Reuse a still-valid active session for the same task; create a new one for a new task when resources allow. "
+    ""
     "TASK LABEL: when assigning or changing a session's task, pass BOTH title=\"<short summary>\" and metadata.task_summary=\"<same summary>\" on send/send_wait/supervise/create_session; this duplicate is intentional cached-client compatibility. Omit both for continuations (y, continue, approvals, small follow-ups)."
 )
 
@@ -237,7 +236,7 @@ Two consequences worth stating plainly:
   received at connect time; it picks up a changed policy when the connector
   reconnects (or in a new chat), not the moment the server restarts.
 * **It costs client context on every connection**, which is why the text is
-  deliberately held to roughly 500-1400 words. Detail belongs in this
+  deliberately held to roughly 500-1300 words. Detail belongs in this
   document, in `docs/CHATGPT_USAGE.md` (operational how-to) and in
   `docs/ORCHESTRATION_ARCHITECTURE.md` (what the runtime itself decides).
 

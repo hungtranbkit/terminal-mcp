@@ -771,19 +771,23 @@ def _merge_acceptance(*values: Any, _depth: int = 0) -> list[str] | None:
 
 
 # Owner Requirement First: an executor names user-visible behavior it added
-# beyond the request on an "Added behavior:" line (same line, or bullets
-# right below). Line-anchored so a sentence that merely mentions the label
-# is not a report.
+# beyond the request on an "Added behavior:" line (same line, or a list right
+# below). Line-anchored so a sentence that merely mentions the label is not a
+# report. Best effort: unlabelled prose is not read.
 _ADDED_BEHAVIOR = re.compile(
     r"^[ \t>]*(?:[-*+•][ \t]+)?(?:\*\*|__)?(?:added(?:[ \t]+user-visible)?[ \t]+behaviou?rs?"
     r"|hành[ \t]+vi[ \t]+(?:được[ \t]+)?thêm)(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*(.*)$", re.IGNORECASE)
 _ADDED_NONE = re.compile(r"^(?:none|n/?a|nothing|no|không(?:[ \t]+có)?|-|—)[ \t.]*$", re.IGNORECASE)
-_LIST_ITEM = re.compile(r"^[ \t>]*[-*+•][ \t]+(.+)$")
+_LIST_ITEM = re.compile(r"^[ \t>]*(?:[-*+•]|\d{1,3}[.)])[ \t]+(.+)$")
+# A citation inside a negation ("not approved by owner:x") is never coverage.
+_NEGATED = re.compile(r"(?i)\b(?:not|never|without|no|unapproved|unauthori[sz]ed|denied|rejected|"
+                      r"chưa|không)\b")
 MAX_ADDED_ITEMS = 20
 
 
-def extract_added_behavior(text: str | None) -> list[str]:
-    """Items an executor reported as added beyond the request; "none" is none."""
+def added_behavior_items(text: str | None) -> tuple[list[str], bool]:
+    """(items, truncated): items an executor reported as added beyond the
+    request ("none" is none); truncated when more than MAX_ADDED_ITEMS."""
     items: list[str] = []
     lines = (text or "").splitlines()
     for i, line in enumerate(lines):
@@ -792,13 +796,27 @@ def extract_added_behavior(text: str | None) -> list[str]:
             continue
         found = [match.group(1).strip()] if match.group(1).strip() else []
         if not found:
+            started = False
             for nxt in lines[i + 1:]:
                 bullet = _LIST_ITEM.match(nxt)
-                if not bullet:
-                    break
-                found.append(bullet.group(1).strip())
+                if bullet:
+                    started = True
+                    found.append(bullet.group(1).strip())
+                elif nxt.strip() or started:
+                    break                  # blank lines only before the first item
         items += [x for x in found if not _ADDED_NONE.match(x)]
-    return list(dict.fromkeys(items))[:MAX_ADDED_ITEMS]
+    items = list(dict.fromkeys(items))
+    return items[:MAX_ADDED_ITEMS], len(items) > MAX_ADDED_ITEMS
+
+
+def extract_added_behavior(text: str | None) -> list[str]:
+    return added_behavior_items(text)[0]
+
+
+def _added_key(item: str) -> str:
+    """Stable across cosmetic edits (case, spacing, final punctuation)."""
+    norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", item)).strip().rstrip(".;,!").casefold()
+    return hashlib.sha256(norm.encode()).hexdigest()[:12]
 
 
 def extract_pr_refs(text: str | None, default_repo: str | None) -> list[tuple[str, int]]:
@@ -2952,13 +2970,14 @@ class SpecSteward:
         does not withhold the feature."""
         crits = self.store.criteria_of(intent["intent_id"])
         still: set[str] = set()
-        for item in extract_added_behavior(corpus):
-            key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:" + \
-                hashlib.sha256(item.encode()).hexdigest()[:12]
-            covered = any(re.search(re.escape(c["criterion_id"]) + r"(?![0-9])", item)
-                          or re.search(r"\bac:" + c["sha"][:8] + r"(?![0-9a-f])", item) for c in crits) \
+        items, truncated = added_behavior_items(corpus)
+        for item in items:
+            key = f"UNAPPROVED_ADDED_BEHAVIOR:{intent['intent_id']}:{_added_key(item)}"
+            cited = any(re.search(re.escape(c["criterion_id"]) + r"(?![0-9])", item)
+                        or re.search(r"\bac:" + c["sha"][:8] + r"(?![0-9a-f])", item) for c in crits) \
                 or any(ref and re.search(r"(?<![\w.:/#-])" + re.escape(ref) + r"(?![\w:/-]|\.[\w.:/-])", item)
                        for ref in intent["approvals"])
+            covered = cited and not _NEGATED.search(item)
             if covered:
                 self.store.resolve_finding(key, now)
                 continue
@@ -2973,7 +2992,7 @@ class SpecSteward:
                                    "or approval ref; the owner decides, nothing is blocked"},
                     now=now):
                 new.append(key)
-        if complete:
+        if complete and not truncated:
             # Re-evaluation on full evidence (e.g. after an owner amendment):
             # an addition no longer reported uncovered is resolved. Partial
             # (offline) evidence never clears anything.
