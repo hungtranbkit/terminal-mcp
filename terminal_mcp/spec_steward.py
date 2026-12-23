@@ -171,7 +171,8 @@ _QUOTED_CREDENTIAL = re.compile(
     r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)""")
 
 
-_QUOTED_KEY = re.compile(r"""(["'])([^"'\n\\]++)\1(\s*+[:=]\s*+)("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|[^\s,;}\]]++)""")
+_QUOTED_KEY = re.compile(r"""(["'])([^"'\n\\]++)\1(\s*+[:=]\s*+)("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|"""
+                         r"""[^\s,;{}\[\]"']++)""")
 _KEY_CUE = re.compile(r"(?i)pass(?:word|wd|code)?|pwd|\bpin\b|_pin|pin_|otp|secret|token|api[_ -]?key|apikey|cookie|"
                       r"session[_ -]?id|authorization|credential|private[_ -]?key")
 
@@ -350,22 +351,22 @@ def classify_pair(new: dict[str, Any], old: dict[str, Any]) -> str | None:
 
 
 def extract_feature_ids(*texts: str | None) -> list[str]:
-    found: list[str] = []
+    found: dict[str, None] = {}          # ordered set: linear
     for text in texts:
         for fid in FEATURE_ID.findall(text or ""):
-            if fid not in found:
-                found.append(fid)
-    return found
+            found.setdefault(fid, None)
+    return list(found)
 
 
-_CRIT_BULLET = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)]|AC\d*[:.)-])\s+(.{3,})$")
+_CRIT_BULLET = re.compile(r"^\s*+(?:[-*•]|\d{1,4}[.)]|AC\d*[:.)-])\s++(\S.*)$")
+_EMPTY_BULLET = re.compile(r"^\s*+(?:[-*•]|\d{1,4}[.)])\s*+$")
 _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|required?|ensure|preserve|keep|"
                          r"retain|do not|don't|support|"
                          r"phải|không được|khong duoc|bắt buộc|bat buoc|luôn|luon|cấm|cam|giữ|giu|đảm bảo|dam bao)\b")
 #: A heading that opens an acceptance list: every bullet under it is a criterion.
 _CRIT_SECTION = re.compile(r"(?i)^\s*(?:#+\s*|\*\*)?(?:acceptance(?:\s+criteria)?|AC|done when|definition of done|"
-                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)\b\s*(?:\*\*)?\s*"
-                           r"(?:[:：]\s*(?:\*\*)?\s*(.*))?$")
+                           r"tiêu chí(?:\s+nghiệm thu)?|tieu chi|nghiệm thu|nghiem thu)\b\s*+(?:\*\*)?+\s*+"
+                           r"(?:[:：]\s*+(?:\*\*)?+\s*+(.*))?$")
 
 
 _WORD = re.compile(r"[\w]+", re.UNICODE)
@@ -394,43 +395,46 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
     """Acceptance criteria, deterministic: the declared list wins; else
     bullet lines and sentences that state an obligation. Redacted, clipped,
     distinct by normalised wording (reworded duplicates collapse)."""
-    # (text, salt source): the salt keeps obligations apart that redaction
-    # would make identical ("token refresh" / "token revocation").
+    # Redact the WHOLE text first: a secret never gets separated from the
+    # key that marks it by line or sentence splitting (multi-line JSON too).
+    raw_text = text or ""
+    redacted_text = redact(raw_text)
+    doc = hashlib.sha256(raw_text.encode()).hexdigest()[:16]
+    # (text, position key): a criterion that redaction changed gets a salted
+    # digest of its position in its request, so obligations that redaction
+    # would make identical ("token refresh" / "token revocation") stay apart.
     items: list[tuple[str, str]] = []
     if isinstance(declared, str):
         declared = [declared]
     if isinstance(declared, (list, tuple)):
-        items = [(str(x), str(x)) for x in declared if isinstance(x, (str, int, float)) and str(x).strip()]
+        items = [(str(x), "d:" + str(x)) for x in declared if isinstance(x, (str, int, float)) and str(x).strip()]
     # Obligations in the text are kept too (declared + acceptance sections +
     # bullets + prose): a request mixing formats never loses a part.
     in_section = False
-    for line in (text or "").splitlines():
+    for line in redacted_text.splitlines():
         section = _CRIT_SECTION.match(line)
         if section:
             in_section = True
             if (section.group(1) or "").strip():
-                items.append((section.group(1), section.group(1)))   # "Acceptance criteria: Must log."
+                items.append((section.group(1), f"t:{doc}#{len(items)}"))   # "Acceptance criteria: Must log."
             continue
         bullet = _CRIT_BULLET.match(line)
         if bullet:
             if in_section or _CRIT_WORDS.search(bullet.group(1)):
-                items.append((bullet.group(1), bullet.group(1)))
+                items.append((bullet.group(1), f"t:{doc}#{len(items)}"))
             continue
-        if not line.strip():
-            continue                     # a blank line never closes an acceptance section
+        if not line.strip() or _EMPTY_BULLET.match(line):
+            continue                     # never closes an acceptance section
         in_section = False               # prose or another heading does
-        # Redact the whole line BEFORE splitting into sentences: a secret
-        # never gets separated from the key that marks it.
-        redacted = redact(line)
-        for k, sentence in enumerate(re.split(r"(?<=[.!?;])\s+", redacted)):
+        for sentence in re.split(r"(?<=[.!?;])\s++", line):
             if _CRIT_WORDS.search(sentence) and len(sentence.strip()) >= 6:
-                items.append((sentence, f"{line}#{k}" if redacted != line else sentence))
+                items.append((sentence, f"t:{doc}#{len(items)}"))
     out, seen = [], set()
-    for item, salt_source in items:
+    for item, position in items:
         raw = item.strip()
         clean = redact(raw)
-        if clean != raw or salt_source != item:      # only when redaction changed something
-            clean += f" [ac:{_salted(salt_source)}]"
+        if clean != raw or "<REDACTED" in clean:      # redaction touched it
+            clean += f" [ac:{_salted(position if position.startswith('t:') else raw)}]"
         sha = criterion_sha(clean)
         if len(clean) > MAX_CRITERION_CHARS:      # clipped text carries the full text's hash: stays distinct
             clean = clean[:MAX_CRITERION_CHARS - 20] + f" …[ac:{sha[:12]}]"
@@ -1540,9 +1544,7 @@ class SpecSteward:
         if not retire:
             # A retirement covers ONLY the features it declares: an ID merely
             # mentioned in its prose ("keep ABC-F002") is never retired.
-            for fid in extract_feature_ids(title, text):
-                if fid not in feature_ids:
-                    feature_ids.append(fid)
+            feature_ids = list(dict.fromkeys(feature_ids + extract_feature_ids(title, text)))
         feature_ids = feature_ids[:20]
         behavior = str(trace.get("intended_behavior") or title or (text or "")[:MAX_BEHAVIOR])
         behavior = redact(behavior)[:MAX_BEHAVIOR]

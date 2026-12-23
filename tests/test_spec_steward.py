@@ -1918,3 +1918,37 @@ def test_r8_acceptance_sections_survive_blank_lines_and_inline_criteria():
     assert S.extract_criteria("Acceptance criteria:\n\n- Export CSV") == ["Export CSV"]
     assert S.extract_criteria("Acceptance criteria: Must log.") == ["Must log."]
     assert S.extract_criteria("Acceptance of the gift is optional.\n- see notes") == []
+
+
+# =============================================================================
+# Independent review round 9 (Codex) regressions
+# =============================================================================
+
+def test_r9_nested_json_credentials_are_redacted():
+    assert "hunter22" not in S.redact('{"auth":{"' + "a" * 513 + 'token":"hunter22"}}')
+    assert "hunter22" not in S.redact('{"auth": {"password": "hunter22"}, "list": [{"pin": "hunter22"}]}')
+
+
+def test_r9_multiline_json_secrets_never_reach_criteria():
+    got = S.extract_criteria('Must use {"password":\n"hunter22 must work"}')
+    assert got and all("hunter22" not in g for g in got)
+
+
+@pytest.mark.parametrize("text", ["AC" + " " * 60_000 + "x", "password=x. " + "Must log. " * 20_000,
+                                  " ".join(f"ZGH-F{n:04d}" for n in range(9000))])
+def test_r9_criteria_and_feature_extraction_are_linear(text):
+    start = time.monotonic()
+    S.extract_criteria(text, limit=10**9)
+    S.extract_feature_ids(text)
+    assert time.monotonic() - start < 3
+
+
+def test_r9_short_and_long_numbered_acceptance_bullets_are_kept():
+    assert S.extract_criteria("Acceptance criteria:\n- OK\n- Export CSV") == ["OK", "Export CSV"]
+    assert S.extract_criteria("Acceptance criteria:\n100. Export CSV\n-\n101. Import CSV") == ["Export CSV",
+                                                                                              "Import CSV"]
+
+
+def test_r9_redacted_distinct_criteria_still_stay_apart():
+    got = S.extract_criteria("- must support token refresh\n- must support token revocation")
+    assert len(got) == 2
