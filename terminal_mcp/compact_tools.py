@@ -1681,8 +1681,11 @@ class CompactTerminalTools:
             return
         merged = {**(metadata if isinstance(metadata, dict) else {})}
         if isinstance(trace, dict):
-            merged["trace"] = {**(merged.get("trace") if isinstance(merged.get("trace"), dict) else {}),
-                               **trace}
+            base = merged.get("trace") if isinstance(merged.get("trace"), dict) else {}
+            merged["trace"] = {**base, **trace}
+            if base.get("acceptance") and trace.get("acceptance"):
+                # Both sides' criteria are kept (never one list replacing the other).
+                merged["trace"]["acceptance"] = [base["acceptance"], trace["acceptance"]]
         caller = merged.get("trace", {}).get("source") if isinstance(merged.get("trace"), dict) else None
         try:
             result["steward"] = self.spec_steward.on_intake(

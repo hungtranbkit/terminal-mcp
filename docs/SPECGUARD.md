@@ -215,8 +215,16 @@ stays pending for the next sweep. Fallback (timer, `SpecStewardLoop`):
   audit (stale open intents, unreadable specs);
 - a per-run store lease (no re-entry, renewed per batch; every cursor
   write checks ownership) prevents two passes overlapping or a stale pass
-  overwriting progress; the scan never advances past a row whose intake or
-  settlement failed; failures back off 60 s →
+  overwriting progress; the scan does not advance past a row whose intake
+  or settlement failed, up to 3 attempts. After that the row is reported as
+  `INTAKE_FAILED`, routed to its owner and skipped, so one malformed row
+  cannot block later delegations;
+- rows whose `updated_at` was stamped before their commit (and so landed
+  behind the cursor) are re-read from a 10-minute look-back window each
+  cycle. The daily audit also traces every row of the last 7 days that
+  SpecGuard has not yet seen at its current version (a `seen` ledger), so
+  heavy inflow can never hide an old row. Processing is idempotent.
+  Failures back off 60 s →
   doubling → capped at the interval; health = last OK run, lag, recent
   errors, cursors, counts.
 
@@ -294,6 +302,17 @@ accept-release --repo owner/name --ref R --by WHO` and `check-candidate
   guessed.
 - Markers and test names are only as good as the inventory the feature
   owner writes. Uninventoried features show as UNCOVERED_FEATURES.
+- Redaction covers the known shapes: key=value, quoted JSON keys
+  (`password`, `client_secret`, `*token*`, `pin` …), emails, phone-like
+  numbers and long digit runs. Free-form customer names cannot be detected.
+  `PIN screen` is over-redacted, which is accepted. Caller-supplied labels
+  (`source`, `change_kind`) are stored only if they are plain labels;
+  otherwise only their hash is kept.
+- When redaction would make two criteria identical, each keeps a salted
+  digest of its original text, so both survive. The secret itself is never
+  stored.
+- More than 5000 criteria in one request is refused loudly. Criteria are
+  never cut silently.
 
 ## 8. Rollout
 

@@ -1692,3 +1692,64 @@ def test_r4_a_real_takeover_stops_the_slow_run(world):
     worker.join(10)
     assert result["a"]["status"] in ("lease_lost", "ok")
     assert steward.store.cursor("scan:direct") == cursor_b   # A never moved B's progress back
+
+
+# =============================================================================
+# Independent review round 5 (Codex) regressions
+# =============================================================================
+
+def test_r5_more_credential_spellings_are_redacted():
+    for text, needle in (('{"client_secret":"hunter22"}', "hunter22"), ('{"password":"abc\\"hunter22"}', "hunter22"),
+                         ('{"db_password": "pw9x"}', "pw9x"), ("github_token=ghx1234", "ghx1234")):
+        assert needle not in S.redact(text), text
+
+
+def test_r5_both_trace_acceptance_lists_reach_specguard(world):
+    from tests.test_issue118_durable_start import build
+    tools, controller, _ = build(world["tmp"] / "ingress-acc")
+    controller.statuses["codex"] = [{"state": "IDLE", "agent_type": "codex", "exists": True, "node_id": "macbook"}]
+    controller.tails["codex"] = "› "
+    controller.send_result = {"delivery_state": "SUBMIT_CONFIRMED", "enter_sent": True,
+                              "agent_type": "codex", "enter_count": 1, "submission_id": "sub-1"}
+    tools.spec_steward = world["steward"]
+    out = tools.turn(action="supervise", target="codex", text="Fix WGT-F003", idempotency_key="acc1",
+                     metadata={"trace": {"acceptance": ["Preserve albums"]}},
+                     args={"trace": {"repo": REPO, "acceptance": ["Preserve favorites"]}})
+    texts = sorted(c["text"] for c in world["steward"].store.criteria_of(out["steward"]["intent_id"]))
+    assert texts == ["Preserve albums", "Preserve favorites"]
+
+
+def test_r5_indented_tables_parse():
+    got = S.parse_feature_matrix("  | WGT-F001 Picker | VERIFIED |\n", "WGT-F")
+    assert got["WGT-F001"].status_text == "VERIFIED"
+
+
+def test_r5_sweep_keeps_cycling_under_heavy_inflow(world):
+    steward = world["steward"]
+    steward.config.daily_batch_limit = 5
+    base = time.time() - 14 * 3600
+    seeds = [add_direct(world, f"seed{n}", f"seed {n}") for n in range(12)]
+    connection = sqlite3.connect(world["direct"].path)
+    for n, ref in enumerate(seeds):
+        connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?", (base + n * 3600, ref))
+    connection.commit()
+    steward.run_cycle()
+    steward.run_cycle(kind="daily")
+    late = add_direct(world, "late", "late thing")        # committed far behind every cursor
+    connection.execute("UPDATE direct_tasks SET updated_at = ? WHERE task_id = ?", (base + 2 * 3600 + 1, late))
+    connection.commit()
+    connection.close()
+    for day in range(3):                      # every day more new rows than one sweep batch
+        for n in range(12):
+            add_direct(world, f"d{day}-{n}", f"new {day} {n}")
+        steward.run_cycle()
+        steward.run_cycle(kind="daily")
+    untraced = {f["task_ref"] for f in steward.store.findings(limit=5000) if f["kind"] == "UNTRACED_TASK"}
+    assert late in untraced
+
+
+def test_r5_redaction_stays_linear_on_long_words():
+    import time
+    start = time.monotonic()
+    S.redact("a" * 200_000 + " passwordish" + "b" * 100_000)
+    assert time.monotonic() - start < 2

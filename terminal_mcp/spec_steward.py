@@ -144,8 +144,9 @@ def redact_obj(value: Any) -> Any:
 
 # JSON / quoted form: "password": "x", 'pin': 1234, token="x"
 _QUOTED_CREDENTIAL = re.compile(
-    r"""(?i)(["']?)(pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|cookie|session[_ -]?id|"""
-    r"""access[_ -]?token|refresh[_ -]?token|authorization)\1(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)""")
+    r"""(?i)(["']?)(\b[\w.-]{0,24}?(?:pass(?:word|wd|code)?|pwd|pin|otp|secret|token|api[_ -]?key|apikey|"""
+    r"""cookie|session[_ -]?id|authorization|credential|private[_ -]?key)[\w.-]{0,24})\1(\s*[:=]\s*)"""
+    r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)""")
 
 
 def redact(text: str | None) -> str:
@@ -194,7 +195,7 @@ def parse_feature_matrix(text: str, prefix: str) -> dict[str, Feature]:
     `<prefix>NNN`. The row's last cell is its status, as written."""
     features: dict[str, Feature] = {}
     # Outer pipes are optional in markdown tables; an inner pipe is required.
-    pattern = re.compile(r"^\|?\s*(" + re.escape(prefix) + r"\d{3,4})\b\s*(.*?)\s*\|(.*?)\|?\s*$")
+    pattern = re.compile(r"^\s*\|?\s*(" + re.escape(prefix) + r"\d{3,4})\b\s*(.*?)\s*\|(.*?)\|?\s*$")
     for line in text.splitlines():
         match = pattern.match(line)
         if not match:
@@ -420,7 +421,11 @@ def _merge_acceptance(*values: Any) -> list[str] | None:
         if isinstance(value, str) and value.strip():
             out.append(value)
         elif isinstance(value, (list, tuple)):
-            out += [str(v) for v in value if isinstance(v, (str, int, float)) and str(v).strip()]
+            for item in value:
+                if isinstance(item, (list, tuple, str)):
+                    out += _merge_acceptance(item) or []      # nested lists from merged traces
+                elif isinstance(item, (int, float)):
+                    out.append(str(item))
     return out or None
 
 
@@ -883,6 +888,13 @@ CREATE TABLE IF NOT EXISTS cursors (
     position TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+-- Task rows already traced at a given version (the daily sweep's ledger).
+CREATE TABLE IF NOT EXISTS seen (
+    source TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    row_updated_at REAL NOT NULL,
+    PRIMARY KEY (source, ref)
+);
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -1260,6 +1272,23 @@ class StewardStore:
         return [{**dict(r), "detail": json.loads(r["detail"])} for r in rows]
 
     # -- cursors, runs, lease -------------------------------------------------
+    def mark_seen(self, source: str, ref: str, row_updated_at: float) -> None:
+        with self._tx() as c:
+            c.execute("INSERT INTO seen (source, ref, row_updated_at) VALUES (?, ?, ?) ON CONFLICT(source, ref) "
+                      "DO UPDATE SET row_updated_at = MAX(row_updated_at, excluded.row_updated_at)",
+                      (source, ref, row_updated_at))
+
+    def unseen(self, source: str, rows: list[tuple[str, float]]) -> set[str]:
+        """Refs among `rows` (ref, updated_at) not yet traced at that version."""
+        out: set[str] = set()
+        with self._tx(write=False) as c:
+            for ref, updated in rows:
+                row = c.execute("SELECT row_updated_at FROM seen WHERE source = ? AND ref = ?",
+                                (source, ref)).fetchone()
+                if row is None or float(row["row_updated_at"]) < updated:
+                    out.add(ref)
+        return out
+
     def cursor(self, name: str) -> dict[str, Any]:
         with self._tx(write=False) as c:
             row = c.execute("SELECT position FROM cursors WHERE name = ?", (name,)).fetchone()
@@ -1889,6 +1918,7 @@ class SpecSteward:
 
     ROW_FAILURE_BUDGET = 3
     LOOKBACK_SECONDS = 600.0
+    SWEEP_DAYS = 7
 
     def _process_row(self, source: str, item: dict[str, Any], id_col: str,
                      lease_holder: str | None) -> tuple[bool, int]:
@@ -1939,6 +1969,7 @@ class SpecSteward:
                 if (result or {}).get("failed"):
                     return False, found     # not recorded
                 found += len((result or {}).get("new_findings") or [])
+        self.store.mark_seen(source, ref, float(item.get("updated_at") or 0))
         return True, found
 
     def _lookback(self, source: str, db: Path, table: str, id_col: str, after_ts: float, budget_end: float,
@@ -1979,40 +2010,48 @@ class SpecSteward:
             found += got
         return found
 
+    SWEEP_MAX_ROWS = 20000
+
     def _sweep(self, source: str, db: Path | None, budget_end: float, limit: int, holder: str | None) -> int:
-        """Daily: a paginated pass over EVERY row (rotating cursor), so a row
-        committed behind the scan cursor outside the look-back window is
-        still traced within days, never lost."""
+        """Daily backstop: every row of the last SWEEP_DAYS behind the scan
+        cursor that SpecGuard never traced at its current version (a writer
+        stamped `updated_at` before its commit and the scan had moved on) is
+        traced now. Only unseen rows cost work, so heavy inflow never stops
+        it reaching an old row."""
         if db is None or not db.exists():
             return 0
         table, id_col = ("direct_tasks", "task_id") if source == "direct" else ("muse_tasks", "id")
-        position = self.store.cursor(f"sweep:{source}")
-        after_ts, after_id = float(position.get("ts", 0.0)), str(position.get("id", ""))
+        scan_ts = float(self.store.cursor(f"scan:{source}").get("ts", 0.0))
+        if not scan_ts:
+            return 0
+        floor = scan_ts - self.SWEEP_DAYS * 86400
         connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-        connection.row_factory = sqlite3.Row
         try:
-            rows = connection.execute(f"SELECT * FROM {table} WHERE updated_at > ? OR (updated_at = ? AND "
-                                      f"{id_col} > ?) ORDER BY updated_at, {id_col} LIMIT ?",
-                                      (after_ts, after_ts, after_id, limit)).fetchall()
+            keys = connection.execute(f"SELECT {id_col}, updated_at FROM {table} WHERE updated_at > ? AND "
+                                      f"updated_at <= ? ORDER BY updated_at DESC LIMIT ?",
+                                      (floor, scan_ts, self.SWEEP_MAX_ROWS)).fetchall()
         finally:
             connection.close()
-        if not rows and position:
-            self.store.set_cursor(f"sweep:{source}", {}, lease=("reconcile", holder) if holder else None,
-                                  now=self.clock())
+        missing = self.store.unseen(source, [(ref, float(ts or 0)) for ref, ts in keys])
         found = 0
-        for row in rows:
+        for ref in [ref for ref, _ in keys if ref in missing][:limit]:
             if self.clock() > budget_end:
                 break
-            item = dict(row)
+            connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            connection.row_factory = sqlite3.Row
             try:
-                ok, got = self._process_row(source, item, id_col, holder)
+                row = connection.execute(f"SELECT * FROM {table} WHERE {id_col} = ?", (ref,)).fetchone()
+            finally:
+                connection.close()
+            if row is None:
+                continue
+            try:
+                _, got = self._process_row(source, dict(row), id_col, holder)
             except _LeaseLost:
                 raise
-            except Exception:  # noqa: BLE001
-                ok, got = True, 0          # the main pass owns failure accounting
+            except Exception:  # noqa: BLE001 -- the main pass owns failure accounting
+                got = 0
             found += got
-            self.store.set_cursor(f"sweep:{source}", {"ts": float(item["updated_at"] or 0), "id": item[id_col]},
-                                  lease=("reconcile", holder) if holder else None, now=self.clock())
         return found
 
     LEASE_MIN_TTL = 600.0
