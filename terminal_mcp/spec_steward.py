@@ -91,7 +91,7 @@ UNKNOWN = "unknown"
 #: withheld until the evidence proves it or the feature is explicitly retired.
 REGRESSION_KINDS = frozenset({"BEHAVIOR_REMOVED", "BEHAVIOR_DISABLED", "TEST_REMOVED", "TEST_SKIPPED",
                               "TEST_WEAKENED", "MISSING_QA_EVIDENCE", "FEATURE_REMOVED_UNAPPROVED",
-                              "INVENTORY_ENTRY_REMOVED", "CRITERION_UNCOVERED"})
+                              "INVENTORY_ENTRY_REMOVED", "CRITERION_UNCOVERED", "INVENTORY_ITEM_UNRESOLVED"})
 ASK_KINDS = REGRESSION_KINDS | frozenset({"ORPHAN_REQUEST", "CHANGE_CLASS_MISMATCH", "INTAKE_FAILED",
                        "MISSED_SPEC_UPDATE", "SCOPE_DRIFT", "DUPLICATE_WRITER", "MISSING_FEATURE_LINK",
                        "CI_FAILED", "FALSE_DONE_RISK", "EVIDENCE_MISSING", "STATUS_AHEAD_OF_EVIDENCE"})
@@ -105,7 +105,7 @@ SEVERITY = {"CONFLICTING_SPEC": "high", "FALSE_DONE_RISK": "high", "DUPLICATE_WR
             "BEHAVIOR_REMOVED": "high", "BEHAVIOR_DISABLED": "high", "TEST_REMOVED": "high",
             "TEST_SKIPPED": "high", "TEST_WEAKENED": "medium", "MISSING_QA_EVIDENCE": "medium",
             "FEATURE_REMOVED_UNAPPROVED": "high", "INVENTORY_ENTRY_REMOVED": "high",
-            "CRITERION_UNCOVERED": "high", "ORPHAN_REQUEST": "high", "CHANGE_CLASS_MISMATCH": "medium",
+            "CRITERION_UNCOVERED": "high", "INVENTORY_ITEM_UNRESOLVED": "high", "ORPHAN_REQUEST": "high", "CHANGE_CLASS_MISMATCH": "medium",
             "RETIREMENT_REQUESTED": "high", "INTAKE_FAILED": "high"}
 
 FEATURE_ID = re.compile(r"\b([A-Z][A-Z0-9]{1,7}-F\d{3,4})\b")
@@ -461,6 +461,7 @@ def extract_feature_ids(*texts: str | None) -> list[str]:
 
 
 _CRIT_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)]|AC\d*[:.)-])\s++(\S.*)$")
+_RULE_LINE = re.compile(r"^[ \t]*+(?:=++|-{3,}+|\*{3,}+|_{3,}+)[ \t]*+$")
 _EMPTY_BULLET = re.compile(r"^\s*+(?:[-*+•]|\d{1,4}[.)])\s*+$")
 _CRIT_WORDS = re.compile(r"(?i)\b(must|must not|never|always|shall|should not|required?|ensure|preserve|keep|"
                          r"retain|do not|don't|support|"
@@ -523,14 +524,21 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
                 items.append((bullet_text, f"t:{doc}#{len(items)}"))
             pending = None
 
+    lazy = False                               # the line above belongs to the pending bullet
     for line in redacted_text.splitlines():
+        if _RULE_LINE.match(line):
+            continue                              # setext underline / rule: never closes a section
         if pending is not None and not line.strip():
+            lazy = False
             continue                              # a blank line inside a bullet keeps it open
-        if pending is not None and line[:1] in (" ", "\t") and not _CRIT_BULLET.match(line) \
-                and not _EMPTY_BULLET.match(line) and not _CRIT_SECTION.match(line):
-            pending[0].append(line.strip())       # wrapped / next-paragraph continuation of the bullet
+        if pending is not None and (line[:1] in (" ", "\t") or lazy) and not _CRIT_BULLET.match(line) \
+                and not _EMPTY_BULLET.match(line) and not _CRIT_SECTION.match(line) \
+                and not line.lstrip().startswith("#"):
+            pending[0].append(line.strip())       # wrapped / lazy / next-paragraph continuation
+            lazy = True
             continue
         flush()
+        lazy = False
         section = _CRIT_SECTION.match(line)
         if section:
             in_section = True
@@ -540,6 +548,7 @@ def extract_criteria(text: str | None, declared: Any = None, limit: int = MAX_CR
         bullet = _CRIT_BULLET.match(line)
         if bullet:
             pending = [[bullet.group(1)], in_section]
+            lazy = True
             continue
         if not line.strip() or _EMPTY_BULLET.match(line):
             continue                     # never closes an acceptance section
@@ -881,10 +890,98 @@ def _enclosing_headers(text: str, decl_start: int) -> list[str]:
     return out
 
 
+_PY_SKIP = re.compile(r"\b(?:skip\w*|xfail|expectedFailure)\b")
+_PY_ASSERT_CALL = re.compile(r"^(?:assert\w*|fail\w*|expect\w*|raises|warns|deprecated_call|approx)$", re.I)
+
+
+def _py_test_info(text: str, name: str) -> dict[str, Any] | None:
+    """Exact answer for a Python test file (None when it does not parse):
+    the function (top level or in classes), skipped by any decorator,
+    enclosing class decorator or `pytestmark`, module `pytestmark` /
+    `__test__ = False` / `pytest.skip(..., allow_module_level=True)`, or a
+    skip call in its body; assertions counted on the syntax tree (comments
+    never count)."""
+    import ast
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+    def src(node: Any) -> str:
+        try:
+            return ast.unparse(node)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def marks_skip(body: list[Any]) -> bool:
+        for stmt in body:
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                names = {t.id for t in targets if isinstance(t, ast.Name)}
+                if "pytestmark" in names and _PY_SKIP.search(src(stmt.value)):
+                    return True
+                if "__test__" in names and isinstance(stmt.value, ast.Constant) and stmt.value.value is False:
+                    return True
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and \
+                    _PY_SKIP.search(src(stmt.value.func)):
+                return True        # pytest.skip(..., allow_module_level=True) at module/class level
+        return False
+
+    def find(body: list[Any], enclosing_skip: bool) -> tuple[Any, bool] | None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                return node, enclosing_skip
+            if isinstance(node, ast.ClassDef):
+                skip = enclosing_skip or any(_PY_SKIP.search(src(d)) for d in node.decorator_list) \
+                    or marks_skip(node.body)
+                hit = find(node.body, skip)
+                if hit:
+                    return hit
+        return None
+
+    hit = find(tree.body, marks_skip(tree.body))
+    if hit is None:
+        return {"found": False, "skipped": False, "asserts": 0}
+    func, skipped = hit
+    skipped = skipped or any(_PY_SKIP.search(src(d)) for d in func.decorator_list)
+    asserts = 0
+    for node in ast.walk(func):
+        if isinstance(node, ast.Assert):
+            asserts += 1
+        elif isinstance(node, ast.Call):
+            callee = node.func.attr if isinstance(node.func, ast.Attribute) else \
+                node.func.id if isinstance(node.func, ast.Name) else ""
+            if _PY_ASSERT_CALL.match(callee or ""):
+                asserts += 1
+            elif callee in ("skip", "skipTest", "xfail"):
+                skipped = True
+    return {"found": True, "skipped": skipped, "asserts": asserts}
+
+
+def _test_info(text: str, path: str | None, name: str | None) -> dict[str, Any]:
+    """found / skipped / assertion count for an inventoried test: exact for
+    Python (syntax tree), lexical heuristics for other languages."""
+    if not text or not name:
+        return {"found": False, "skipped": False, "asserts": 0}
+    if str(path or "").endswith(".py"):
+        info = _py_test_info(text, name)
+        if info is not None:
+            return info
+    block = _test_block(text, name)
+    if block is None:
+        return {"found": False, "skipped": False, "asserts": 0}
+    code = _code_lines(block)
+    return {"found": True, "skipped": bool(_SKIP.search(code)) or _module_skipped(text),
+            "asserts": len(_ASSERT.findall(code))}
+
+
+_JS_LINE_COMMENT = re.compile(r"(?:^|(?<=\s))//.*$")
+
+
 def _code_lines(block: str) -> str:
     """The block without full-line comments: a commented-out assertion or
     skip decorator counts for nothing."""
-    return "\n".join(line for line in block.split("\n") if not _is_comment(line.strip()))
+    return "\n".join(_JS_LINE_COMMENT.sub("", line) for line in block.split("\n") if not _is_comment(line.strip()))
 
 
 _PYTESTMARK = re.compile(r"^([ \t]*+)pytestmark[ \t]*+=", re.M)
@@ -927,7 +1024,7 @@ def _test_block(text: str, name: str) -> str | None:
 
 
 _CALL_OPEN = re.compile(r"\b(?:it|test|describe|context|specify)(?:\.\w+)?[ \t]*+\([ \t]*+$")
-_DECL_PREFIX = re.compile(r"\b(?:def|fun|func|fn|void|function|sub|proc)[ \t]++$")
+_DECL_PREFIX = re.compile(r"\b(?:def|fun|func|fn|void|function|sub|proc)[ \t]++[`\"']?$")
 
 
 def _find_test(text: str, name: str) -> int:
@@ -953,14 +1050,20 @@ def _find_test(text: str, name: str) -> int:
             continue
         if _TEST_START.match(text, line_start) or _DECL_PREFIX.search(text[line_start:index]):
             return index
-        if before in "\"'`" and after == before and not text[line_start:index - 1].strip():
-            # test(\n  "title", ...): the call on the line above is the declaration
-            prev_start = text.rfind("\n", 0, max(line_start - 1, 0)) + 1
-            if line_start and _CALL_OPEN.search(text[prev_start:line_start - 1]):
-                return prev_start + _CALL_OPEN.search(text[prev_start:line_start - 1]).start()
-        if first < 0 and not identifier:
-            first = index      # a title in a multi-line call: test(\n  'title', ...)
-    return first           # an identifier needs a declaration: a mere mention is not the test
+        if before in "\"'`" and after == before:
+            prefix = text[line_start:index - 1]
+            call = _CALL_OPEN.search(prefix)
+            if call:
+                return line_start + call.start()      # test("title", ...)
+            if not prefix.strip() and line_start:
+                # test(\n  "title", ...): the call on the line above is the declaration
+                prev_start = text.rfind("\n", 0, line_start - 1) + 1
+                call = _CALL_OPEN.search(text[prev_start:line_start - 1])
+                if call:
+                    return prev_start + call.start()
+    # A title only counts as the first argument of a test call, and an
+    # identifier only on a declaration: a mere mention (expect("album")) is not the test.
+    return first
 
 
 def _qa_names_candidate(repo_root: str | Path, ref: str, head_sha: str, inventory_path: str) -> bool:
@@ -1078,19 +1181,24 @@ def _check_candidate(repo_root: str | Path, base_ref: str, base_sha: str, head_s
         for test in feature.get("tests") or []:
             path, name = test.get("path"), test.get("name")
             item = f"test:{path}::{name}"
-            head_text = git_show(repo_root, head_sha, path)
-            head_block = _test_block(head_text, name) if head_text and name else None
-            if head_block is None:
+            base_text = git_show(repo_root, base_ref, path) or ""
+            head_text = git_show(repo_root, head_sha, path) or ""
+            base_info = _test_info(base_text, path, name)
+            if not base_info["found"]:
+                # The accepted release itself does not resolve this entry: the
+                # inventory is wrong, never a "removed" verdict on the candidate.
+                flag("INVENTORY_ITEM_UNRESOLVED", item, {"test": test, "why": "not found in the accepted "
+                                                         "release; fix the inventory entry"})
+                continue
+            head_info = _test_info(head_text, path, name)
+            if not head_info["found"]:
                 flag("TEST_REMOVED", item, {"test": test})
                 continue
-            head_code = _code_lines(head_block)
-            if _SKIP.search(head_code) or _module_skipped(head_text):
+            if head_info["skipped"]:
                 flag("TEST_SKIPPED", item, {"test": test})
-            base_code = _code_lines(_test_block(git_show(repo_root, base_ref, path) or "", name) or "")
-            head_asserts, base_asserts = len(_ASSERT.findall(head_code)), len(_ASSERT.findall(base_code))
-            if head_asserts < base_asserts:
-                flag("TEST_WEAKENED", item, {"test": test, "base_assertions": base_asserts,
-                                             "head_assertions": head_asserts})
+            if head_info["asserts"] < base_info["asserts"]:
+                flag("TEST_WEAKENED", item, {"test": test, "base_assertions": base_info["asserts"],
+                                             "head_assertions": head_info["asserts"]})
         for marker in feature.get("markers") or []:
             path, needle = marker.get("path"), marker.get("contains")
             item = f"marker:{path}::{needle}"
@@ -1550,6 +1658,11 @@ class StewardStore:
         if not re.fullmatch(r"[0-9a-f]{40}", ref or ""):
             raise ValueError("accept_release needs a resolved 40-hex commit sha")
         with self._tx() as c:
+            # The latest acceptance is always current: strictly after every
+            # earlier one, even within the same clock tick.
+            latest = c.execute("SELECT MAX(accepted_at) AS t FROM releases WHERE repo = ?", (repo,)).fetchone()
+            if latest is not None and latest["t"] is not None and now <= float(latest["t"]):
+                now = float(latest["t"]) + 1e-3
             c.execute("INSERT INTO releases (repo, ref, accepted_at, accepted_by) VALUES (?, ?, ?, ?) "
                       "ON CONFLICT(repo, ref) DO UPDATE SET accepted_at = excluded.accepted_at, "
                       "accepted_by = excluded.accepted_by", (repo, ref, now, by))

@@ -2326,3 +2326,72 @@ def test_r16_unchanged_multiline_js_test_is_found():
     js = 'test(\n  "album",\n  () => {\n    expect(a).toBe(1);\n  }\n);\n'
     block = S._test_block(js, "album")
     assert block is not None and "expect(a)" in block
+
+
+# =============================================================================
+# Independent review round 17 (Codex) regressions: exact Python (AST) checks
+# =============================================================================
+
+def info(text, name, path="tests/test_x.py"):
+    return S._test_info(text, path, name)
+
+
+def test_r17_setext_headings_and_lazy_continuations_keep_criteria():
+    assert S.extract_criteria("Acceptance criteria\n-------------------\n- Export CSV\n- Import TSV") == [
+        "Export CSV", "Import TSV"]
+    assert S.extract_criteria("Acceptance criteria:\n- Export CSV\nwith headers\n- Import TSV") == [
+        "Export CSV with headers", "Import TSV"]
+
+
+def test_r17_a_js_assertion_string_is_not_the_removed_test():
+    js = "test('other', () => {\n  expect('album').toBe('album');\n});\n"
+    assert not info(js, "album", "tests/x.test.cjs")["found"]
+    js_ok = "test('album', () => {\n  expect(a).toBe(1);\n});\n"
+    assert info(js_ok, "album", "tests/x.test.cjs")["found"]
+
+
+@pytest.mark.parametrize("text", [
+    'import pytest\npytest.skip(\n    "disabled",\n    allow_module_level=True,\n)\n\n\ndef test_a():\n    assert 1\n',
+    'import pytest\n\n\nclass TestA:\n    def test_a(self):\n        assert 1\n\n    pytestmark = pytest.mark.skip(reason="broken")\n',
+    'import pytest\npytestmark = [\n    pytest.mark.skip(reason="x"),\n]\n\n\ndef test_a():\n    assert 1\n',
+    'import unittest\n\n\n@unittest.skip("later")\nclass TestA(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(1)\n',
+    'def test_a():\n    pytest.skip("not now")\n    assert 1\n',
+])
+def test_r17_python_skips_in_any_layout_are_found(text):
+    assert info(text, "test_a")["skipped"]
+
+
+def test_r17_commented_skips_and_inline_commented_asserts_are_ignored():
+    text = ('import pytest\npytestmark = [\n    pytest.mark.integration,\n    # pytest.mark.skip(reason="old"),\n]\n\n\n'
+            'def test_a():\n    pass  # assert ok\n')
+    got = info(text, "test_a")
+    assert not got["skipped"] and got["asserts"] == 0
+    base = "def test_a():\n    assert ok\n"
+    assert info(base, "test_a")["asserts"] == 1
+
+
+def test_r17_an_entry_the_accepted_release_cannot_resolve_is_an_inventory_error_not_a_removal(pyrepo):
+    root, steward = pyrepo
+    inv = json.loads((root / ".projectflow/feature_inventory.json").read_text())
+    git(root, "checkout", "-q", "-B", "badinv", "rel")
+    inv["features"]["PY-F001"]["tests"].append({"path": "tests/test_orphans.py", "name": "test_never_existed"})
+    (root / ".projectflow/feature_inventory.json").write_text(json.dumps(inv))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "bad inventory")
+    git(root, "tag", "rel2")
+    steward.accept_release("acme/py", "rel2", "release-owner")
+    result = steward.check_release("acme/py", git(root, "rev-parse", "HEAD"))
+    kinds_found = {(f["kind"], f["item"].rsplit("::", 1)[-1]) for f in result["findings"]}
+    assert ("INVENTORY_ITEM_UNRESOLVED", "test_never_existed") in kinds_found
+    assert not any(k == "TEST_REMOVED" for k, _ in kinds_found)
+
+
+def test_r17_the_latest_acceptance_is_current_even_in_the_same_clock_tick(pyrepo):
+    root, steward = pyrepo
+    first = git(root, "rev-parse", "rel")
+    git(root, "commit", "-q", "--allow-empty", "-m", "next")
+    git(root, "tag", "rel-next")
+    second = steward.accept_release("acme/py", "rel-next", "release-owner")
+    assert steward.store.last_release("acme/py") == second != first
+    assert steward.accept_release("acme/py", "rel", "release-owner") == first      # re-accepting an older one
+    assert steward.store.last_release("acme/py") == first

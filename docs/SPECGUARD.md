@@ -163,10 +163,20 @@ All reads use resolved SHAs; a ref that does not resolve, or any git read
 failure (timeout, oversize > 4 MiB, bad object), is an error and never a
 "removed" verdict. Bounded: ≤500 features, ≤200 items each, 120 s.
 
-A named test is found by exact identity: the name must start at a word
+For Python test files the check is exact: it reads the syntax tree (`ast`)
+to find the function (top level or in a class), its decorators, the
+enclosing classes' decorators and `pytestmark`, the module's `pytestmark`,
+`__test__ = False` and `pytest.skip(..., allow_module_level=True)` in any
+layout, and skip calls in its body. Assertions are counted on the tree, so
+comments never count. If an inventory entry cannot be resolved even in the
+accepted release, the finding is INVENTORY_ITEM_UNRESOLVED (fix the
+inventory), never TEST_REMOVED. For other languages, a named test is found by
+exact identity: the name must start at a word
 boundary, and an identifier name must also end at one. So
 `disabled_test_x` or `test_x_old` counts as the removal of `test_x`, and a
-declaration line wins over a mere mention. Its block ends before the next
+declaration line wins over a mere mention. A title only counts as the
+first argument of a test call (`test("album", …)`, also as a multi-line
+call), never inside an assertion. Its block ends before the next
 test's decorators. Skips that count: pytest `skip`/`skipif`/`xfail`,
 `unittest.skip*`/`expectedFailure`/`skipTest`, JS `.skip`/`.todo`/`x…`,
 JUnit `@Disabled`/`@Ignore`, and file-level skips (`pytestmark = …skip`,
