@@ -124,8 +124,8 @@ MAX_PREVIEW = 240
 #: (English + Vietnamese) never reach the steward store.
 _CREDENTIAL = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|pin|otp|mã\s*pin|ma\s*pin|mật\s*khẩu|mat\s*khau|"
-    r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:\s+[\w-]{1,12}){0,2}?\s*(?:[:=]|\bis\b|\blà\b|\bla\b)\s*|\s+)"
-    r"([^\s,;]+)")
+    r"secret|token|api[_ -]?key|cookie|session[_ -]?id)\b((?:[ \t]+[\w-]{1,12}){0,2}?[ \t]*(?:[:=]|\bis\b|\blà\b|\bla\b)"
+    r"[ \t]*|[ \t]+)([^\s,;]+)")     # never crosses a line: the next bullet is not a value
 _LONG_DIGITS = re.compile(r"\b\d{9,}\b")   # phone / account / card numbers
 # Possessive quantifiers (Python >= 3.11): no backtracking, linear on any input.
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}+@[\w-]++(?:\.[\w-]++)++")
@@ -171,20 +171,44 @@ _QUOTED_CREDENTIAL = re.compile(
     r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}\]]+)""")
 
 
-_QUOTED_KEY = re.compile(r"""(["'])([^"'\n\\]++)\1(\s*+[:=]\s*+)("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|"""
+_QUOTED_KEY = re.compile(r"""("[^"\n\\]++"|'[^'\n\\]++')(\s*+[:=]\s*+)("(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|"""
                          r"""[^\s,;{}\[\]"']++)""")
 _KEY_CUE = re.compile(r"(?i)pass(?:word|wd|code)?|pwd|\bpin\b|_pin|pin_|otp|secret|token|api[_ -]?key|apikey|cookie|"
                       r"session[_ -]?id|authorization|credential|private[_ -]?key")
 
 
 def _quoted_key(m: re.Match) -> str:
-    if not _KEY_CUE.search(m.group(2)):
+    if not _KEY_CUE.search(m.group(1)):
         return m.group(0)
-    return f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\""
+    return f"{m.group(1)}{m.group(2)}\"<REDACTED>\""
+
+
+_PEM_BEGIN = re.compile(r"-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY)-----")
+
+
+def _redact_pem(text: str) -> str:
+    """Linear: each BEGIN looks for its END once; an unterminated key is
+    redacted to the end of the text (it is still a secret)."""
+    if "-----BEGIN" not in text:
+        return text
+    out, pos = [], 0
+    while True:
+        m = _PEM_BEGIN.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            return "".join(out)
+        end_marker = f"-----END {m.group(1)}-----"
+        end = text.find(end_marker, m.end())
+        out.append(text[pos:m.start()])
+        if end < 0:
+            out.append(f"-----BEGIN {m.group(1)}-----<REDACTED>")
+            return "".join(out)
+        out.append(f"-----BEGIN {m.group(1)}-----<REDACTED>{end_marker}")
+        pos = end + len(end_marker)
 
 
 def redact(text: str | None) -> str:
-    out = redact_text(text or "")
+    out = redact_text(_redact_pem(text or ""))
     out = _QUOTED_KEY.sub(_quoted_key, out)
     out = _QUOTED_CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}\"<REDACTED>\"", out)
     out = _CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2) or ' '}<REDACTED>", out)
@@ -1544,7 +1568,8 @@ class SpecSteward:
         if not retire:
             # A retirement covers ONLY the features it declares: an ID merely
             # mentioned in its prose ("keep ABC-F002") is never retired.
-            feature_ids = list(dict.fromkeys(feature_ids + extract_feature_ids(title, text)))
+            # From the REDACTED text: a credential value never becomes a feature id.
+            feature_ids = list(dict.fromkeys(feature_ids + extract_feature_ids(redact(title), redact(text))))
         feature_ids = feature_ids[:20]
         behavior = str(trace.get("intended_behavior") or title or (text or "")[:MAX_BEHAVIOR])
         behavior = redact(behavior)[:MAX_BEHAVIOR]

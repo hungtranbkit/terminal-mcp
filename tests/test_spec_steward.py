@@ -1952,3 +1952,34 @@ def test_r9_short_and_long_numbered_acceptance_bullets_are_kept():
 def test_r9_redacted_distinct_criteria_still_stay_apart():
     got = S.extract_criteria("- must support token refresh\n- must support token revocation")
     assert len(got) == 2
+
+
+# =============================================================================
+# Independent review round 10 (Codex) regressions
+# =============================================================================
+
+def test_r10_a_credential_word_never_swallows_the_next_bullet():
+    got = S.extract_criteria("Acceptance criteria:\n- Refresh token\n- Export CSV\n- Import TSV")
+    assert got == ["Refresh token", "Export CSV", "Import TSV"]
+
+
+def test_r10_apostrophes_inside_json_keys_do_not_hide_credentials():
+    assert "hunter22" not in S.redact('{"auth":{"user\'s_token_key":"hunter22"}}')
+    assert "hunter22" not in S.redact("{'it\"s_password': 'hunter22'}")
+
+
+def test_r10_credential_values_never_become_feature_ids(world):
+    out = world["steward"].on_intake(source="chatgpt", request_key="pw", task_ref="dt_pw", target="hp/x",
+                                     text='Use {"password":"WGT-F123"} to log in', title=None,
+                                     metadata={"trace": {"repo": REPO}})
+    assert "WGT-F123" not in out["feature_ids"]
+
+
+def test_r10_unterminated_private_key_markers_are_linear_and_redacted():
+    text = "-----BEGIN PRIVATE KEY-----\nAAAA\n" * 20_000
+    start = time.monotonic()
+    out = S.redact(text)
+    assert time.monotonic() - start < 2
+    assert "AAAA" not in out
+    full = "x -----BEGIN RSA PRIVATE KEY-----\nSECRETKEY\n-----END RSA PRIVATE KEY----- y"
+    assert "SECRETKEY" not in S.redact(full) and S.redact(full).endswith(" y")
