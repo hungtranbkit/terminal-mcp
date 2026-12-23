@@ -90,9 +90,12 @@ back-filled by guesswork.
 | dashboard task create (legacy queue) | `queue_tasks` | not in V1 (legacy queue has its own REQUIREMENTS gate) |
 | manual records (handoff docs, PR text) | none | referenced as evidence only |
 
-Redaction: `redaction.redact_text` plus a steward pass for credentials
-typed in words (password / PIN / OTP / mật khẩu / token …) and long digit
-runs. No secret, PIN or customer text is stored; only hashes, clipped
+Redaction: `redaction.redact_text` plus a SpecGuard pass for credentials
+typed in words (password / PIN / OTP / mật khẩu / token …, including
+"PIN code: 1234"), emails, and long or spaced digit runs (phones,
+accounts). Sensitive idempotency keys are stored as a hash. Free-form
+customer names or addresses cannot be detected reliably. That is a known
+limitation: delegations should not carry customer data. No secret, PIN or customer text is stored; only hashes, clipped
 redacted previews and IDs.
 
 ## 2a. Never lose an instruction: versions, receipts, criteria
@@ -112,7 +115,12 @@ redacted previews and IDs.
   an amendment of the root intent, so its extra criteria survive.
 - **Handoffs inherit.** A child whose `trace.parent` names a recorded
   intent or task carries the parent's active criteria.
-- **Orphans.** A follow-up for an unrecorded intent, or an intent whose
+- **Settlements.** Every settled task, whether the original or one that
+  amended the intent, is a row in `settlements`. The intent completes only
+  with its original task. Every settlement report counts as evidence, and
+  a new or changed settlement re-opens evaluation.
+- **Orphans.** A follow-up for an unrecorded intent (kept whole in the
+  `orphans` table with all its criteria), or an intent whose
   task never appears in any registry (daily audit, after 1 h), becomes
   `ORPHAN_REQUEST`. It is kept and routed, never dropped. All of this lives
   in the durable store, so it survives restart, compaction and handoff.
@@ -140,8 +148,10 @@ told from paths and is never inferred from the diff.
 
 `.projectflow/feature_inventory.json` (`tmcp-feature-inventory/1`) lists the
 protected behavior per feature: owner, expected behavior, tests (path +
-name), code markers (`contains`, optional `disabled_if` regex), and
-`qa_required`. `check-candidate` compares a candidate with the **last
+name), code markers (`contains`, plus optional `disabled_if`: a literal
+substring or list of substrings, never a regex), and `qa_required`. At most
+200 tests/markers per feature; a larger inventory is refused, not
+truncated. `check-candidate` compares a candidate with the **last
 accepted release's own inventory** (`accept-release`, by the release
 owner, stored as the resolved commit SHA so a moving branch can never
 become its own baseline), not with what the candidate says about itself.
@@ -159,12 +169,15 @@ failure (timeout, oversize > 4 MiB, bad object), is an error and never a
 
 Any of these keeps the feature in `withheld_features`: no PROPOSED_STATUS
 toward verified, until a later check no longer finds it (auto-resolved) or
-the feature is retired by an intent with `change_kind: retire`, the feature
-declared in `trace.feature` (IDs merely mentioned in its prose are never
-retired) **and** an approval reference to an existing record (`dlg_…`,
-`delegation:…`, `scope:…`, `approval:…`, `owner:…`, `grant:…`; booleans
-and bare words are ignored). A finding detected again after it was
-resolved re-opens. An unresolvable ref is an error, never a
+the **release owner records the retirement explicitly**:
+`terminal-mcp-specguard retire --repo owner/name --feature ID --approval
+REF --by WHO`, where REF must look like an existing approval
+(`dlg_…`, `delegation:…`, `scope:…`, `approval:…`, `owner:…`, `grant:…`).
+SpecGuard cannot look approvals up, so a delegated intent with
+`change_kind: retire` never exempts anything on its own. It becomes a
+RETIREMENT_REQUESTED owner decision, and the feature stays protected.
+Criterion retirement follows the same rule. A finding that is detected
+again after it was resolved re-opens. An unresolvable ref is an error, never a
 verdict.
 
 ## 3. Matching, dedup and coordination
