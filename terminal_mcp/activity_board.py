@@ -20,11 +20,26 @@ without a server. A source that cannot be read becomes a line in
 Privacy: prompts are untrusted, owner-sensitive content. With
 ``include_previews=False`` (role below operator) no card carries a summary
 or detail -- only title/status -- and titles never fall back to prompt text.
+Session cards' ``latest_output`` (screen lines) is withheld the same way.
+
+Owner decisions: Muse task/lane cards carry their newest owner decision
+(muse_queue owner_decisions table) and ``decidable`` when the "Chốt làm" /
+"Chốt không làm" buttons apply. The board payload itself stays read-only;
+the click goes to POST /dashboard/api/activity/decision (dashboard.py).
+
+Đang chờ shows only real waiting (owner decision 2026-12-24, phần C): each
+card carries a plain-Vietnamese ``wait_reason``. Idle/offline/restricted/
+unknown sessions quiet for over 24h are not carded -- ``hidden_sessions``
+counts them per machine for one line linking /dashboard/live. Done or stale
+lanes older than 48h leave the board. All of this is display filtering:
+no DB row is deleted and no session is touched.
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Iterable
+from urllib.parse import quote
 
 from .terminal_wall import _epoch
 
@@ -34,10 +49,20 @@ QUIET_SECONDS = 10 * 60          # running but silent this long -> "quiet"
 LANE_STALE_SECONDS = 15 * 60     # lane heartbeat older -> never "running"
 APPROVAL_OLD_SECONDS = 24 * 3600  # waiting_approval this old -> "cũ"
 SESSION_RECENT_SECONDS = 3600    # idle/done session newer -> own card
+# Idle/offline/restricted/unknown sessions quieter than this leave the board:
+# only a per-machine count line ("hidden_sessions") remains, pointing at
+# /dashboard/live. Display filter only -- no session is touched.
+SESSION_HIDE_SECONDS = 24 * 3600
 QUEUE_WINDOW_SECONDS = 48 * 3600
+# A done lane, or a stale (heartbeat-silent) lane, older than this leaves the
+# board. Display filter only -- muse_lanes rows are never deleted.
+LANE_WINDOW_SECONDS = 48 * 3600
+LIVE_PAGE_URL = "/dashboard/live"
 SUMMARY_CHARS = 200
 DETAIL_CHARS = 4000
 DETAIL_TAIL_LINES = 8
+LATEST_OUTPUT_LINES = 3          # "Output mới nhất" on a session card
+LATEST_OUTPUT_CHARS = 240        # per line; the card CSS also clamps
 
 STATUS_LABELS = {
     # muse tasks
@@ -74,6 +99,18 @@ _SESSION_GROUP_TITLES = {
     "UNKNOWN": "{n} session không rõ trạng thái",
 }
 _SESSION_GROUP_BADGES = {"OFFLINE": "offline", "RESTRICTED": "restricted", "UNKNOWN": "unknown"}
+# "Why is this waiting?" -- one plain-Vietnamese line per Đang chờ card.
+_SESSION_WAIT_REASONS = {
+    "IDLE": "Session rảnh, chưa có việc mới",
+    "DONE": "Session xong, chưa có việc mới",
+    "OFFLINE": "Session mất kết nối",
+    "RESTRICTED": "Không có quyền đọc session",
+    "UNKNOWN": "Không rõ trạng thái session",
+}
+_HIDDEN_STATE_LABELS = {
+    "IDLE": "idle", "OFFLINE": "mất kết nối",
+    "RESTRICTED": "không có quyền đọc", "UNKNOWN": "không rõ trạng thái",
+}
 
 
 def _clip(text: Any, limit: int = SUMMARY_CHARS) -> str | None:
@@ -182,6 +219,7 @@ def _muse_task_cards(tasks: list[dict[str, Any]], now: float,
                          task.get("error") and f"Lỗi: {task.get('error')}"),
             badges=badges, blocker=blocker, progress_latest=progress, ref_id=task_id,
             include_previews=include_previews,
+            wait_reason="Chờ Muse nhận" if status == "queued" else None,
             waiting_since=updated)))
     return out
 
@@ -197,17 +235,25 @@ def _lane_cards(lanes: list[dict[str, Any]], now: float,
         updated = _epoch(lane.get("updated_at"))
         latest = max([t for t in (heartbeat, updated) if t is not None], default=None)
         badges: list[str] = []
+        wait_reason = None
+        age = None if latest is None else now - latest
         if status in ("waiting_approval", "blocked"):
             column = "needs_owner"
         elif status == "running":
-            if latest is None or now - latest > LANE_STALE_SECONDS:
+            if age is None or age > LANE_STALE_SECONDS:
                 # A lane Muse stopped reporting on is NOT running, however
                 # it last described itself.
+                if age is not None and age > LANE_WINDOW_SECONDS:
+                    continue  # silent for 2 days: off the board (row kept)
                 column = "waiting"
                 badges.append("stale")
+                wait_reason = (f"Lane im {_age_text(age)}" if age is not None
+                               else "Lane chưa từng báo heartbeat")
             else:
                 column = "running"
         elif status == "done":
+            if age is not None and age > LANE_WINDOW_SECONDS:
+                continue  # finished more than 48h ago: off "Xong gần đây"
             column = "done"
         else:
             continue
@@ -221,7 +267,8 @@ def _lane_cards(lanes: list[dict[str, Any]], now: float,
             summary=stage, detail=_join(stage and f"Giai đoạn: {stage}", lane.get("detail")),
             badges=badges, blocker=_clip(lane.get("blocker"), 300),
             next_step=_clip(lane.get("next_step"), 300), ref_id=lane_id,
-            include_previews=include_previews, waiting_since=updated)))
+            include_previews=include_previews, wait_reason=wait_reason,
+            waiting_since=updated)))
     return out
 
 
@@ -257,8 +304,49 @@ def _session_title(entry: dict[str, Any], include_previews: bool) -> str:
     return f"{agent} · {entry.get('session') or '?'}"
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
+# Box-drawing / block elements: TUI frames (Claude/Codex input boxes, rules).
+_FRAME_CHARS = "".join(chr(c) for c in range(0x2500, 0x25A0))
+# Spinner glyphs agents print while thinking; a line of only these (plus
+# punctuation) says nothing.
+_SPINNER_CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠄⡀⢀⠠⠐⠈✻✽✢✶✳·*|/\\-—–•◐◓◑◒"
+_NOISE_STRIP = _FRAME_CHARS + _SPINNER_CHARS + " \t.:>…"
+
+
+def _latest_output(lines: Iterable[Any], limit: int = LATEST_OUTPUT_LINES) -> list[str]:
+    """The last ``limit`` meaningful screen lines, oldest first.
+
+    Dropped (conservatively -- only lines that carry no text at all):
+    blank lines, lines made only of box-drawing/frame glyphs, spinner
+    glyphs, or bare prompt marks (``>``). A framed text line
+    (``│ text │``) keeps its text with the frame trimmed. ANSI escapes and
+    control characters are removed. Each kept line is clipped."""
+    kept: list[str] = []
+    for raw in lines or []:
+        text = _ANSI_RE.sub("", str(raw)).rstrip()
+        if not text.strip(_NOISE_STRIP):
+            continue
+        text = text.strip(_FRAME_CHARS + " \t")
+        if not text:
+            continue
+        if len(text) > LATEST_OUTPUT_CHARS:
+            text = text[: LATEST_OUTPUT_CHARS - 1] + "…"
+        kept.append(text)
+    return kept[-limit:] if limit > 0 else []
+
+
+def session_open_url(entry: dict[str, Any]) -> str | None:
+    """Same deep link as /dashboard/live's "↗ Mở session" button:
+    ``/dashboard#`` + encodeURIComponent(qualified || session)."""
+    target = entry.get("qualified") or entry.get("session")
+    if not target:
+        return None
+    return "/dashboard#" + quote(str(target), safe="-_.!~*'()")
+
+
 def _session_card(entry: dict[str, Any], column_status: str, now: float,
-                  include_previews: bool, badges: list[str]) -> dict[str, Any]:
+                  include_previews: bool, badges: list[str],
+                  wait_reason: str | None = None) -> dict[str, Any]:
     task = entry.get("task") if isinstance(entry.get("task"), dict) else {}
     preview = entry.get("last_input_preview") if include_previews else None
     lines = [ln for ln in (entry.get("lines") or []) if str(ln).strip()]
@@ -282,14 +370,40 @@ def _session_card(entry: dict[str, Any], column_status: str, now: float,
                          else None),
         ref_id=entry.get("key"), include_previews=include_previews,
         branch=entry.get("branch"), repo=entry.get("repo"),
+        # Screen output is session content: same tier as detail/summary.
+        latest_output=(_latest_output(entry.get("lines") or []) or None)
+        if include_previews else None,
+        # A plain in-app link; carries only the session name the card's
+        # own `session`/`ref_id` already show, and /dashboard re-guards.
+        open_url=session_open_url(entry),
+        wait_reason=wait_reason,
         waiting_since=_session_activity(entry))
 
 
 def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
-                   ) -> tuple[list[tuple[str, dict[str, Any]]], set[str]]:
+                   ) -> tuple[list[tuple[str, dict[str, Any]]], set[str],
+                              dict[tuple[str, str], int]]:
+    """Cards for live sessions, the task ids they cover, and the count of
+    sessions hidden as old (``(machine, state) -> n``).
+
+    Age = now - newest of last_activity_at / finished_at / activated_at /
+    created_at (``_session_activity``). An idle/done session older than
+    SESSION_RECENT_SECONDS is grouped per machine; an idle/done/offline/
+    restricted/unknown one older than SESSION_HIDE_SECONDS is not shown at
+    all, only counted. A session with no timestamp at all cannot be proven
+    old and stays grouped as before; an ``active`` idle session keeps its
+    own card whatever its age."""
     out: list[tuple[str, dict[str, Any]]] = []
     seen_task_ids: set[str] = set()
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    hidden: dict[tuple[str, str], int] = {}
+
+    def park(node: str, key_state: str, entry: dict[str, Any], activity: float | None) -> None:
+        if activity is not None and now - activity > SESSION_HIDE_SECONDS:
+            hidden[(node, key_state)] = hidden.get((node, key_state), 0) + 1
+        else:
+            groups.setdefault((node, key_state), []).append(entry)
+
     for entry in snapshot.get("sessions") or []:
         if not isinstance(entry, dict):
             continue
@@ -303,18 +417,21 @@ def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
                 badges.append("quiet")
             out.append(("running", _session_card(entry, state, now, include_previews, badges)))
         elif state in ("WAITING", "ERROR"):
-            out.append(("needs_owner", _session_card(entry, state, now, include_previews, [])))
+            out.append(("needs_owner", _session_card(
+                entry, state, now, include_previews, [],
+                "Session chờ nhập" if state == "WAITING" else None)))
         elif state in ("IDLE", "DONE"):
             recent = activity is not None and now - activity <= SESSION_RECENT_SECONDS
             if recent or entry.get("active"):
-                out.append(("waiting", _session_card(entry, state, now, include_previews, [])))
+                out.append(("waiting", _session_card(entry, state, now, include_previews, [],
+                                                     _SESSION_WAIT_REASONS[state])))
             else:
                 node = str(entry.get("node_name") or entry.get("node_id") or "?")
-                groups.setdefault((node, "IDLE"), []).append(entry)
+                park(node, "IDLE", entry, activity)
         else:  # OFFLINE / RESTRICTED / UNKNOWN / anything new
             node = str(entry.get("node_name") or entry.get("node_id") or "?")
             key_state = state if state in _SESSION_GROUP_TITLES else "UNKNOWN"
-            groups.setdefault((node, key_state), []).append(entry)
+            park(node, key_state, entry, activity)
 
     for (node, state), entries in sorted(groups.items()):
         members = []
@@ -333,7 +450,7 @@ def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
             title=title, status=state, now=now, last_activity_at=newest,
             summary=None, detail=listing, badges=badges, ref_id=f"{node}:{state}",
             include_previews=include_previews, members=members,
-            waiting_since=newest)))
+            wait_reason=_SESSION_WAIT_REASONS.get(state), waiting_since=newest)))
 
     for node in snapshot.get("unreachable_nodes") or []:
         if not isinstance(node, dict):
@@ -344,8 +461,31 @@ def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
             title=f"Node {name} không liên lạc được", status="OFFLINE", now=now,
             last_activity_at=None, badges=["offline"],
             blocker=_clip(node.get("status"), 80), ref_id=f"node:{node.get('node_id')}",
-            include_previews=include_previews, waiting_since=None)))
-    return out, seen_task_ids
+            include_previews=include_previews, wait_reason="Node không liên lạc được",
+            waiting_since=None)))
+    return out, seen_task_ids, hidden
+
+
+def hidden_sessions_summary(hidden: dict[tuple[str, str], int]) -> dict[str, Any]:
+    """The single line that replaces every old idle/offline session on the
+    board, e.g. "12 session idle cũ trên DELL, M910 — xem trang Live"."""
+    total = sum(hidden.values())
+    by_machine = [{"machine": m, "state": s, "count": n} for (m, s), n in sorted(hidden.items())]
+    text = None
+    if total:
+        machines = ", ".join(sorted({m for m, _ in hidden}))
+        states: dict[str, int] = {}
+        for (_, s), n in hidden.items():
+            states[s] = states.get(s, 0) + n
+        if len(states) == 1:
+            what = f"session {_HIDDEN_STATE_LABELS.get(next(iter(states)), 'khác')} cũ"
+        else:
+            parts = ", ".join(f"{n} {_HIDDEN_STATE_LABELS.get(s, s)}"
+                              for s, n in sorted(states.items(), key=lambda kv: -kv[1]))
+            what = f"session cũ ({parts})"
+        text = f"{total} {what} trên {machines} — xem trang Live"
+    return {"count": total, "older_than_seconds": SESSION_HIDE_SECONDS,
+            "by_machine": by_machine, "text": text, "link": LIVE_PAGE_URL}
 
 
 def _age_text(age: float | None) -> str:
@@ -402,8 +542,51 @@ def _queue_cards(rows: list[dict[str, Any]], now: float, include_previews: bool,
                          row.get("last_error") and f"Lỗi: {row.get('last_error')}"),
             blocker=(_clip(row.get("last_error"), 300) if column == "needs_owner" else None),
             ref_id=task_id or None, include_previews=include_previews,
+            wait_reason={"QUEUED": "Chờ tới lượt chạy",
+                         "PENDING": "Chờ điều kiện để chạy"}.get(status),
             waiting_since=_epoch(row.get("updated_at")) or latest)))
     return out
+
+
+# -- owner decisions ------------------------------------------------------------
+
+_DECISION_CARD_KINDS = {"muse_task": "task", "muse_lane": "lane"}
+# Mirrors muse_queue.DECIDABLE_STATUSES (the server re-checks on POST).
+_DECIDABLE = {"task": ("waiting_approval",), "lane": ("waiting_approval", "blocked")}
+
+
+def public_decision(d: dict[str, Any], include_previews: bool) -> dict[str, Any]:
+    return {
+        "id": d.get("id"),
+        "decision": d.get("decision"),
+        "decided_at": d.get("decided_at_ts"),
+        "pending": bool(d.get("pending")),
+        "acked_at": d.get("acked_at_ts"),
+        # Owner-written note and the decider's identity: operator tier only.
+        "note": d.get("note") if include_previews else None,
+        "decided_by": d.get("decided_by") if include_previews else None,
+        "ack_note": d.get("ack_note") if include_previews else None,
+    }
+
+
+def _attach_decisions(placed: list[tuple[str, dict[str, Any]]],
+                      decisions: dict[tuple[str, str], dict[str, Any]],
+                      include_previews: bool) -> None:
+    """Every Muse task/lane card gets ``decision`` (its newest owner
+    decision or None) and ``decision_kind``; a needs_owner card still
+    awaiting the owner, with no pending decision, gets ``decidable=True``
+    -- only for operator-tier readers, the only ones the POST accepts."""
+    for column, card in placed:
+        kind = _DECISION_CARD_KINDS.get(card.get("kind"))
+        if kind is None:
+            continue
+        found = decisions.get((kind, str(card.get("ref_id"))))
+        card["decision_kind"] = kind
+        card["decision"] = public_decision(found, include_previews) if found else None
+        card["decidable"] = bool(
+            include_previews and column == "needs_owner"
+            and card.get("status") in _DECIDABLE[kind]
+            and not (found and found.get("pending")))
 
 
 # -- assembly -----------------------------------------------------------------
@@ -448,12 +631,21 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
         except Exception as exc:  # noqa: BLE001
             errors.append(f"muse_lanes: không đọc được ({_err_text(exc)})")
 
+        latest_decisions = getattr(muse_store, "latest_decisions", None)
+        if callable(latest_decisions):
+            try:
+                _attach_decisions(placed, latest_decisions() or {}, include_previews)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"owner_decisions: không đọc được ({_err_text(exc)})")
+
     seen_task_ids: set[str] = set()
+    hidden: dict[tuple[str, str], int] = {}
     if live_snapshot is None:
         errors.append("live_sessions: không đọc được (no snapshot)")
     else:
         try:
-            session_cards, seen_task_ids = _session_cards(live_snapshot, now, include_previews)
+            session_cards, seen_task_ids, hidden = _session_cards(
+                live_snapshot, now, include_previews)
             placed += session_cards
         except Exception as exc:  # noqa: BLE001
             errors.append(f"live_sessions: không đọc được ({_err_text(exc)})")
@@ -479,6 +671,9 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
         "generated_at": now,
         "columns": columns,
         "counts": {name: len(cards) for name, cards in columns.items()},
+        # Old idle/offline sessions: counted here, not carded (UI: one line
+        # under the Đang chờ column, linking to /dashboard/live).
+        "hidden_sessions": hidden_sessions_summary(hidden),
         "source_errors": errors,
         "include_previews": include_previews,
         "read_only": True,
@@ -492,6 +687,7 @@ def empty_payload(error: str, detail: str, now: float | None = None) -> dict[str
         "generated_at": time.time() if now is None else now,
         "columns": {name: [] for name in COLUMNS},
         "counts": {name: 0 for name in COLUMNS},
+        "hidden_sessions": hidden_sessions_summary({}),
         "source_errors": [f"activity: {error} ({detail})"],
         "error": error,
         "detail": detail,
@@ -543,6 +739,30 @@ background:#33394a;color:#dfe3ea}
 .act-card summary{cursor:pointer;color:var(--accent);font-size:12px}
 .act-card pre{white-space:pre-wrap;font-size:12px;background:#12151b;padding:6px;border-radius:4px;
 max-height:320px;overflow:auto;margin:4px 0 0}
+.act-out{margin-top:6px;background:#12151b;border:1px solid var(--line);border-radius:4px;
+padding:4px 6px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;min-width:0}
+.act-out-h{color:var(--muted);font:11px system-ui,sans-serif;margin-bottom:2px}
+.act-out-l{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#d6deeb}
+.act-open{display:inline-block;margin-top:6px;padding:9px 12px;min-height:44px;line-height:24px;
+border:1px solid var(--line);border-radius:6px;color:var(--accent);text-decoration:none;font-size:13px}
+.act-dec{margin-top:8px;border-top:1px dashed var(--line);padding-top:6px}
+.act-dec-in{width:100%;min-height:44px;resize:vertical;background:#12151b;color:var(--text);
+border:1px solid var(--line);border-radius:6px;padding:6px;font:13px/1.35 system-ui,sans-serif}
+.act-dec-btns{display:flex;gap:8px;margin-top:6px;flex-wrap:wrap}
+.act-dec-b{flex:1 1 120px;min-height:44px;border-radius:6px;border:1px solid var(--line);
+font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
+.act-dec-b.ok{background:#1f5a3a;border-color:#2f8a5a}
+.act-dec-b.no{background:#5a2626;border-color:#8a3a3a}
+.act-dec-b:disabled{opacity:.5;cursor:default}
+.act-dec-done{font-weight:600;font-size:13px}
+.act-dec-done.ok{color:var(--ok)}
+.act-dec-done.no{color:var(--bad)}
+.act-dec-note{font-size:12px;color:#c9ced8;margin-top:2px;white-space:pre-wrap}
+.act-dec-err{font-size:12px;color:var(--bad);margin-top:4px}
+.act-why{display:inline-block;font-size:12px;font-weight:600;color:var(--warn);margin:2px 0}
+.act-hidden{font-size:12px;color:var(--muted);padding:6px 4px 2px;border-top:1px dashed var(--line)}
+.act-hidden[hidden]{display:none}
+.act-hidden a{color:var(--accent);display:inline-block;min-height:44px;line-height:44px}
 @media (max-width:900px){.act-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:640px){.act-board{grid-template-columns:1fr}.act-wrap{padding:8px}}
 </style></head>
@@ -556,7 +776,7 @@ max-height:320px;overflow:auto;margin:4px 0 0}
   <div class="act-board" id="act-board">
     <section class="act-col" data-col="needs_owner"><h2>Cần anh chốt <span class="n"></span></h2><div class="act-list"></div></section>
     <section class="act-col" data-col="running"><h2>Đang chạy <span class="n"></span></h2><div class="act-list"></div></section>
-    <section class="act-col" data-col="waiting"><h2>Đang chờ <span class="n"></span></h2><div class="act-list"></div></section>
+    <section class="act-col" data-col="waiting"><h2>Đang chờ <span class="n"></span></h2><div class="act-list"></div><div class="act-hidden" id="act-hidden" hidden></div></section>
     <section class="act-col" data-col="done"><h2>Xong gần đây <span class="n"></span></h2><div class="act-list"></div></section>
   </div>
 </div>
@@ -594,11 +814,109 @@ max-height:320px;overflow:auto;margin:4px 0 0}
     p.appendChild(document.createTextNode(String(value)));
     card.appendChild(p);
   }
+  // Session card: newest meaningful screen lines + deep link to the
+  // session screen (same target as /dashboard/live "↗ Mở session").
+  // Session output is untrusted: textContent only.
+  function renderSessionExtras(card, c){
+    if (c.latest_output && c.latest_output.length){
+      var box = el("div", "act-out");
+      box.appendChild(el("div", "act-out-h", "Output mới nhất"));
+      c.latest_output.forEach(function(t){ box.appendChild(el("div", "act-out-l", t)); });
+      card.appendChild(box);
+    }
+    if (c.open_url && c.open_url.indexOf("/dashboard#") === 0){
+      var a = el("a", "act-open", "↗ Mở màn hình session");
+      a.href = c.open_url;
+      card.appendChild(a);
+    }
+  }
+  // -- owner decisions ("Cần anh chốt") ---------------------------------
+  var DECISION_API = "/dashboard/api/activity/decision";
+  var NOTE_MAX = 500;
+  var drafts = {};    // card key -> note being typed, survives re-render
+  var sending = {};   // card key -> true while a POST is in flight
+  var decided = {};   // card key -> decision returned by the POST
+  var decErr = {};    // card key -> last error text
+  var lastData = null;
+  function hhmm(ts){
+    var d = new Date(ts * 1000);
+    return pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  function decisionText(d){
+    var what = d.decision === "approve" ? "làm" : "không làm";
+    return "Anh đã chốt: " + what + (d.decided_at ? " lúc " + hhmm(d.decided_at) : "");
+  }
+  function renderDecision(card, c){
+    var key = c.decision_kind + ":" + c.ref_id;
+    // Server caught up with what this tab POSTed: trust the server again
+    // (so an acked decision unlocks the card if it needs a new chốt).
+    if (decided[key] && c.decision && c.decision.id === decided[key].id) delete decided[key];
+    var d = decided[key] || c.decision;
+    var pendingLocal = decided[key] && decided[key].pending;
+    var box = el("div", "act-dec");
+    if (d){
+      var shown = el("div", "act-dec-done " + (d.decision === "approve" ? "ok" : "no"),
+                     decisionText(d) + (d.pending ? "" : " · Muse đã xử lý"));
+      box.appendChild(shown);
+      if (d.note) box.appendChild(el("div", "act-dec-note", "Ghi chú: " + d.note));
+    }
+    var canDecide = c.decidable && !pendingLocal;
+    if (!canDecide){
+      if (d) card.appendChild(box);
+      return;
+    }
+    var note = el("textarea", "act-dec-in");
+    note.maxLength = NOTE_MAX;
+    note.rows = 2;
+    note.placeholder = "Ghi chú ngắn (không bắt buộc, tối đa " + NOTE_MAX + " ký tự)";
+    note.value = drafts[key] || "";
+    note.addEventListener("input", function(){ drafts[key] = note.value; });
+    box.appendChild(note);
+    var row = el("div", "act-dec-btns");
+    var yes = el("button", "act-dec-b ok", "Chốt làm");
+    var no = el("button", "act-dec-b no", "Chốt không làm");
+    yes.type = no.type = "button";
+    function send(choice){
+      if (sending[key]) return;           // double click: one request only
+      sending[key] = true;
+      yes.disabled = no.disabled = note.disabled = true;
+      delete decErr[key];
+      fetch(DECISION_API, {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({kind: c.decision_kind, id: c.ref_id, decision: choice,
+                              note: (note.value || "").slice(0, NOTE_MAX)})
+      }).then(function(r){
+        return r.json().catch(function(){ return {}; }).then(function(j){
+          if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
+          return j;
+        });
+      }).then(function(j){
+        decided[key] = j.decision;
+        delete drafts[key];
+      }).catch(function(e){
+        decErr[key] = "Không gửi được: " + e.message;
+      }).then(function(){
+        delete sending[key];
+        if (lastData) render(lastData);
+        poll();
+      });
+    }
+    yes.addEventListener("click", function(){ send("approve"); });
+    no.addEventListener("click", function(){ send("reject"); });
+    if (sending[key]) yes.disabled = no.disabled = note.disabled = true;
+    row.appendChild(yes);
+    row.appendChild(no);
+    box.appendChild(row);
+    if (decErr[key]) box.appendChild(el("div", "act-dec-err", decErr[key]));
+    card.appendChild(box);
+  }
   function renderCard(c){
     var card = el("div", "act-card");
     var where = [c.source_label, c.machine, c.session].filter(Boolean).join(" · ");
     card.appendChild(el("div", "act-src", where));
     card.appendChild(el("div", "act-title", c.title || "(không tiêu đề)"));
+    if (c.wait_reason) card.appendChild(el("div", "act-why", c.wait_reason));
     if (c.summary) card.appendChild(el("div", "act-summary", c.summary));
     var meta = el("div", "act-meta");
     meta.appendChild(document.createTextNode(c.status_label || c.status || ""));
@@ -613,6 +931,8 @@ max-height:320px;overflow:auto;margin:4px 0 0}
     line(card, "Chặn bởi", c.blocker);
     line(card, "Bước tiếp", c.next_step);
     if (c.progress_latest && c.progress_latest.note) line(card, "Tiến độ", c.progress_latest.note);
+    if (c.kind === "session") renderSessionExtras(card, c);
+    if (c.decision_kind && c.ref_id) renderDecision(card, c);
     var body = c.detail;
     if (!body && c.members && c.members.length){
       body = c.members.map(function(m){
@@ -630,7 +950,12 @@ max-height:320px;overflow:auto;margin:4px 0 0}
     }
     return card;
   }
+  function typing(){
+    var a = document.activeElement;
+    return !!(a && a.classList && a.classList.contains("act-dec-in"));
+  }
   function render(data){
+    lastData = data;
     var cols = (data && data.columns) || {};
     document.querySelectorAll(".act-col").forEach(function(sec){
       var name = sec.getAttribute("data-col");
@@ -641,6 +966,18 @@ max-height:320px;overflow:auto;margin:4px 0 0}
       if (!cards.length){ list.appendChild(el("div", "act-empty", "Không có việc nào")); return; }
       cards.forEach(function(c){ list.appendChild(renderCard(c)); });
     });
+    // Old idle/offline sessions: one count line, never cards.
+    var hs = (data && data.hidden_sessions) || {};
+    var hbox = document.getElementById("act-hidden");
+    hbox.replaceChildren();
+    if (hs.count && hs.text){
+      var link = el("a", null, hs.text);
+      link.href = (hs.link && hs.link.indexOf("/dashboard/") === 0) ? hs.link : "/dashboard/live";
+      hbox.appendChild(link);
+      hbox.hidden = false;
+    } else {
+      hbox.hidden = true;
+    }
     var errs = (data && data.source_errors) || [];
     var box = document.getElementById("act-errors");
     box.replaceChildren();
@@ -662,7 +999,12 @@ max-height:320px;overflow:auto;margin:4px 0 0}
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.json();
       })
-      .then(render)
+      .then(function(data){
+        // Never rebuild the board under the owner's fingers: while a note
+        // box has focus, keep the data and render on the next tick.
+        if (typing()){ lastData = data; return; }
+        render(data);
+      })
       .catch(function(e){
         document.getElementById("act-updated").textContent =
           "lỗi tải lúc " + clock() + " (" + e.message + ")";

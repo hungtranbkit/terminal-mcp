@@ -2950,6 +2950,24 @@ DASHBOARD_HTML = """<!doctype html>
     function recalledSession() {
       try { return localStorage.getItem(LAST_SESSION_KEY); } catch (error) { return null; }
     }
+    // Deep link `/dashboard#<qualified>` -- the target of /dashboard/live's
+    // "↗ Mở session" and /dashboard/activity's "↗ Mở màn hình session":
+    // encodeURIComponent(qualified || session), where qualified is the bare
+    // name for a local session and `node_id/name` for a remote one. Returns
+    // the matching row's own name (what selectSession() keys on), or null.
+    function sessionFromHash(hash, rows) {
+      let wanted = String(hash || '').replace(/^#/, '');
+      if (!wanted) return null;
+      try { wanted = decodeURIComponent(wanted); } catch (error) { return null; }
+      const hit = (rows || []).find(row => row.name === wanted
+        || (row.node_id && `${row.node_id}/${row.name}` === wanted));
+      return hit ? hit.name : null;
+    }
+    // Same link followed while /dashboard is already open (no reload).
+    window.addEventListener('hashchange', () => {
+      const linked = sessionFromHash(location.hash, lastKnownRows);
+      if (linked) selectSession(linked);
+    });
     let autoSelectAttempted = false;
 
     // ---- per-session read/input grants (dashboard-only; see grants.py) ----
@@ -3666,7 +3684,11 @@ DASHBOARD_HTML = """<!doctype html>
       const readableRows = rows.filter(row => row.effective_read);
       if (!autoSelectAttempted) {
         autoSelectAttempted = true;
-        if (!selected && readableRows.length) {
+        // An explicit `/dashboard#<qualified>` link beats the remembered
+        // session: the operator clicked "Mở session" for THIS one.
+        const linked = sessionFromHash(location.hash, rows);
+        if (linked) { selectSession(linked); }
+        else if (!selected && readableRows.length) {
           const remembered = recalledSession();
           const target = (remembered && readableRows.some(row => row.name === remembered)) ? remembered : readableRows[0].name;
           selectSession(target);
@@ -15361,6 +15383,70 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
             from .activity_board import empty_payload
             payload = empty_payload("ACTIVITY_FAILED", f"{type(exc).__name__}: {exc}")
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/activity/decision", methods=["POST"],
+                         include_in_schema=False)
+    async def dashboard_activity_decision(request: Request) -> JSONResponse:
+        """Owner's "Chốt làm" / "Chốt không làm" on a needs-owner card.
+
+        Same guard stack as /dashboard/api/session-cleanup-safe:
+        _mutation_guard (mutations_enabled + Origin/Referer CSRF check +
+        Cloudflare Access verification), then operator/owner role. The
+        decider is the VERIFIED Access identity, never a caller-supplied
+        value (work/approve pattern). Writes one row to owner_decisions in
+        the muse queue DB; Muse reads it with ``decisions-list``.
+        Idempotent: a card with a pending decision answers that decision
+        (``created: false``) and nothing is overwritten."""
+        from .muse_queue import (DECISION_KINDS, DECISIONS, MAX_DECISION_NOTE_CHARS,
+                                 MuseQueueError)
+        no_store = {"Cache-Control": "no-store"}
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        if _role(identity) not in ("operator", "owner"):
+            return JSONResponse({"error": "OPERATOR_REQUIRED"}, status_code=403, headers=no_store)
+        body = await _json_body(request)
+        kind = body.get("kind")
+        ref_id = body.get("id")
+        decision = body.get("decision")
+        note = body.get("note")
+        if kind not in DECISION_KINDS or decision not in DECISIONS \
+                or not isinstance(ref_id, str) or not ref_id.strip():
+            return JSONResponse({"error": "INVALID_REQUEST",
+                                 "detail": "kind=task|lane, id, decision=approve|reject"},
+                                status_code=400, headers=no_store)
+        if note is not None and not isinstance(note, str):
+            return JSONResponse({"error": "INVALID_REQUEST", "detail": "note must be a string"},
+                                status_code=400, headers=no_store)
+        if isinstance(note, str) and len(note.strip()) > MAX_DECISION_NOTE_CHARS:
+            return JSONResponse({"error": "NOTE_TOO_LONG",
+                                 "detail": f"note limit is {MAX_DECISION_NOTE_CHARS} chars"},
+                                status_code=400, headers=no_store)
+        decided_by = (identity.email if identity else None) or "dashboard:unverified"
+        try:
+            store = _activity_muse_store()
+            recorded, created = await anyio.to_thread.run_sync(
+                lambda: store.record_decision(kind, ref_id, decision, note=note,
+                                              decided_by=decided_by))
+        except MuseQueueError as exc:
+            status = {"CARD_NOT_FOUND": 404, "NOT_AWAITING_DECISION": 409}.get(exc.code, 400)
+            terminal.audit.record(action="activity_decision", session=None, result="BLOCKED",
+                                  actor=decided_by, reason=exc.code,
+                                  source_transport="dashboard", policy_source="owner_decision")
+            return JSONResponse({"error": exc.code, "detail": exc.detail}, status_code=status,
+                                headers=no_store)
+        except Exception as exc:  # noqa: BLE001 -- the store is a separate file; say so
+            return JSONResponse({"error": "MUSE_QUEUE_UNAVAILABLE",
+                                 "detail": type(exc).__name__}, status_code=503, headers=no_store)
+        terminal.audit.record(
+            action="activity_decision", session=None,
+            result=("RECORDED" if created else "DUPLICATE"), actor=decided_by,
+            reason=f"{kind}:{ref_id}:{recorded.get('decision')}",
+            source_transport="dashboard", policy_source="owner_decision")
+        from .activity_board import public_decision
+        return JSONResponse({"created": created, "kind": kind, "id": ref_id,
+                             "decision": public_decision(recorded, True)},
+                            headers=no_store)
 
     @server.custom_route("/dashboard/api/session-cleanup-preview", methods=["GET"], include_in_schema=False)
     async def dashboard_session_cleanup_preview(request: Request) -> JSONResponse:

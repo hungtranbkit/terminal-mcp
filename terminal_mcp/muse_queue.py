@@ -75,6 +75,12 @@ MAX_LANE_ID_CHARS = 200
 MAX_LANE_SHORT_CHARS = 300       # title / chat / stage
 OPEN_TASK_STATUSES = ("queued", "claimed", "running", "waiting_approval")
 BOARD_DONE_WINDOW_SECONDS = 48 * 3600
+# Owner decisions (/dashboard/activity "Chốt làm" / "Chốt không làm").
+DECISION_KINDS = ("task", "lane")
+DECISIONS = ("approve", "reject")
+MAX_DECISION_NOTE_CHARS = 500
+DECIDABLE_STATUSES = {"task": ("waiting_approval",),
+                      "lane": ("waiting_approval", "blocked")}
 HEARTBEAT_TTL_SECONDS = 1_800    # claimed/running with no heartbeat -> requeue
 MAX_ATTEMPTS = 3
 
@@ -196,6 +202,33 @@ class MuseTaskStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 )""")
+                # Owner decisions from /dashboard/activity "Cần anh chốt"
+                # cards. Additive table, same in-place migration story as
+                # muse_lanes. At most ONE pending (un-acked) decision per
+                # card, enforced by the partial unique index -- a double
+                # click or a resend can never record a second or a
+                # different decision while Muse has not handled the first.
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS owner_decisions (
+                    id TEXT PRIMARY KEY,
+                    card_kind TEXT NOT NULL,
+                    ref_id TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    note TEXT,
+                    card_status TEXT,
+                    card_title TEXT,
+                    decided_by TEXT,
+                    decided_at REAL NOT NULL,
+                    acked_at REAL,
+                    acked_by TEXT,
+                    ack_note TEXT
+                )""")
+                conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS owner_decisions_pending
+                ON owner_decisions(card_kind, ref_id) WHERE acked_at IS NULL""")
+                conn.execute("""
+                CREATE INDEX IF NOT EXISTS owner_decisions_card
+                ON owner_decisions(card_kind, ref_id, decided_at)""")
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -609,6 +642,124 @@ class MuseTaskStore:
                 "SELECT * FROM muse_lanes ORDER BY updated_at DESC, id ASC"
                 " LIMIT ?", (limit,)).fetchall()
         return [self._row_to_lane(r) for r in rows]
+
+    # -- owner decisions ----------------------------------------------------
+    @staticmethod
+    def _row_to_decision(row: sqlite3.Row) -> dict[str, Any]:
+        out = dict(row)
+        out["decided_at_ts"] = out.get("decided_at")
+        out["acked_at_ts"] = out.get("acked_at")
+        out["decided_at"] = _iso(out.get("decided_at"))
+        out["acked_at"] = _iso(out.get("acked_at"))
+        out["pending"] = out["acked_at"] is None
+        return out
+
+    def record_decision(self, card_kind: Any, ref_id: Any, decision: Any, *,
+                        note: Any = None, decided_by: Any = None
+                        ) -> tuple[dict[str, Any], bool]:
+        """Record the owner's decision for one needs-owner card.
+
+        Returns ``(decision, created)``. Idempotent: if the card already has
+        a pending (un-acked) decision, that one is returned unchanged with
+        ``created=False`` -- never overwritten, never a second row, even if
+        the new request asks for the opposite decision. A new decision is
+        accepted only for a card currently awaiting the owner (task
+        waiting_approval; lane waiting_approval/blocked)."""
+        if card_kind not in DECISION_KINDS:
+            raise MuseQueueError("INVALID_ARGUMENT",
+                                 f"kind must be one of {DECISION_KINDS}")
+        if decision not in DECISIONS:
+            raise MuseQueueError("INVALID_ARGUMENT",
+                                 f"decision must be one of {DECISIONS}")
+        ref_id = _check_text("id", ref_id, MAX_LANE_ID_CHARS, required=True).strip()
+        if isinstance(note, str):
+            note = note.strip()
+        note = _check_text("note", note, MAX_DECISION_NOTE_CHARS) or None
+        decided_by = _check_text("decided_by", decided_by, 320)
+        now = _now()
+        table = "muse_tasks" if card_kind == "task" else "muse_lanes"
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT * FROM owner_decisions WHERE card_kind=? AND ref_id=?"
+                    " AND acked_at IS NULL", (card_kind, ref_id)).fetchone()
+                if existing is not None:
+                    conn.execute("COMMIT")
+                    return self._row_to_decision(existing), False
+                card = conn.execute(
+                    f"SELECT status, title FROM {table} WHERE id = ?",  # noqa: S608 -- fixed table
+                    (ref_id,)).fetchone()
+                if card is None:
+                    raise MuseQueueError("CARD_NOT_FOUND", f"no {card_kind} {ref_id}")
+                if card["status"] not in DECIDABLE_STATUSES[card_kind]:
+                    raise MuseQueueError(
+                        "NOT_AWAITING_DECISION",
+                        f"{card_kind} {ref_id} is {card['status']}; nothing to decide")
+                decision_id = "dec_" + uuid.uuid4().hex[:24]
+                conn.execute(
+                    "INSERT INTO owner_decisions (id, card_kind, ref_id, decision, note,"
+                    " card_status, card_title, decided_by, decided_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    (decision_id, card_kind, ref_id, decision, note, card["status"],
+                     card["title"], decided_by, now))
+                row = conn.execute("SELECT * FROM owner_decisions WHERE id = ?",
+                                   (decision_id,)).fetchone()
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return self._row_to_decision(row), True
+
+    def list_decisions(self, *, pending_only: bool = True,
+                       limit: int = 100) -> list[dict[str, Any]]:
+        """Decisions, oldest first (Muse handles them in the order made)."""
+        limit = max(1, min(int(limit), 500))
+        where = " WHERE acked_at IS NULL" if pending_only else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM owner_decisions" + where +
+                " ORDER BY decided_at ASC, id ASC LIMIT ?", (limit,)).fetchall()
+        return [self._row_to_decision(r) for r in rows]
+
+    def latest_decisions(self) -> dict[tuple[str, str], dict[str, Any]]:
+        """Newest decision per (card_kind, ref_id), for the board payload."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM owner_decisions ORDER BY decided_at ASC, id ASC"
+            ).fetchall()
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:  # later rows win
+            d = self._row_to_decision(row)
+            out[(d["card_kind"], d["ref_id"])] = d
+        return out
+
+    def ack_decision(self, decision_id: Any, *, acked_by: Any = "muse",
+                     note: Any = None) -> tuple[dict[str, Any], bool]:
+        """Mark a decision handled. Returns ``(decision, newly_acked)``;
+        acking an already-acked decision is a no-op that keeps the first
+        ack's time/by/note."""
+        decision_id = _check_text("id", decision_id, 64, required=True).strip()
+        acked_by = _check_text("acked_by", acked_by, 200)
+        note = _check_text("note", note, MAX_DECISION_NOTE_CHARS)
+        now = _now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE owner_decisions SET acked_at=?, acked_by=?, ack_note=?"
+                    " WHERE id=? AND acked_at IS NULL",
+                    (now, acked_by, note, decision_id))
+                row = conn.execute("SELECT * FROM owner_decisions WHERE id = ?",
+                                   (decision_id,)).fetchone()
+                if row is None:
+                    raise MuseQueueError("DECISION_NOT_FOUND",
+                                         f"no owner decision {decision_id}")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return self._row_to_decision(row), cur.rowcount == 1
 
     def cancel(self, task_id: str) -> dict[str, Any]:
         """Cancel only a task that is not already terminal. A claimed/
