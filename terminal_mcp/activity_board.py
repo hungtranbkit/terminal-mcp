@@ -23,8 +23,10 @@ or detail -- only title/status -- and titles never fall back to prompt text.
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Iterable
+from urllib.parse import quote
 
 from .terminal_wall import _epoch
 
@@ -38,6 +40,8 @@ QUEUE_WINDOW_SECONDS = 48 * 3600
 SUMMARY_CHARS = 200
 DETAIL_CHARS = 4000
 DETAIL_TAIL_LINES = 8
+LATEST_OUTPUT_LINES = 3          # "Output mới nhất" on a session card
+LATEST_OUTPUT_CHARS = 240        # per line; the card CSS also clamps
 
 STATUS_LABELS = {
     # muse tasks
@@ -257,6 +261,46 @@ def _session_title(entry: dict[str, Any], include_previews: bool) -> str:
     return f"{agent} · {entry.get('session') or '?'}"
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f]")
+# Box-drawing / block elements: TUI frames (Claude/Codex input boxes, rules).
+_FRAME_CHARS = "".join(chr(c) for c in range(0x2500, 0x25A0))
+# Spinner glyphs agents print while thinking; a line of only these (plus
+# punctuation) says nothing.
+_SPINNER_CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠁⠂⠄⡀⢀⠠⠐⠈✻✽✢✶✳·*|/\\-—–•◐◓◑◒"
+_NOISE_STRIP = _FRAME_CHARS + _SPINNER_CHARS + " \t.:>…"
+
+
+def _latest_output(lines: Iterable[Any], limit: int = LATEST_OUTPUT_LINES) -> list[str]:
+    """The last ``limit`` meaningful screen lines, oldest first.
+
+    Dropped (conservatively -- only lines that carry no text at all):
+    blank lines, lines made only of box-drawing/frame glyphs, spinner
+    glyphs, or bare prompt marks (``>``). A framed text line
+    (``│ text │``) keeps its text with the frame trimmed. ANSI escapes and
+    control characters are removed. Each kept line is clipped."""
+    kept: list[str] = []
+    for raw in lines or []:
+        text = _ANSI_RE.sub("", str(raw)).rstrip()
+        if not text.strip(_NOISE_STRIP):
+            continue
+        text = text.strip(_FRAME_CHARS + " \t")
+        if not text:
+            continue
+        if len(text) > LATEST_OUTPUT_CHARS:
+            text = text[: LATEST_OUTPUT_CHARS - 1] + "…"
+        kept.append(text)
+    return kept[-limit:] if limit > 0 else []
+
+
+def session_open_url(entry: dict[str, Any]) -> str | None:
+    """Same deep link as /dashboard/live's "↗ Mở session" button:
+    ``/dashboard#`` + encodeURIComponent(qualified || session)."""
+    target = entry.get("qualified") or entry.get("session")
+    if not target:
+        return None
+    return "/dashboard#" + quote(str(target), safe="-_.!~*'()")
+
+
 def _session_card(entry: dict[str, Any], column_status: str, now: float,
                   include_previews: bool, badges: list[str]) -> dict[str, Any]:
     task = entry.get("task") if isinstance(entry.get("task"), dict) else {}
@@ -282,6 +326,12 @@ def _session_card(entry: dict[str, Any], column_status: str, now: float,
                          else None),
         ref_id=entry.get("key"), include_previews=include_previews,
         branch=entry.get("branch"), repo=entry.get("repo"),
+        # Screen output is session content: same tier as detail/summary.
+        latest_output=(_latest_output(entry.get("lines") or []) or None)
+        if include_previews else None,
+        # A plain in-app link; carries only the session name the card's
+        # own `session`/`ref_id` already show, and /dashboard re-guards.
+        open_url=session_open_url(entry),
         waiting_since=_session_activity(entry))
 
 
@@ -543,6 +593,12 @@ background:#33394a;color:#dfe3ea}
 .act-card summary{cursor:pointer;color:var(--accent);font-size:12px}
 .act-card pre{white-space:pre-wrap;font-size:12px;background:#12151b;padding:6px;border-radius:4px;
 max-height:320px;overflow:auto;margin:4px 0 0}
+.act-out{margin-top:6px;background:#12151b;border:1px solid var(--line);border-radius:4px;
+padding:4px 6px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;min-width:0}
+.act-out-h{color:var(--muted);font:11px system-ui,sans-serif;margin-bottom:2px}
+.act-out-l{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#d6deeb}
+.act-open{display:inline-block;margin-top:6px;padding:6px 10px;min-height:36px;line-height:24px;
+border:1px solid var(--line);border-radius:6px;color:var(--accent);text-decoration:none;font-size:13px}
 @media (max-width:900px){.act-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:640px){.act-board{grid-template-columns:1fr}.act-wrap{padding:8px}}
 </style></head>
@@ -594,6 +650,22 @@ max-height:320px;overflow:auto;margin:4px 0 0}
     p.appendChild(document.createTextNode(String(value)));
     card.appendChild(p);
   }
+  // Session card: newest meaningful screen lines + deep link to the
+  // session screen (same target as /dashboard/live "↗ Mở session").
+  // Session output is untrusted: textContent only.
+  function renderSessionExtras(card, c){
+    if (c.latest_output && c.latest_output.length){
+      var box = el("div", "act-out");
+      box.appendChild(el("div", "act-out-h", "Output mới nhất"));
+      c.latest_output.forEach(function(t){ box.appendChild(el("div", "act-out-l", t)); });
+      card.appendChild(box);
+    }
+    if (c.open_url && c.open_url.indexOf("/dashboard#") === 0){
+      var a = el("a", "act-open", "↗ Mở màn hình session");
+      a.href = c.open_url;
+      card.appendChild(a);
+    }
+  }
   function renderCard(c){
     var card = el("div", "act-card");
     var where = [c.source_label, c.machine, c.session].filter(Boolean).join(" · ");
@@ -613,6 +685,7 @@ max-height:320px;overflow:auto;margin:4px 0 0}
     line(card, "Chặn bởi", c.blocker);
     line(card, "Bước tiếp", c.next_step);
     if (c.progress_latest && c.progress_latest.note) line(card, "Tiến độ", c.progress_latest.note);
+    if (c.kind === "session") renderSessionExtras(card, c);
     var body = c.detail;
     if (!body && c.members && c.members.length){
       body = c.members.map(function(m){

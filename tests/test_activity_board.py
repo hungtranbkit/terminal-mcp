@@ -62,13 +62,15 @@ def _lane(lane_id, status, *, heartbeat, title="lane", blocker=None, next_step=N
 
 
 def _session(name, state, *, node="dell", last_activity=None, created=None, task=None,
-             preview=SECRET_PROMPT, current_task=None, active=None):
-    return {"key": f"{node}/{name}", "session": name, "node_id": node, "node_name": node.upper(),
+             preview=SECRET_PROMPT, current_task=None, active=None, lines=None):
+    return {"key": f"{node}/{name}", "session": name, "qualified": f"{node}/{name}",
+            "node_id": node, "node_name": node.upper(),
             "state": state, "reason": f"{state.lower()} reason", "agent": "claude",
             "active": state in ("RUNNING", "WAITING", "ERROR") if active is None else active,
             "last_activity_at": last_activity, "created_at": created, "finished_at": None,
             "activated_at": None, "last_input_preview": preview, "task": task,
-            "current_task": current_task, "blocker": None, "lines": ["$ make test", "ok"]}
+            "current_task": current_task, "blocker": None,
+            "lines": ["$ make test", "ok"] if lines is None else lines}
 
 
 def _snapshot(*sessions, errors=()):
@@ -251,6 +253,85 @@ def test_without_previews_no_card_leaks_the_prompt():
             # The idle group still lists names (no prompt) via members.
             group = next(c for c in p["columns"]["waiting"] if c["kind"] == "session_group")
             assert group["members"][0]["session"] == "old"
+
+
+SCREEN_SECRET = "SCREEN-SECRET-91c output line"
+
+
+def test_session_card_latest_output_filters_noise_and_keeps_last_three():
+    lines = ["first real line", "", "   ", "\x1b[32mcolored ok\x1b[0m",
+             "╭──────────────────────╮", "│ framed text here     │",
+             "╰──────────────────────╯", "⠋", "✻ ", "> ", "──────", "…",
+             "second-to-last", "x" * 500, "   ", "⠙"]
+    p = build_activity_payload(
+        muse_store=FakeMuse(),
+        live_snapshot=_snapshot(_session("run", "RUNNING", last_activity=NOW - 5, lines=lines)),
+        now=NOW)
+    card = p["columns"]["running"][0]
+    out = card["latest_output"]
+    assert len(out) == 3
+    assert out[0] == "framed text here"
+    assert out[1] == "second-to-last"
+    assert out[2].startswith("xxx") and out[2].endswith("…") and len(out[2]) <= 240
+    # ANSI stripped from a kept line
+    p2 = build_activity_payload(
+        muse_store=FakeMuse(),
+        live_snapshot=_snapshot(_session("r", "RUNNING", last_activity=NOW - 5,
+                                         lines=["\x1b[32mcolored ok\x1b[0m", "⠋"])), now=NOW)
+    assert p2["columns"]["running"][0]["latest_output"] == ["colored ok"]
+    # A screen of nothing but noise -> no block at all (None, not []).
+    p3 = build_activity_payload(
+        muse_store=FakeMuse(),
+        live_snapshot=_snapshot(_session("r", "RUNNING", last_activity=NOW - 5,
+                                         lines=["", "╭───╮", "╰───╯", "⠋"])), now=NOW)
+    assert p3["columns"]["running"][0]["latest_output"] is None
+
+
+def test_session_card_open_url_matches_live_page_link():
+    from terminal_mcp.activity_board import session_open_url
+
+    p = build_activity_payload(
+        muse_store=FakeMuse(),
+        live_snapshot=_snapshot(_session("wait", "WAITING", node="m910", last_activity=NOW - 5)),
+        now=NOW)
+    card = p["columns"]["needs_owner"][0]
+    # encodeURIComponent("m910/wait") == "m910%2Fwait"
+    assert card["open_url"] == "/dashboard#m910%2Fwait"
+    # local session: qualified is the bare name
+    assert session_open_url({"qualified": "muse", "session": "muse"}) == "/dashboard#muse"
+    assert session_open_url({"qualified": None, "session": "a b&c"}) == "/dashboard#a%20b%26c"
+    assert session_open_url({}) is None
+
+
+def test_session_group_stays_compact_without_output():
+    sessions = [_session(f"idle-{i}", "IDLE", last_activity=NOW - 9 * 3600,
+                         lines=[SCREEN_SECRET]) for i in range(5)]
+    p = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(*sessions), now=NOW)
+    groups = [c for c in p["columns"]["waiting"] if c["kind"] == "session_group"]
+    assert len(groups) == 1 and len(p["columns"]["waiting"]) == 1
+    assert "latest_output" not in groups[0]
+    assert SCREEN_SECRET not in json.dumps(p)
+
+
+def test_without_previews_no_latest_output():
+    s = _session("run", "RUNNING", last_activity=NOW - 5, lines=[SCREEN_SECRET])
+    on = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(s), now=NOW)
+    assert on["columns"]["running"][0]["latest_output"] == [SCREEN_SECRET]
+    off = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(s), now=NOW,
+                                 include_previews=False)
+    card = off["columns"]["running"][0]
+    assert card["latest_output"] is None
+    assert "SCREEN-SECRET-91c" not in json.dumps(off)
+    # open_url kept: it carries only the session name the card already shows.
+    assert card["open_url"] == "/dashboard#dell%2Frun"
+    assert card["session"] == "run"
+
+
+def test_html_renders_session_output_and_open_link():
+    assert "Output mới nhất" in ACTIVITY_HTML
+    assert "↗ Mở màn hình session" in ACTIVITY_HTML
+    assert "latest_output" in ACTIVITY_HTML and "open_url" in ACTIVITY_HTML
+    assert "text-overflow:ellipsis" in ACTIVITY_HTML
 
 
 def test_html_renders_without_innerhtml_and_polls():
