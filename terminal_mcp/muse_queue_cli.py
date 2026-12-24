@@ -123,6 +123,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--blocker", help="empty string clears it")
     p.add_argument("--next-step", dest="next_step", help="empty string clears it")
     p.add_argument("--detail")
+    p.add_argument("--chat-id", dest="chat_id",
+                   help='Muse chat UUID, or "main" for the main chat; '
+                        'empty string clears it')
 
     p = sub.add_parser("lane-list", help="list Muse lanes, newest first")
     p.add_argument("--limit", type=int, default=100)
@@ -188,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
             out = {"lane": store.upsert_lane(
                 args.lane_id, status=args.status, title=args.title,
                 chat=args.chat, stage=args.stage, blocker=args.blocker,
-                next_step=args.next_step, detail=args.detail)}
+                next_step=args.next_step, detail=args.detail,
+                chat_id=args.chat_id)}
         elif args.command == "lane-list":
             out = {"lanes": store.list_lanes(args.limit)}
         elif args.command == "decisions-list":

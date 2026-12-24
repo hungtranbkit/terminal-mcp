@@ -130,6 +130,31 @@ def _check_text(name: str, value: Any, limit: int, *, required: bool = False) ->
     return value
 
 
+# Literal chat_id meaning "Muse's main chat" (no thread UUID needed).
+LANE_MAIN_CHAT = "main"
+
+
+def _check_chat_id(value: Any) -> str | None:
+    """Lane chat_id: None keeps, "" clears, else a UUID (stored canonical
+    lowercase) or the literal "main". Anything else -- a free URL, junk
+    text -- is rejected so the board never links somewhere unexpected."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise MuseQueueError("INVALID_ARGUMENT", "chat_id must be a string")
+    value = value.strip()
+    if value == "":
+        return ""
+    if value == LANE_MAIN_CHAT:
+        return LANE_MAIN_CHAT
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        raise MuseQueueError(
+            "INVALID_ARGUMENT",
+            'chat_id must be a Muse chat UUID or "main"') from None
+
+
 class MuseTaskStore:
     """SQLite-backed muse_tasks queue. One short connection per operation,
     WAL + busy_timeout, so the controller process and the SSH CLI process
@@ -200,8 +225,17 @@ class MuseTaskStore:
                     detail TEXT,
                     heartbeat_at REAL NOT NULL,
                     created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    chat_id TEXT
                 )""")
+                # Additive migration: a muse_lanes table from before the
+                # "Mở chat Muse" link gains chat_id in place (old rows keep
+                # NULL). Idempotent; runs under the BEGIN IMMEDIATE above.
+                lane_cols = {r[1] for r in conn.execute(
+                    "PRAGMA table_info(muse_lanes)")}
+                if "chat_id" not in lane_cols:
+                    conn.execute("ALTER TABLE muse_lanes "
+                                 "ADD COLUMN chat_id TEXT")
                 # Owner decisions from /dashboard/activity "Cần anh chốt"
                 # cards. Additive table, same in-place migration story as
                 # muse_lanes. At most ONE pending (un-acked) decision per
@@ -581,11 +615,12 @@ class MuseTaskStore:
     def upsert_lane(self, lane_id: Any, *, title: Any = None, chat: Any = None,
                     stage: Any = None, status: Any = "running",
                     blocker: Any = None, next_step: Any = None,
-                    detail: Any = None) -> dict[str, Any]:
+                    detail: Any = None, chat_id: Any = None) -> dict[str, Any]:
         """Create or update one Muse lane; refreshes heartbeat_at.
 
-        On update a None field keeps the stored value. blocker/next_step
-        may be cleared by passing an empty string (stored as NULL)."""
+        On update a None field keeps the stored value. blocker/next_step/
+        chat_id may be cleared by passing an empty string (stored as NULL).
+        chat_id is a Muse chat UUID (stored canonical lowercase) or "main"."""
         lane_id = _check_text("id", lane_id, MAX_LANE_ID_CHARS, required=True)
         lane_id = lane_id.strip()
         if status not in LANE_STATUSES:
@@ -597,6 +632,7 @@ class MuseTaskStore:
         blocker = _check_text("blocker", blocker, MAX_FIELD_CHARS)
         next_step = _check_text("next_step", next_step, MAX_FIELD_CHARS)
         detail = _check_text("detail", detail, MAX_FIELD_CHARS)
+        chat_id = _check_chat_id(chat_id)
         now = _now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -607,9 +643,10 @@ class MuseTaskStore:
                     conn.execute(
                         "INSERT INTO muse_lanes (id, title, chat, stage, status,"
                         " blocker, next_step, detail, heartbeat_at, created_at,"
-                        " updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        " updated_at, chat_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (lane_id, title, chat, stage, status, blocker or None,
-                         next_step or None, detail, now, now, now))
+                         next_step or None, detail, now, now, now,
+                         chat_id or None))
                 else:
                     def keep(new: Any, column: str, *, clearable: bool = False) -> Any:
                         if new is None:
@@ -620,12 +657,13 @@ class MuseTaskStore:
                     conn.execute(
                         "UPDATE muse_lanes SET title=?, chat=?, stage=?, status=?,"
                         " blocker=?, next_step=?, detail=?, heartbeat_at=?,"
-                        " updated_at=? WHERE id=?",
+                        " updated_at=?, chat_id=? WHERE id=?",
                         (keep(title, "title"), keep(chat, "chat"),
                          keep(stage, "stage"), status,
                          keep(blocker, "blocker", clearable=True),
                          keep(next_step, "next_step", clearable=True),
-                         keep(detail, "detail"), now, now, lane_id))
+                         keep(detail, "detail"), now, now,
+                         keep(chat_id, "chat_id", clearable=True), lane_id))
                 row = conn.execute("SELECT * FROM muse_lanes WHERE id = ?",
                                    (lane_id,)).fetchone()
                 conn.execute("COMMIT")

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import re
 import time
+import uuid
 from typing import Any, Iterable
 from urllib.parse import quote
 
@@ -58,6 +59,9 @@ QUEUE_WINDOW_SECONDS = 48 * 3600
 # board. Display filter only -- muse_lanes rows are never deleted.
 LANE_WINDOW_SECONDS = 48 * 3600
 LIVE_PAGE_URL = "/dashboard/live"
+# Muse's main chat. A lane whose chat_id is this UUID (or the literal
+# "main") opens the main chat view (hatch://chat) rather than a thread.
+MAIN_CHAT_ID = "0c4374fc-a8de-458e-8040-260371af33c6"
 SUMMARY_CHARS = 200
 DETAIL_CHARS = 4000
 DETAIL_TAIL_LINES = 8
@@ -226,6 +230,26 @@ def _muse_task_cards(tasks: list[dict[str, Any]], now: float,
 
 # -- Muse lanes ---------------------------------------------------------------
 
+def lane_chat_url(chat_id: Any) -> str | None:
+    """"↗ Mở chat Muse" target for a lane. Re-validated here (defense in
+    depth: the DB may be hand-edited) -- only "main"/MAIN_CHAT_ID or a real
+    UUID produce a link; anything else gives None (no button)."""
+    if not isinstance(chat_id, str):
+        return None
+    value = chat_id.strip()
+    if not value:
+        return None
+    if value == "main":
+        return "hatch://chat"
+    try:
+        canonical = str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        return None
+    if canonical == MAIN_CHAT_ID:
+        return "hatch://chat"
+    return "hatch://thread/" + canonical
+
+
 def _lane_cards(lanes: list[dict[str, Any]], now: float,
                 include_previews: bool) -> list[tuple[str, dict[str, Any]]]:
     out: list[tuple[str, dict[str, Any]]] = []
@@ -268,7 +292,10 @@ def _lane_cards(lanes: list[dict[str, Any]], now: float,
             badges=badges, blocker=_clip(lane.get("blocker"), 300),
             next_step=_clip(lane.get("next_step"), 300), ref_id=lane_id,
             include_previews=include_previews, wait_reason=wait_reason,
-            waiting_since=updated)))
+            waiting_since=updated,
+            # Only "hatch://chat" / "hatch://thread/<uuid>" -- see
+            # lane_chat_url; the JS re-checks the prefix before linking.
+            chat_url=lane_chat_url(lane.get("chat_id")))))
     return out
 
 
@@ -830,6 +857,17 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
       card.appendChild(a);
     }
   }
+  // Lane card: link to the Muse chat running this lane. Only the two
+  // hatch:// shapes the server builds are accepted.
+  function renderLaneExtras(card, c){
+    var u = c.chat_url;
+    if (typeof u === "string" &&
+        (u === "hatch://chat" || u.indexOf("hatch://thread/") === 0)){
+      var a = el("a", "act-open", "↗ Mở chat Muse");
+      a.href = u;
+      card.appendChild(a);
+    }
+  }
   // -- owner decisions ("Cần anh chốt") ---------------------------------
   var DECISION_API = "/dashboard/api/activity/decision";
   var NOTE_MAX = 500;
@@ -932,6 +970,7 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
     line(card, "Bước tiếp", c.next_step);
     if (c.progress_latest && c.progress_latest.note) line(card, "Tiến độ", c.progress_latest.note);
     if (c.kind === "session") renderSessionExtras(card, c);
+    if (c.kind === "muse_lane") renderLaneExtras(card, c);
     if (c.decision_kind && c.ref_id) renderDecision(card, c);
     var body = c.detail;
     if (!body && c.members && c.members.length){
