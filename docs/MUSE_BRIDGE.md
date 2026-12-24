@@ -165,6 +165,48 @@ directory as `python3 -m terminal_mcp.muse_queue_cli lane-upsert ...`.
   can read the dashboard sees title/chat/blocker/next_step; stage and
   detail are shown to operator/owner only.
 
+## Owner decisions from the board ("Chốt làm" / "Chốt không làm")
+
+Every card in "Cần anh chốt" that is a Muse task in `waiting_approval` or a
+Muse lane in `waiting_approval`/`blocked` carries two buttons and a short
+note (max 500 chars). A click is `POST /dashboard/api/activity/decision`
+behind the dashboard's existing mutation guard (mutations enabled +
+same-origin CSRF check + Cloudflare Access verification) and the
+operator/owner role check; the decider recorded is the **verified Access
+identity**, never a value in the request. It writes one row to table
+`owner_decisions` in the same `muse_tasks.db` (additive; an older release
+ignores it): kind (`task`/`lane`), id, `approve`/`reject`, note, time,
+decided_by, the card's status/title at decision time.
+
+At most one **pending** decision per card: a double click or a resend --
+even one asking the opposite -- returns the first decision unchanged. The
+card then shows "Anh đã chốt: làm/không làm lúc HH:MM" and the buttons go
+away until Muse acks it.
+
+**Muse sync loop** (on each poll, alongside `count-queued`):
+
+```
+ssh <hp> 'terminal-mcp-muse-queue decisions-list --json'   # pending, oldest first
+#   {"decisions": [{"id": "dec_...", "card_kind": "task", "ref_id": "muse_...",
+#                   "decision": "approve", "note": "...", "decided_by": "...",
+#                   "decided_at": "...", "card_status": "waiting_approval", ...}]}
+# ... act on each decision ...
+ssh <hp> 'terminal-mcp-muse-queue decisions-ack --id dec_... --note "đã merge PR 300"'
+```
+
+- A decision is the owner's chốt for **exactly the item on that card**
+  (`card_kind` + `ref_id`) and the question it was paused on -- `approve`:
+  do the step it was waiting for; `reject`: do not do it (cancel the task /
+  close or re-plan the lane and say so). It authorizes nothing else and
+  never carries over to another task, lane or later step. The note is the
+  owner's instruction for that step; it is not a credential.
+- After acting, move the task/lane on (`set-status`, `lane-upsert`) **then**
+  `decisions-ack`. Ack is idempotent (`already_acked: true` on repeat) and
+  keeps the first ack's time/note. `decisions-list --all` includes acked
+  decisions for history.
+- Once acked, if the same task/lane comes back to "Cần anh chốt" for a new
+  question, the buttons return and a new decision may be recorded.
+
 ## Muse poller (hook, not cron-agent)
 
 Muse checks with a lightweight hook script every ~60s running only:

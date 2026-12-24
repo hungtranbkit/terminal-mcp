@@ -451,7 +451,7 @@ def test_cli_lane_upsert_and_list(tmp_path, capsys):
 
 # -- routes -------------------------------------------------------------------
 
-def _server(tmp_path, monkeypatch, *, access: bool = False):
+def _server(tmp_path, monkeypatch, *, access: bool = False, mutations: bool = True):
     from terminal_mcp.audit import AuditStore
     from terminal_mcp.config import (AppConfig, DashboardConfig, InputPolicyConfig,
                                      PermissionsConfig)
@@ -462,8 +462,9 @@ def _server(tmp_path, monkeypatch, *, access: bool = False):
 
     monkeypatch.setenv("TERMINAL_MCP_MUSE_DB", str(tmp_path / "muse_tasks.db"))
     dashboard = DashboardConfig(cloudflare_access_team_domain="test-team.cloudflareaccess.com",
-                                cloudflare_access_audience="test-aud") if access \
-        else DashboardConfig()
+                                cloudflare_access_audience="test-aud",
+                                mutations_enabled=mutations) if access \
+        else DashboardConfig(mutations_enabled=mutations)
     config = AppConfig(PermissionsConfig(True, True), ("test-*",), 50, 20,
                        InputPolicyConfig(allowed_session_patterns=("test-*",)),
                        dashboard=dashboard)
@@ -523,3 +524,296 @@ def test_api_never_5xxs_when_the_build_explodes(tmp_path, monkeypatch):
     assert body["error"] == "ACTIVITY_FAILED"
     assert all(body["columns"][c] == [] for c in COLUMNS)
     assert api.headers["cache-control"] == "no-store"
+
+
+# -- owner decisions: store --------------------------------------------------
+
+def _waiting_task(store):
+    task = store.submit(SECRET_PROMPT, title="Merge PR 300?")
+    store.claim_next()
+    store.set_status(task["id"], "waiting_approval", approval_note="cần anh duyệt merge")
+    return task["id"]
+
+
+def test_record_decision_idempotent_and_never_overwritten(store):
+    task_id = _waiting_task(store)
+    first, created = store.record_decision("task", task_id, "approve", note=" ok làm đi ",
+                                           decided_by="owner@example.com")
+    assert created is True
+    assert first["decision"] == "approve" and first["note"] == "ok làm đi"
+    assert first["card_status"] == "waiting_approval" and first["card_title"] == "Merge PR 300?"
+    assert first["decided_by"] == "owner@example.com" and first["pending"] is True
+    # Double click, and a resend asking the OPPOSITE: the first one stands.
+    again, created2 = store.record_decision("task", task_id, "approve")
+    other, created3 = store.record_decision("task", task_id, "reject", note="đổi ý")
+    assert created2 is False and created3 is False
+    assert again["id"] == other["id"] == first["id"]
+    assert other["decision"] == "approve" and other["note"] == "ok làm đi"
+    assert len(store.list_decisions(pending_only=False)) == 1
+
+
+def test_record_decision_validation(store):
+    task_id = _waiting_task(store)
+    for kind, ref, dec in (("bogus", task_id, "approve"), ("task", task_id, "maybe"),
+                           ("task", "", "approve")):
+        with pytest.raises(MuseQueueError) as exc:
+            store.record_decision(kind, ref, dec)
+        assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(MuseQueueError) as exc:
+        store.record_decision("task", task_id, "approve", note="n" * 501)
+    assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(MuseQueueError) as exc:
+        store.record_decision("task", "muse_nope", "approve")
+    assert exc.value.code == "CARD_NOT_FOUND"
+    running = store.submit("x")
+    store.claim_next()
+    with pytest.raises(MuseQueueError) as exc:
+        store.record_decision("task", running["id"], "approve")
+    assert exc.value.code == "NOT_AWAITING_DECISION"
+    store.upsert_lane("lane-run", status="running")
+    with pytest.raises(MuseQueueError) as exc:
+        store.record_decision("lane", "lane-run", "approve")
+    assert exc.value.code == "NOT_AWAITING_DECISION"
+    store.upsert_lane("lane-blk", status="blocked")
+    d, created = store.record_decision("lane", "lane-blk", "reject")
+    assert created and d["card_kind"] == "lane"
+    assert store.list_decisions(pending_only=False) == [d]
+
+
+def test_ack_then_new_decision_allowed(store):
+    task_id = _waiting_task(store)
+    d, _ = store.record_decision("task", task_id, "reject")
+    acked, newly = store.ack_decision(d["id"], note="đã hủy theo chốt")
+    assert newly is True and acked["pending"] is False and acked["ack_note"] == "đã hủy theo chốt"
+    again, newly2 = store.ack_decision(d["id"], note="second")
+    assert newly2 is False and again["ack_note"] == "đã hủy theo chốt"
+    assert store.list_decisions() == []
+    with pytest.raises(MuseQueueError) as exc:
+        store.ack_decision("dec_missing")
+    assert exc.value.code == "DECISION_NOT_FOUND"
+    # The card went back to waiting_approval for a new question: a new chốt.
+    d2, created = store.record_decision("task", task_id, "approve")
+    assert created and d2["id"] != d["id"]
+    assert store.latest_decisions()[("task", task_id)]["id"] == d2["id"]
+
+
+def test_decisions_table_is_additive_on_an_old_db(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE muse_tasks (id TEXT PRIMARY KEY, created_at REAL NOT NULL,"
+                 " updated_at REAL NOT NULL, source TEXT NOT NULL DEFAULT 'chatgpt', title TEXT,"
+                 " prompt TEXT NOT NULL, context TEXT, acceptance TEXT, limits TEXT,"
+                 " status TEXT NOT NULL DEFAULT 'queued', claimed_at REAL, heartbeat_at REAL,"
+                 " attempts INTEGER NOT NULL DEFAULT 0, result_md TEXT, error TEXT,"
+                 " approval_note TEXT, idempotency_key TEXT, progress_json TEXT)")
+    conn.execute("CREATE TABLE muse_lanes (id TEXT PRIMARY KEY, title TEXT, chat TEXT,"
+                 " stage TEXT, status TEXT NOT NULL, blocker TEXT, next_step TEXT, detail TEXT,"
+                 " heartbeat_at REAL NOT NULL, created_at REAL NOT NULL,"
+                 " updated_at REAL NOT NULL)")
+    conn.execute("INSERT INTO muse_tasks (id, created_at, updated_at, prompt, status) "
+                 "VALUES ('muse_old', 1, 1, 'p', 'waiting_approval')")
+    conn.execute("INSERT INTO muse_lanes VALUES ('l', 't', NULL, NULL, 'blocked', NULL, NULL,"
+                 " NULL, 1, 1, 1)")
+    conn.commit()
+    conn.close()
+    store = MuseTaskStore(db)
+    MuseTaskStore(db)                       # second open: idempotent migration
+    assert store.get("muse_old")["status"] == "waiting_approval"
+    assert store.list_lanes()[0]["id"] == "l"
+    d, created = store.record_decision("task", "muse_old", "approve")
+    assert created and store.list_decisions()[0]["id"] == d["id"]
+
+
+# -- owner decisions: payload --------------------------------------------------
+
+def test_payload_carries_decision_and_decidable(store, monkeypatch):
+    monkeypatch.setattr(muse_queue, "_now", lambda: NOW - 60)
+    waiting = _waiting_task(store)
+    decided_id = _waiting_task(store)
+    store.upsert_lane("lane-blk", title="Lane chặn", status="blocked", blocker="chờ anh")
+    store.upsert_lane("lane-run", title="Lane chạy", status="running")
+    d, _ = store.record_decision("task", decided_id, "reject", note="NOTE-SECRET không làm",
+                                 decided_by="owner@example.com")
+    p = build_activity_payload(muse_store=store, live_snapshot=_snapshot(), now=NOW)
+    cards = {c["ref_id"]: c for c in _all_cards(p)}
+    assert cards[waiting]["decidable"] is True and cards[waiting]["decision"] is None
+    assert cards[waiting]["decision_kind"] == "task"
+    assert cards["lane-blk"]["decidable"] is True and cards["lane-blk"]["decision_kind"] == "lane"
+    assert cards["lane-run"]["decidable"] is False
+    dec = cards[decided_id]
+    assert dec["decidable"] is False
+    assert dec["decision"]["decision"] == "reject" and dec["decision"]["pending"] is True
+    assert dec["decision"]["note"] == "NOTE-SECRET không làm"
+    assert dec["decision"]["decided_at"] == NOW - 60
+    assert dec["decision"]["id"] == d["id"]
+    # Low role: decision visible (what/when), note + who withheld, no buttons.
+    low = build_activity_payload(muse_store=store, live_snapshot=_snapshot(), now=NOW,
+                                 include_previews=False)
+    lc = {c["ref_id"]: c for c in _all_cards(low)}
+    assert lc[decided_id]["decision"]["decision"] == "reject"
+    assert all(c.get("decidable") in (None, False) for c in _all_cards(low))
+    blob = json.dumps(low, ensure_ascii=False)
+    assert "NOTE-SECRET" not in blob and "owner@example.com" not in blob
+    # Acked -> shows as handled; card still waiting -> may be decided again.
+    store.ack_decision(d["id"])
+    p2 = build_activity_payload(muse_store=store, live_snapshot=_snapshot(), now=NOW)
+    c2 = next(c for c in _all_cards(p2) if c["ref_id"] == decided_id)
+    assert c2["decision"]["pending"] is False and c2["decidable"] is True
+
+
+def test_decision_read_failure_is_a_source_error():
+    class Broken(FakeMuse):
+        def latest_decisions(self):
+            raise RuntimeError("no such table: owner_decisions")
+
+    p = build_activity_payload(
+        muse_store=Broken([_task("muse_w", "waiting_approval", updated=NOW - 60)]),
+        live_snapshot=_snapshot(), now=NOW)
+    assert _ids(p, "needs_owner") == ["muse_w"]
+    assert any(e.startswith("owner_decisions: không đọc được") for e in p["source_errors"])
+
+
+def test_html_has_decision_controls_without_innerhtml():
+    for label in ("Chốt làm", "Chốt không làm", "Anh đã chốt: ", "/dashboard/api/activity/decision",
+                  "maxLength = NOTE_MAX", "NOTE_MAX = 500"):
+        assert label in ACTIVITY_HTML
+    assert "innerHTML" not in ACTIVITY_HTML
+    assert "min-height:44px" in ACTIVITY_HTML
+
+
+# -- owner decisions: CLI --------------------------------------------------------
+
+def test_cli_decisions_list_and_ack(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = MuseTaskStore(db)
+    task_id = _waiting_task(store)
+    store.upsert_lane("lane-x", status="waiting_approval")
+    d1, _ = store.record_decision("task", task_id, "approve", note="ok")
+    d2, _ = store.record_decision("lane", "lane-x", "reject")
+    assert cli_main(["--db", db, "decisions-list", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)["decisions"]
+    assert [d["id"] for d in listed] == [d1["id"], d2["id"]]
+    assert listed[0]["card_kind"] == "task" and listed[0]["ref_id"] == task_id
+    assert listed[0]["decision"] == "approve" and listed[0]["note"] == "ok"
+    assert cli_main(["--db", db, "decisions-ack", "--id", d1["id"], "--note", "merged"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["already_acked"] is False and out["decision"]["ack_note"] == "merged"
+    assert out["decision"]["acked_by"] == "muse"
+    assert cli_main(["--db", db, "decisions-ack", "--id", d1["id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["already_acked"] is True
+    assert cli_main(["--db", db, "decisions-list"]) == 0
+    assert [d["id"] for d in json.loads(capsys.readouterr().out)["decisions"]] == [d2["id"]]
+    assert cli_main(["--db", db, "decisions-list", "--all"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["decisions"]) == 2
+    assert cli_main(["--db", db, "decisions-ack", "--id", "dec_nope"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "DECISION_NOT_FOUND"
+
+
+# -- owner decisions: route ------------------------------------------------------
+
+DECISION_URL = "/dashboard/api/activity/decision"
+ORIGIN = {"Origin": "https://testserver"}
+
+
+def _decision_rows(tmp_path):
+    return MuseTaskStore(tmp_path / "muse_tasks.db").list_decisions(pending_only=False)
+
+
+def test_decision_route_records_idempotently_and_shows_on_board(tmp_path, monkeypatch):
+    store = MuseTaskStore(tmp_path / "muse_tasks.db")
+    task_id = _waiting_task(store)
+    server = _server(tmp_path, monkeypatch)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    r = client.post(DECISION_URL, headers=ORIGIN,
+                    json={"kind": "task", "id": task_id, "decision": "approve", "note": "làm đi"})
+    assert r.status_code == 200, r.text
+    assert r.headers["cache-control"] == "no-store"
+    body = r.json()
+    assert body["created"] is True and body["decision"]["decision"] == "approve"
+    assert body["decision"]["note"] == "làm đi" and body["decision"]["pending"] is True
+    # Double click + a different resend: same decision back, nothing new written.
+    for decision in ("approve", "reject"):
+        again = client.post(DECISION_URL, headers=ORIGIN,
+                            json={"kind": "task", "id": task_id, "decision": decision})
+        assert again.status_code == 200
+        assert again.json()["created"] is False
+        assert again.json()["decision"]["id"] == body["decision"]["id"]
+        assert again.json()["decision"]["decision"] == "approve"
+    rows = _decision_rows(tmp_path)
+    assert len(rows) == 1 and rows[0]["decided_by"] == "dashboard:unverified"
+    board = client.get("/dashboard/api/activity").json()
+    card = next(c for c in board["columns"]["needs_owner"] if c["ref_id"] == task_id)
+    assert card["decision"]["decision"] == "approve" and card["decidable"] is False
+
+
+def test_decision_route_validation_and_note_limit(tmp_path, monkeypatch):
+    store = MuseTaskStore(tmp_path / "muse_tasks.db")
+    task_id = _waiting_task(store)
+    store.upsert_lane("lane-run", status="running")
+    server = _server(tmp_path, monkeypatch)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    too_long = client.post(DECISION_URL, headers=ORIGIN, json={
+        "kind": "task", "id": task_id, "decision": "approve", "note": "n" * 501})
+    assert too_long.status_code == 400 and too_long.json()["error"] == "NOTE_TOO_LONG"
+    for bad in ({"kind": "session", "id": task_id, "decision": "approve"},
+                {"kind": "task", "id": task_id, "decision": "yes"},
+                {"kind": "task", "decision": "approve"},
+                {"kind": "task", "id": task_id, "decision": "approve", "note": 5}):
+        r = client.post(DECISION_URL, headers=ORIGIN, json=bad)
+        assert r.status_code == 400 and r.json()["error"] == "INVALID_REQUEST", bad
+    missing = client.post(DECISION_URL, headers=ORIGIN,
+                          json={"kind": "task", "id": "muse_nope", "decision": "approve"})
+    assert missing.status_code == 404 and missing.json()["error"] == "CARD_NOT_FOUND"
+    running = client.post(DECISION_URL, headers=ORIGIN,
+                          json={"kind": "lane", "id": "lane-run", "decision": "approve"})
+    assert running.status_code == 409 and running.json()["error"] == "NOT_AWAITING_DECISION"
+    exactly = client.post(DECISION_URL, headers=ORIGIN, json={
+        "kind": "task", "id": task_id, "decision": "reject", "note": "n" * 500})
+    assert exactly.status_code == 200 and len(exactly.json()["decision"]["note"]) == 500
+    assert len(_decision_rows(tmp_path)) == 1
+
+
+def test_decision_route_blocks_without_auth_origin_or_role(tmp_path, monkeypatch):
+    import terminal_mcp.dashboard as dashboard_mod
+    from terminal_mcp.cf_access import AccessIdentity
+
+    store = MuseTaskStore(tmp_path / "muse_tasks.db")
+    task_id = _waiting_task(store)
+    payload = {"kind": "task", "id": task_id, "decision": "approve"}
+    server = _server(tmp_path, monkeypatch, access=True)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    # Not signed in through Cloudflare Access.
+    r = client.post(DECISION_URL, headers=ORIGIN, json=payload)
+    assert r.status_code == 403 and r.json()["error"] == "CLOUDFLARE_ACCESS_VERIFICATION_FAILED"
+    # Cross-site / no Origin: CSRF check refuses before anything else.
+    r = client.post(DECISION_URL, headers={"Origin": "https://evil.example"}, json=payload)
+    assert r.status_code == 403 and r.json()["error"] == "ORIGIN_NOT_ALLOWED"
+    r = client.post(DECISION_URL, json=payload)
+    assert r.status_code == 403 and r.json()["error"] == "ORIGIN_NOT_ALLOWED"
+    # Verified identity but a role below operator.
+    who = AccessIdentity(email="owner@example.com", subject="s", raw_claims={})
+    monkeypatch.setattr(dashboard_mod, "verify_access_assertion", lambda *a, **k: who)
+    monkeypatch.setattr(dashboard_mod, "role_for_identity", lambda *a, **k: "anonymous")
+    r = client.post(DECISION_URL, headers={**ORIGIN, "Cf-Access-Jwt-Assertion": "x"},
+                    json=payload)
+    assert r.status_code == 403 and r.json()["error"] == "OPERATOR_REQUIRED"
+    assert _decision_rows(tmp_path) == []
+    # Operator: recorded, attributed to the VERIFIED identity (not the body).
+    monkeypatch.setattr(dashboard_mod, "role_for_identity", lambda *a, **k: "operator")
+    r = client.post(DECISION_URL, headers={**ORIGIN, "Cf-Access-Jwt-Assertion": "x"},
+                    json={**payload, "decided_by": "spoof@example.com"})
+    assert r.status_code == 200 and r.json()["created"] is True
+    rows = _decision_rows(tmp_path)
+    assert len(rows) == 1 and rows[0]["decided_by"] == "owner@example.com"
+
+
+def test_decision_route_refused_when_mutations_disabled(tmp_path, monkeypatch):
+    store = MuseTaskStore(tmp_path / "muse_tasks.db")
+    task_id = _waiting_task(store)
+    server = _server(tmp_path, monkeypatch, mutations=False)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    r = client.post(DECISION_URL, headers=ORIGIN,
+                    json={"kind": "task", "id": task_id, "decision": "approve"})
+    assert r.status_code == 403 and r.json()["error"] == "DASHBOARD_MUTATIONS_DISABLED"
+    assert _decision_rows(tmp_path) == []

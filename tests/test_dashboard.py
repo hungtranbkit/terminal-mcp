@@ -1711,6 +1711,12 @@ def test_dashboard_mobile_batch_no_unexpected_route_changes(read_config):
         # Live Session Monitor (live_sessions.py), a later separate feature.
         "/dashboard/live": {"GET", "HEAD"},
         "/dashboard/api/live-sessions": {"GET", "HEAD"},
+        # Activity board (activity_board.py): read-only board + the owner's
+        # "Chốt làm/không làm" decision POST (mutation-guarded, operator only;
+        # writes owner_decisions in the muse queue DB, never touches a session).
+        "/dashboard/activity": {"GET", "HEAD"},
+        "/dashboard/api/activity": {"GET", "HEAD"},
+        "/dashboard/api/activity/decision": {"POST"},
         # Fleet-aware lifecycle preview and explicitly confirmed safe cleanup.
         "/dashboard/api/session-cleanup-preview": {"GET", "HEAD"},
         "/dashboard/api/session-cleanup-safe": {"POST"},

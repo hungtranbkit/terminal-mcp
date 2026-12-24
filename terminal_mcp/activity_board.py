@@ -20,6 +20,12 @@ without a server. A source that cannot be read becomes a line in
 Privacy: prompts are untrusted, owner-sensitive content. With
 ``include_previews=False`` (role below operator) no card carries a summary
 or detail -- only title/status -- and titles never fall back to prompt text.
+Session cards' ``latest_output`` (screen lines) is withheld the same way.
+
+Owner decisions: Muse task/lane cards carry their newest owner decision
+(muse_queue owner_decisions table) and ``decidable`` when the "Chốt làm" /
+"Chốt không làm" buttons apply. The board payload itself stays read-only;
+the click goes to POST /dashboard/api/activity/decision (dashboard.py).
 """
 from __future__ import annotations
 
@@ -456,6 +462,47 @@ def _queue_cards(rows: list[dict[str, Any]], now: float, include_previews: bool,
     return out
 
 
+# -- owner decisions ------------------------------------------------------------
+
+_DECISION_CARD_KINDS = {"muse_task": "task", "muse_lane": "lane"}
+# Mirrors muse_queue.DECIDABLE_STATUSES (the server re-checks on POST).
+_DECIDABLE = {"task": ("waiting_approval",), "lane": ("waiting_approval", "blocked")}
+
+
+def public_decision(d: dict[str, Any], include_previews: bool) -> dict[str, Any]:
+    return {
+        "id": d.get("id"),
+        "decision": d.get("decision"),
+        "decided_at": d.get("decided_at_ts"),
+        "pending": bool(d.get("pending")),
+        "acked_at": d.get("acked_at_ts"),
+        # Owner-written note and the decider's identity: operator tier only.
+        "note": d.get("note") if include_previews else None,
+        "decided_by": d.get("decided_by") if include_previews else None,
+        "ack_note": d.get("ack_note") if include_previews else None,
+    }
+
+
+def _attach_decisions(placed: list[tuple[str, dict[str, Any]]],
+                      decisions: dict[tuple[str, str], dict[str, Any]],
+                      include_previews: bool) -> None:
+    """Every Muse task/lane card gets ``decision`` (its newest owner
+    decision or None) and ``decision_kind``; a needs_owner card still
+    awaiting the owner, with no pending decision, gets ``decidable=True``
+    -- only for operator-tier readers, the only ones the POST accepts."""
+    for column, card in placed:
+        kind = _DECISION_CARD_KINDS.get(card.get("kind"))
+        if kind is None:
+            continue
+        found = decisions.get((kind, str(card.get("ref_id"))))
+        card["decision_kind"] = kind
+        card["decision"] = public_decision(found, include_previews) if found else None
+        card["decidable"] = bool(
+            include_previews and column == "needs_owner"
+            and card.get("status") in _DECIDABLE[kind]
+            and not (found and found.get("pending")))
+
+
 # -- assembly -----------------------------------------------------------------
 
 def _err_text(exc: BaseException) -> str:
@@ -497,6 +544,13 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
             placed += _lane_cards(list(lanes or []), now, include_previews)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"muse_lanes: không đọc được ({_err_text(exc)})")
+
+        latest_decisions = getattr(muse_store, "latest_decisions", None)
+        if callable(latest_decisions):
+            try:
+                _attach_decisions(placed, latest_decisions() or {}, include_previews)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"owner_decisions: không đọc được ({_err_text(exc)})")
 
     seen_task_ids: set[str] = set()
     if live_snapshot is None:
@@ -597,8 +651,22 @@ max-height:320px;overflow:auto;margin:4px 0 0}
 padding:4px 6px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;min-width:0}
 .act-out-h{color:var(--muted);font:11px system-ui,sans-serif;margin-bottom:2px}
 .act-out-l{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#d6deeb}
-.act-open{display:inline-block;margin-top:6px;padding:6px 10px;min-height:36px;line-height:24px;
+.act-open{display:inline-block;margin-top:6px;padding:9px 12px;min-height:44px;line-height:24px;
 border:1px solid var(--line);border-radius:6px;color:var(--accent);text-decoration:none;font-size:13px}
+.act-dec{margin-top:8px;border-top:1px dashed var(--line);padding-top:6px}
+.act-dec-in{width:100%;min-height:44px;resize:vertical;background:#12151b;color:var(--text);
+border:1px solid var(--line);border-radius:6px;padding:6px;font:13px/1.35 system-ui,sans-serif}
+.act-dec-btns{display:flex;gap:8px;margin-top:6px;flex-wrap:wrap}
+.act-dec-b{flex:1 1 120px;min-height:44px;border-radius:6px;border:1px solid var(--line);
+font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
+.act-dec-b.ok{background:#1f5a3a;border-color:#2f8a5a}
+.act-dec-b.no{background:#5a2626;border-color:#8a3a3a}
+.act-dec-b:disabled{opacity:.5;cursor:default}
+.act-dec-done{font-weight:600;font-size:13px}
+.act-dec-done.ok{color:var(--ok)}
+.act-dec-done.no{color:var(--bad)}
+.act-dec-note{font-size:12px;color:#c9ced8;margin-top:2px;white-space:pre-wrap}
+.act-dec-err{font-size:12px;color:var(--bad);margin-top:4px}
 @media (max-width:900px){.act-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:640px){.act-board{grid-template-columns:1fr}.act-wrap{padding:8px}}
 </style></head>
@@ -666,6 +734,87 @@ border:1px solid var(--line);border-radius:6px;color:var(--accent);text-decorati
       card.appendChild(a);
     }
   }
+  // -- owner decisions ("Cần anh chốt") ---------------------------------
+  var DECISION_API = "/dashboard/api/activity/decision";
+  var NOTE_MAX = 500;
+  var drafts = {};    // card key -> note being typed, survives re-render
+  var sending = {};   // card key -> true while a POST is in flight
+  var decided = {};   // card key -> decision returned by the POST
+  var decErr = {};    // card key -> last error text
+  var lastData = null;
+  function hhmm(ts){
+    var d = new Date(ts * 1000);
+    return pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  function decisionText(d){
+    var what = d.decision === "approve" ? "làm" : "không làm";
+    return "Anh đã chốt: " + what + (d.decided_at ? " lúc " + hhmm(d.decided_at) : "");
+  }
+  function renderDecision(card, c){
+    var key = c.decision_kind + ":" + c.ref_id;
+    // Server caught up with what this tab POSTed: trust the server again
+    // (so an acked decision unlocks the card if it needs a new chốt).
+    if (decided[key] && c.decision && c.decision.id === decided[key].id) delete decided[key];
+    var d = decided[key] || c.decision;
+    var pendingLocal = decided[key] && decided[key].pending;
+    var box = el("div", "act-dec");
+    if (d){
+      var shown = el("div", "act-dec-done " + (d.decision === "approve" ? "ok" : "no"),
+                     decisionText(d) + (d.pending ? "" : " · Muse đã xử lý"));
+      box.appendChild(shown);
+      if (d.note) box.appendChild(el("div", "act-dec-note", "Ghi chú: " + d.note));
+    }
+    var canDecide = c.decidable && !pendingLocal;
+    if (!canDecide){
+      if (d) card.appendChild(box);
+      return;
+    }
+    var note = el("textarea", "act-dec-in");
+    note.maxLength = NOTE_MAX;
+    note.rows = 2;
+    note.placeholder = "Ghi chú ngắn (không bắt buộc, tối đa " + NOTE_MAX + " ký tự)";
+    note.value = drafts[key] || "";
+    note.addEventListener("input", function(){ drafts[key] = note.value; });
+    box.appendChild(note);
+    var row = el("div", "act-dec-btns");
+    var yes = el("button", "act-dec-b ok", "Chốt làm");
+    var no = el("button", "act-dec-b no", "Chốt không làm");
+    yes.type = no.type = "button";
+    function send(choice){
+      if (sending[key]) return;           // double click: one request only
+      sending[key] = true;
+      yes.disabled = no.disabled = note.disabled = true;
+      delete decErr[key];
+      fetch(DECISION_API, {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({kind: c.decision_kind, id: c.ref_id, decision: choice,
+                              note: (note.value || "").slice(0, NOTE_MAX)})
+      }).then(function(r){
+        return r.json().catch(function(){ return {}; }).then(function(j){
+          if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
+          return j;
+        });
+      }).then(function(j){
+        decided[key] = j.decision;
+        delete drafts[key];
+      }).catch(function(e){
+        decErr[key] = "Không gửi được: " + e.message;
+      }).then(function(){
+        delete sending[key];
+        if (lastData) render(lastData);
+        poll();
+      });
+    }
+    yes.addEventListener("click", function(){ send("approve"); });
+    no.addEventListener("click", function(){ send("reject"); });
+    if (sending[key]) yes.disabled = no.disabled = note.disabled = true;
+    row.appendChild(yes);
+    row.appendChild(no);
+    box.appendChild(row);
+    if (decErr[key]) box.appendChild(el("div", "act-dec-err", decErr[key]));
+    card.appendChild(box);
+  }
   function renderCard(c){
     var card = el("div", "act-card");
     var where = [c.source_label, c.machine, c.session].filter(Boolean).join(" · ");
@@ -686,6 +835,7 @@ border:1px solid var(--line);border-radius:6px;color:var(--accent);text-decorati
     line(card, "Bước tiếp", c.next_step);
     if (c.progress_latest && c.progress_latest.note) line(card, "Tiến độ", c.progress_latest.note);
     if (c.kind === "session") renderSessionExtras(card, c);
+    if (c.decision_kind && c.ref_id) renderDecision(card, c);
     var body = c.detail;
     if (!body && c.members && c.members.length){
       body = c.members.map(function(m){
@@ -703,7 +853,12 @@ border:1px solid var(--line);border-radius:6px;color:var(--accent);text-decorati
     }
     return card;
   }
+  function typing(){
+    var a = document.activeElement;
+    return !!(a && a.classList && a.classList.contains("act-dec-in"));
+  }
   function render(data){
+    lastData = data;
     var cols = (data && data.columns) || {};
     document.querySelectorAll(".act-col").forEach(function(sec){
       var name = sec.getAttribute("data-col");
@@ -735,7 +890,12 @@ border:1px solid var(--line);border-radius:6px;color:var(--accent);text-decorati
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.json();
       })
-      .then(render)
+      .then(function(data){
+        // Never rebuild the board under the owner's fingers: while a note
+        // box has focus, keep the data and render on the next tick.
+        if (typing()){ lastData = data; return; }
+        render(data);
+      })
       .catch(function(e){
         document.getElementById("act-updated").textContent =
           "lỗi tải lúc " + clock() + " (" + e.message + ")";
