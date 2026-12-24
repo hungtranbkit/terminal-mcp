@@ -2950,6 +2950,24 @@ DASHBOARD_HTML = """<!doctype html>
     function recalledSession() {
       try { return localStorage.getItem(LAST_SESSION_KEY); } catch (error) { return null; }
     }
+    // Deep link `/dashboard#<qualified>` -- the target of /dashboard/live's
+    // "↗ Mở session" and /dashboard/activity's "↗ Mở màn hình session":
+    // encodeURIComponent(qualified || session), where qualified is the bare
+    // name for a local session and `node_id/name` for a remote one. Returns
+    // the matching row's own name (what selectSession() keys on), or null.
+    function sessionFromHash(hash, rows) {
+      let wanted = String(hash || '').replace(/^#/, '');
+      if (!wanted) return null;
+      try { wanted = decodeURIComponent(wanted); } catch (error) { return null; }
+      const hit = (rows || []).find(row => row.name === wanted
+        || (row.node_id && `${row.node_id}/${row.name}` === wanted));
+      return hit ? hit.name : null;
+    }
+    // Same link followed while /dashboard is already open (no reload).
+    window.addEventListener('hashchange', () => {
+      const linked = sessionFromHash(location.hash, lastKnownRows);
+      if (linked) selectSession(linked);
+    });
     let autoSelectAttempted = false;
 
     // ---- per-session read/input grants (dashboard-only; see grants.py) ----
@@ -3666,7 +3684,11 @@ DASHBOARD_HTML = """<!doctype html>
       const readableRows = rows.filter(row => row.effective_read);
       if (!autoSelectAttempted) {
         autoSelectAttempted = true;
-        if (!selected && readableRows.length) {
+        // An explicit `/dashboard#<qualified>` link beats the remembered
+        // session: the operator clicked "Mở session" for THIS one.
+        const linked = sessionFromHash(location.hash, rows);
+        if (linked) { selectSession(linked); }
+        else if (!selected && readableRows.length) {
           const remembered = recalledSession();
           const target = (remembered && readableRows.some(row => row.name === remembered)) ? remembered : readableRows[0].name;
           selectSession(target);
