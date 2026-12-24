@@ -141,7 +141,7 @@ def test_session_states_and_old_idle_grouped_per_node():
         _session("err", "ERROR", last_activity=NOW - 60),
         _session("idle-recent", "IDLE", last_activity=NOW - 10 * 60),
         _session("idle-old-1", "IDLE", last_activity=NOW - 5 * 3600),
-        _session("idle-old-2", "DONE", created=NOW - 3 * 86400),
+        _session("idle-old-2", "DONE", created=NOW - 20 * 3600),
         _session("idle-old-3", "IDLE", node="m910", last_activity=NOW - 9 * 3600),
         _session("off-1", "OFFLINE"),
         _session("off-2", "OFFLINE"),
@@ -342,6 +342,103 @@ def test_html_renders_without_innerhtml_and_polls():
                   "cập nhật lúc"):
         assert label in ACTIVITY_HTML
     assert "@media (max-width:640px)" in ACTIVITY_HTML
+
+
+# -- phần C: Đang chờ only shows real waiting --------------------------------
+
+def test_old_sessions_hidden_behind_one_count_line():
+    sessions = [
+        _session("old-idle-1", "IDLE", last_activity=NOW - 30 * 3600),
+        _session("old-idle-2", "DONE", created=NOW - 3 * 86400),
+        _session("old-idle-3", "IDLE", node="m910", last_activity=NOW - 5 * 86400),
+        _session("old-off", "OFFLINE", last_activity=NOW - 26 * 3600),
+        _session("old-nope", "RESTRICTED", node="m910", created=NOW - 40 * 3600),
+        # newer than 24h: current behaviour (grouped per machine / own card)
+        _session("mid-idle", "IDLE", last_activity=NOW - 5 * 3600),
+        _session("new-off", "OFFLINE", last_activity=NOW - 2 * 3600),
+        _session("fresh-idle", "IDLE", last_activity=NOW - 10 * 60),
+        # no timestamp at all: cannot be proven old -> stays grouped
+        _session("ageless-off", "OFFLINE", node="m910"),
+        # an active idle session keeps its own card whatever its age
+        _session("old-but-active", "IDLE", last_activity=NOW - 30 * 3600, active=True),
+        # real waiting: input wanted
+        _session("wants-input", "WAITING", last_activity=NOW - 40 * 3600),
+    ]
+    p = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(*sessions), now=NOW)
+    every = json.dumps(p["columns"])
+    for gone in ("old-idle-1", "old-idle-2", "old-idle-3", "old-off", "old-nope"):
+        assert gone not in every
+    waiting = {c["ref_id"]: c for c in p["columns"]["waiting"]}
+    assert set(waiting) == {"dell/fresh-idle", "dell/old-but-active", "DELL:IDLE",
+                            "DELL:OFFLINE", "M910:OFFLINE"}
+    assert [m["session"] for m in waiting["DELL:IDLE"]["members"]] == ["mid-idle"]
+    assert [m["session"] for m in waiting["DELL:OFFLINE"]["members"]] == ["new-off"]
+    assert [m["session"] for m in waiting["M910:OFFLINE"]["members"]] == ["ageless-off"]
+    assert p["counts"]["waiting"] == 5
+
+    hs = p["hidden_sessions"]
+    assert hs["count"] == 5
+    assert hs["link"] == "/dashboard/live"
+    assert hs["older_than_seconds"] == 24 * 3600
+    assert {(r["machine"], r["state"]): r["count"] for r in hs["by_machine"]} == {
+        ("DELL", "IDLE"): 2, ("DELL", "OFFLINE"): 1, ("M910", "IDLE"): 1,
+        ("M910", "RESTRICTED"): 1}
+    assert hs["text"] == ("5 session cũ (3 idle, 1 mất kết nối, 1 không có quyền đọc) "
+                          "trên DELL, M910 — xem trang Live")
+
+    # The WAITING session is still on the board, however old, with its reason.
+    wants = next(c for c in p["columns"]["needs_owner"] if c["ref_id"] == "dell/wants-input")
+    assert wants["wait_reason"] == "Session chờ nhập"
+
+
+def test_hidden_line_single_state_and_none_when_nothing_hidden():
+    sessions = [_session(f"i{n}", "IDLE", node=node, last_activity=NOW - 2 * 86400)
+                for n, node in enumerate(["dell"] * 9 + ["m910"] * 3)]
+    p = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(*sessions), now=NOW)
+    assert p["columns"]["waiting"] == []
+    assert p["hidden_sessions"]["text"] == "12 session idle cũ trên DELL, M910 — xem trang Live"
+    empty = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(), now=NOW)
+    assert empty["hidden_sessions"]["count"] == 0 and empty["hidden_sessions"]["text"] is None
+    # Low-tier reader: same counts (machine names only, no session content).
+    low = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(*sessions),
+                                 now=NOW, include_previews=False)
+    assert low["hidden_sessions"]["count"] == 12
+
+
+def test_old_lanes_leave_the_board_recent_ones_stay():
+    lanes = [
+        _lane("done-new", "done", heartbeat=NOW - 47 * 3600),
+        _lane("done-old", "done", heartbeat=NOW - 49 * 3600),
+        _lane("stale-new", "running", heartbeat=NOW - 32 * 60),
+        _lane("stale-old", "running", heartbeat=NOW - 50 * 3600),
+        _lane("blk-old", "blocked", heartbeat=NOW - 72 * 3600),  # needs owner: kept
+    ]
+    p = build_activity_payload(muse_store=FakeMuse(lanes=lanes), live_snapshot=_snapshot(),
+                               now=NOW)
+    assert _ids(p, "done") == ["done-new"]
+    assert _ids(p, "waiting") == ["stale-new"]
+    assert _ids(p, "needs_owner") == ["blk-old"]
+    assert "done-old" not in json.dumps(p) and "stale-old" not in json.dumps(p)
+    assert p["columns"]["waiting"][0]["wait_reason"] == "Lane im 32 phút"
+
+
+def test_queued_task_still_waiting_with_reason():
+    tasks = [_task("muse_q", "queued", updated=NOW - 3 * 3600)]
+    rows = [{"id": "q-queued", "status": "QUEUED", "title": "a", "prompt": "x",
+             "updated_at": _iso(NOW - 60)}]
+    p = build_activity_payload(muse_store=FakeMuse(tasks), live_snapshot=_snapshot(),
+                               queue_rows=rows, now=NOW)
+    cards = {c["ref_id"]: c for c in p["columns"]["waiting"]}
+    assert set(cards) == {"muse_q", "q-queued"}
+    assert cards["muse_q"]["wait_reason"] == "Chờ Muse nhận"
+    assert cards["q-queued"]["wait_reason"]
+
+
+def test_html_shows_wait_reason_and_hidden_line():
+    assert "c.wait_reason" in ACTIVITY_HTML
+    assert 'id="act-hidden"' in ACTIVITY_HTML
+    assert "hidden_sessions" in ACTIVITY_HTML
+    assert '"/dashboard/live"' in ACTIVITY_HTML
 
 
 # -- store / CLI --------------------------------------------------------------

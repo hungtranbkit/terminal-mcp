@@ -26,6 +26,13 @@ Owner decisions: Muse task/lane cards carry their newest owner decision
 (muse_queue owner_decisions table) and ``decidable`` when the "Chốt làm" /
 "Chốt không làm" buttons apply. The board payload itself stays read-only;
 the click goes to POST /dashboard/api/activity/decision (dashboard.py).
+
+Đang chờ shows only real waiting (owner decision 2026-12-24, phần C): each
+card carries a plain-Vietnamese ``wait_reason``. Idle/offline/restricted/
+unknown sessions quiet for over 24h are not carded -- ``hidden_sessions``
+counts them per machine for one line linking /dashboard/live. Done or stale
+lanes older than 48h leave the board. All of this is display filtering:
+no DB row is deleted and no session is touched.
 """
 from __future__ import annotations
 
@@ -42,7 +49,15 @@ QUIET_SECONDS = 10 * 60          # running but silent this long -> "quiet"
 LANE_STALE_SECONDS = 15 * 60     # lane heartbeat older -> never "running"
 APPROVAL_OLD_SECONDS = 24 * 3600  # waiting_approval this old -> "cũ"
 SESSION_RECENT_SECONDS = 3600    # idle/done session newer -> own card
+# Idle/offline/restricted/unknown sessions quieter than this leave the board:
+# only a per-machine count line ("hidden_sessions") remains, pointing at
+# /dashboard/live. Display filter only -- no session is touched.
+SESSION_HIDE_SECONDS = 24 * 3600
 QUEUE_WINDOW_SECONDS = 48 * 3600
+# A done lane, or a stale (heartbeat-silent) lane, older than this leaves the
+# board. Display filter only -- muse_lanes rows are never deleted.
+LANE_WINDOW_SECONDS = 48 * 3600
+LIVE_PAGE_URL = "/dashboard/live"
 SUMMARY_CHARS = 200
 DETAIL_CHARS = 4000
 DETAIL_TAIL_LINES = 8
@@ -84,6 +99,18 @@ _SESSION_GROUP_TITLES = {
     "UNKNOWN": "{n} session không rõ trạng thái",
 }
 _SESSION_GROUP_BADGES = {"OFFLINE": "offline", "RESTRICTED": "restricted", "UNKNOWN": "unknown"}
+# "Why is this waiting?" -- one plain-Vietnamese line per Đang chờ card.
+_SESSION_WAIT_REASONS = {
+    "IDLE": "Session rảnh, chưa có việc mới",
+    "DONE": "Session xong, chưa có việc mới",
+    "OFFLINE": "Session mất kết nối",
+    "RESTRICTED": "Không có quyền đọc session",
+    "UNKNOWN": "Không rõ trạng thái session",
+}
+_HIDDEN_STATE_LABELS = {
+    "IDLE": "idle", "OFFLINE": "mất kết nối",
+    "RESTRICTED": "không có quyền đọc", "UNKNOWN": "không rõ trạng thái",
+}
 
 
 def _clip(text: Any, limit: int = SUMMARY_CHARS) -> str | None:
@@ -192,6 +219,7 @@ def _muse_task_cards(tasks: list[dict[str, Any]], now: float,
                          task.get("error") and f"Lỗi: {task.get('error')}"),
             badges=badges, blocker=blocker, progress_latest=progress, ref_id=task_id,
             include_previews=include_previews,
+            wait_reason="Chờ Muse nhận" if status == "queued" else None,
             waiting_since=updated)))
     return out
 
@@ -207,17 +235,25 @@ def _lane_cards(lanes: list[dict[str, Any]], now: float,
         updated = _epoch(lane.get("updated_at"))
         latest = max([t for t in (heartbeat, updated) if t is not None], default=None)
         badges: list[str] = []
+        wait_reason = None
+        age = None if latest is None else now - latest
         if status in ("waiting_approval", "blocked"):
             column = "needs_owner"
         elif status == "running":
-            if latest is None or now - latest > LANE_STALE_SECONDS:
+            if age is None or age > LANE_STALE_SECONDS:
                 # A lane Muse stopped reporting on is NOT running, however
                 # it last described itself.
+                if age is not None and age > LANE_WINDOW_SECONDS:
+                    continue  # silent for 2 days: off the board (row kept)
                 column = "waiting"
                 badges.append("stale")
+                wait_reason = (f"Lane im {_age_text(age)}" if age is not None
+                               else "Lane chưa từng báo heartbeat")
             else:
                 column = "running"
         elif status == "done":
+            if age is not None and age > LANE_WINDOW_SECONDS:
+                continue  # finished more than 48h ago: off "Xong gần đây"
             column = "done"
         else:
             continue
@@ -231,7 +267,8 @@ def _lane_cards(lanes: list[dict[str, Any]], now: float,
             summary=stage, detail=_join(stage and f"Giai đoạn: {stage}", lane.get("detail")),
             badges=badges, blocker=_clip(lane.get("blocker"), 300),
             next_step=_clip(lane.get("next_step"), 300), ref_id=lane_id,
-            include_previews=include_previews, waiting_since=updated)))
+            include_previews=include_previews, wait_reason=wait_reason,
+            waiting_since=updated)))
     return out
 
 
@@ -308,7 +345,8 @@ def session_open_url(entry: dict[str, Any]) -> str | None:
 
 
 def _session_card(entry: dict[str, Any], column_status: str, now: float,
-                  include_previews: bool, badges: list[str]) -> dict[str, Any]:
+                  include_previews: bool, badges: list[str],
+                  wait_reason: str | None = None) -> dict[str, Any]:
     task = entry.get("task") if isinstance(entry.get("task"), dict) else {}
     preview = entry.get("last_input_preview") if include_previews else None
     lines = [ln for ln in (entry.get("lines") or []) if str(ln).strip()]
@@ -338,14 +376,34 @@ def _session_card(entry: dict[str, Any], column_status: str, now: float,
         # A plain in-app link; carries only the session name the card's
         # own `session`/`ref_id` already show, and /dashboard re-guards.
         open_url=session_open_url(entry),
+        wait_reason=wait_reason,
         waiting_since=_session_activity(entry))
 
 
 def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
-                   ) -> tuple[list[tuple[str, dict[str, Any]]], set[str]]:
+                   ) -> tuple[list[tuple[str, dict[str, Any]]], set[str],
+                              dict[tuple[str, str], int]]:
+    """Cards for live sessions, the task ids they cover, and the count of
+    sessions hidden as old (``(machine, state) -> n``).
+
+    Age = now - newest of last_activity_at / finished_at / activated_at /
+    created_at (``_session_activity``). An idle/done session older than
+    SESSION_RECENT_SECONDS is grouped per machine; an idle/done/offline/
+    restricted/unknown one older than SESSION_HIDE_SECONDS is not shown at
+    all, only counted. A session with no timestamp at all cannot be proven
+    old and stays grouped as before; an ``active`` idle session keeps its
+    own card whatever its age."""
     out: list[tuple[str, dict[str, Any]]] = []
     seen_task_ids: set[str] = set()
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    hidden: dict[tuple[str, str], int] = {}
+
+    def park(node: str, key_state: str, entry: dict[str, Any], activity: float | None) -> None:
+        if activity is not None and now - activity > SESSION_HIDE_SECONDS:
+            hidden[(node, key_state)] = hidden.get((node, key_state), 0) + 1
+        else:
+            groups.setdefault((node, key_state), []).append(entry)
+
     for entry in snapshot.get("sessions") or []:
         if not isinstance(entry, dict):
             continue
@@ -359,18 +417,21 @@ def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
                 badges.append("quiet")
             out.append(("running", _session_card(entry, state, now, include_previews, badges)))
         elif state in ("WAITING", "ERROR"):
-            out.append(("needs_owner", _session_card(entry, state, now, include_previews, [])))
+            out.append(("needs_owner", _session_card(
+                entry, state, now, include_previews, [],
+                "Session chờ nhập" if state == "WAITING" else None)))
         elif state in ("IDLE", "DONE"):
             recent = activity is not None and now - activity <= SESSION_RECENT_SECONDS
             if recent or entry.get("active"):
-                out.append(("waiting", _session_card(entry, state, now, include_previews, [])))
+                out.append(("waiting", _session_card(entry, state, now, include_previews, [],
+                                                     _SESSION_WAIT_REASONS[state])))
             else:
                 node = str(entry.get("node_name") or entry.get("node_id") or "?")
-                groups.setdefault((node, "IDLE"), []).append(entry)
+                park(node, "IDLE", entry, activity)
         else:  # OFFLINE / RESTRICTED / UNKNOWN / anything new
             node = str(entry.get("node_name") or entry.get("node_id") or "?")
             key_state = state if state in _SESSION_GROUP_TITLES else "UNKNOWN"
-            groups.setdefault((node, key_state), []).append(entry)
+            park(node, key_state, entry, activity)
 
     for (node, state), entries in sorted(groups.items()):
         members = []
@@ -389,7 +450,7 @@ def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
             title=title, status=state, now=now, last_activity_at=newest,
             summary=None, detail=listing, badges=badges, ref_id=f"{node}:{state}",
             include_previews=include_previews, members=members,
-            waiting_since=newest)))
+            wait_reason=_SESSION_WAIT_REASONS.get(state), waiting_since=newest)))
 
     for node in snapshot.get("unreachable_nodes") or []:
         if not isinstance(node, dict):
@@ -400,8 +461,31 @@ def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
             title=f"Node {name} không liên lạc được", status="OFFLINE", now=now,
             last_activity_at=None, badges=["offline"],
             blocker=_clip(node.get("status"), 80), ref_id=f"node:{node.get('node_id')}",
-            include_previews=include_previews, waiting_since=None)))
-    return out, seen_task_ids
+            include_previews=include_previews, wait_reason="Node không liên lạc được",
+            waiting_since=None)))
+    return out, seen_task_ids, hidden
+
+
+def hidden_sessions_summary(hidden: dict[tuple[str, str], int]) -> dict[str, Any]:
+    """The single line that replaces every old idle/offline session on the
+    board, e.g. "12 session idle cũ trên DELL, M910 — xem trang Live"."""
+    total = sum(hidden.values())
+    by_machine = [{"machine": m, "state": s, "count": n} for (m, s), n in sorted(hidden.items())]
+    text = None
+    if total:
+        machines = ", ".join(sorted({m for m, _ in hidden}))
+        states: dict[str, int] = {}
+        for (_, s), n in hidden.items():
+            states[s] = states.get(s, 0) + n
+        if len(states) == 1:
+            what = f"session {_HIDDEN_STATE_LABELS.get(next(iter(states)), 'khác')} cũ"
+        else:
+            parts = ", ".join(f"{n} {_HIDDEN_STATE_LABELS.get(s, s)}"
+                              for s, n in sorted(states.items(), key=lambda kv: -kv[1]))
+            what = f"session cũ ({parts})"
+        text = f"{total} {what} trên {machines} — xem trang Live"
+    return {"count": total, "older_than_seconds": SESSION_HIDE_SECONDS,
+            "by_machine": by_machine, "text": text, "link": LIVE_PAGE_URL}
 
 
 def _age_text(age: float | None) -> str:
@@ -458,6 +542,8 @@ def _queue_cards(rows: list[dict[str, Any]], now: float, include_previews: bool,
                          row.get("last_error") and f"Lỗi: {row.get('last_error')}"),
             blocker=(_clip(row.get("last_error"), 300) if column == "needs_owner" else None),
             ref_id=task_id or None, include_previews=include_previews,
+            wait_reason={"QUEUED": "Chờ tới lượt chạy",
+                         "PENDING": "Chờ điều kiện để chạy"}.get(status),
             waiting_since=_epoch(row.get("updated_at")) or latest)))
     return out
 
@@ -553,11 +639,13 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
                 errors.append(f"owner_decisions: không đọc được ({_err_text(exc)})")
 
     seen_task_ids: set[str] = set()
+    hidden: dict[tuple[str, str], int] = {}
     if live_snapshot is None:
         errors.append("live_sessions: không đọc được (no snapshot)")
     else:
         try:
-            session_cards, seen_task_ids = _session_cards(live_snapshot, now, include_previews)
+            session_cards, seen_task_ids, hidden = _session_cards(
+                live_snapshot, now, include_previews)
             placed += session_cards
         except Exception as exc:  # noqa: BLE001
             errors.append(f"live_sessions: không đọc được ({_err_text(exc)})")
@@ -583,6 +671,9 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
         "generated_at": now,
         "columns": columns,
         "counts": {name: len(cards) for name, cards in columns.items()},
+        # Old idle/offline sessions: counted here, not carded (UI: one line
+        # under the Đang chờ column, linking to /dashboard/live).
+        "hidden_sessions": hidden_sessions_summary(hidden),
         "source_errors": errors,
         "include_previews": include_previews,
         "read_only": True,
@@ -596,6 +687,7 @@ def empty_payload(error: str, detail: str, now: float | None = None) -> dict[str
         "generated_at": time.time() if now is None else now,
         "columns": {name: [] for name in COLUMNS},
         "counts": {name: 0 for name in COLUMNS},
+        "hidden_sessions": hidden_sessions_summary({}),
         "source_errors": [f"activity: {error} ({detail})"],
         "error": error,
         "detail": detail,
@@ -667,6 +759,10 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
 .act-dec-done.no{color:var(--bad)}
 .act-dec-note{font-size:12px;color:#c9ced8;margin-top:2px;white-space:pre-wrap}
 .act-dec-err{font-size:12px;color:var(--bad);margin-top:4px}
+.act-why{display:inline-block;font-size:12px;font-weight:600;color:var(--warn);margin:2px 0}
+.act-hidden{font-size:12px;color:var(--muted);padding:6px 4px 2px;border-top:1px dashed var(--line)}
+.act-hidden[hidden]{display:none}
+.act-hidden a{color:var(--accent);display:inline-block;min-height:44px;line-height:44px}
 @media (max-width:900px){.act-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:640px){.act-board{grid-template-columns:1fr}.act-wrap{padding:8px}}
 </style></head>
@@ -680,7 +776,7 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
   <div class="act-board" id="act-board">
     <section class="act-col" data-col="needs_owner"><h2>Cần anh chốt <span class="n"></span></h2><div class="act-list"></div></section>
     <section class="act-col" data-col="running"><h2>Đang chạy <span class="n"></span></h2><div class="act-list"></div></section>
-    <section class="act-col" data-col="waiting"><h2>Đang chờ <span class="n"></span></h2><div class="act-list"></div></section>
+    <section class="act-col" data-col="waiting"><h2>Đang chờ <span class="n"></span></h2><div class="act-list"></div><div class="act-hidden" id="act-hidden" hidden></div></section>
     <section class="act-col" data-col="done"><h2>Xong gần đây <span class="n"></span></h2><div class="act-list"></div></section>
   </div>
 </div>
@@ -820,6 +916,7 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
     var where = [c.source_label, c.machine, c.session].filter(Boolean).join(" · ");
     card.appendChild(el("div", "act-src", where));
     card.appendChild(el("div", "act-title", c.title || "(không tiêu đề)"));
+    if (c.wait_reason) card.appendChild(el("div", "act-why", c.wait_reason));
     if (c.summary) card.appendChild(el("div", "act-summary", c.summary));
     var meta = el("div", "act-meta");
     meta.appendChild(document.createTextNode(c.status_label || c.status || ""));
@@ -869,6 +966,18 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
       if (!cards.length){ list.appendChild(el("div", "act-empty", "Không có việc nào")); return; }
       cards.forEach(function(c){ list.appendChild(renderCard(c)); });
     });
+    // Old idle/offline sessions: one count line, never cards.
+    var hs = (data && data.hidden_sessions) || {};
+    var hbox = document.getElementById("act-hidden");
+    hbox.replaceChildren();
+    if (hs.count && hs.text){
+      var link = el("a", null, hs.text);
+      link.href = (hs.link && hs.link.indexOf("/dashboard/") === 0) ? hs.link : "/dashboard/live";
+      hbox.appendChild(link);
+      hbox.hidden = false;
+    } else {
+      hbox.hidden = true;
+    }
     var errs = (data && data.source_errors) || [];
     var box = document.getElementById("act-errors");
     box.replaceChildren();
