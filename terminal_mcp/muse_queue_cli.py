@@ -4,6 +4,10 @@ Every command prints one JSON object to stdout. ``claim-next`` with an
 empty queue prints ``{"task": null}`` and exits 0, so a cron poller can
 run it unconditionally. Refusals print ``{"error": code, "detail": ...}``
 and exit 1. No network port is opened; this runs over the owner's SSH.
+
+``decisions-list`` / ``decisions-ack`` carry the owner's "Chốt làm" /
+"Chốt không làm" clicks from /dashboard/activity to Muse: list the pending
+ones, act on each, then ack it by id.
 """
 from __future__ import annotations
 
@@ -123,6 +127,20 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("lane-list", help="list Muse lanes, newest first")
     p.add_argument("--limit", type=int, default=100)
 
+    p = sub.add_parser(
+        "decisions-list",
+        help="owner decisions from /dashboard/activity; pending (un-acked) by default")
+    p.add_argument("--all", action="store_true", help="include already-acked decisions")
+    p.add_argument("--limit", type=int, default=100)
+    p.add_argument("--json", action="store_true",
+                   help="accepted for clarity; output is always JSON")
+
+    p = sub.add_parser("decisions-ack",
+                       help="mark an owner decision handled after acting on it")
+    p.add_argument("--id", dest="decision_id", required=True)
+    p.add_argument("--note", default=None, help="short note on what Muse did")
+    p.add_argument("--by", dest="acked_by", default="muse")
+
     args = parser.parse_args(argv)
     try:
         store = MuseTaskStore(args.db)
@@ -173,6 +191,13 @@ def main(argv: list[str] | None = None) -> int:
                 next_step=args.next_step, detail=args.detail)}
         elif args.command == "lane-list":
             out = {"lanes": store.list_lanes(args.limit)}
+        elif args.command == "decisions-list":
+            out = {"decisions": store.list_decisions(pending_only=not args.all,
+                                                     limit=args.limit)}
+        elif args.command == "decisions-ack":
+            decision, newly = store.ack_decision(args.decision_id, acked_by=args.acked_by,
+                                                 note=args.note)
+            out = {"decision": decision, "already_acked": not newly}
         else:  # pragma: no cover - argparse enforces the set
             raise MuseQueueError("INVALID_ARGUMENT", args.command)
     except MuseQueueError as exc:
