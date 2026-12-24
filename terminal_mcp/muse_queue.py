@@ -68,6 +68,13 @@ _STATUS_NOTES = {
     "cancelled": "cancelled",
 }
 MAX_OPEN_TASKS = 100             # queued+claimed+running+waiting_approval
+# Muse lanes (/dashboard/activity). A lane is one line of work Muse is
+# driving (a chat, a PR, a rollout); Muse upserts its status on each step.
+LANE_STATUSES = ("running", "waiting_approval", "blocked", "done")
+MAX_LANE_ID_CHARS = 200
+MAX_LANE_SHORT_CHARS = 300       # title / chat / stage
+OPEN_TASK_STATUSES = ("queued", "claimed", "running", "waiting_approval")
+BOARD_DONE_WINDOW_SECONDS = 48 * 3600
 HEARTBEAT_TTL_SECONDS = 1_800    # claimed/running with no heartbeat -> requeue
 MAX_ATTEMPTS = 3
 
@@ -171,6 +178,24 @@ class MuseTaskStore:
                 conn.execute("""
                 CREATE INDEX IF NOT EXISTS muse_tasks_status_created
                 ON muse_tasks(status, created_at)""")
+                # Muse lane status for /dashboard/activity: Muse pushes
+                # "what each of my lanes is doing" here. Additive table: a
+                # DB from an older release gains it in place, and an old
+                # CLI that never touches it keeps working unchanged.
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS muse_lanes (
+                    id TEXT PRIMARY KEY,
+                    title TEXT,
+                    chat TEXT,
+                    stage TEXT,
+                    status TEXT NOT NULL,
+                    blocker TEXT,
+                    next_step TEXT,
+                    detail TEXT,
+                    heartbeat_at REAL NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )""")
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -492,6 +517,98 @@ class MuseTaskStore:
                 conn.execute("ROLLBACK")
                 raise
         return self._row_to_task(updated)
+
+    # -- board reads (/dashboard/activity) --------------------------------
+    def list_board_tasks(self, now: float | None = None, *,
+                         done_window_seconds: float = BOARD_DONE_WINDOW_SECONDS,
+                         limit: int = 100) -> list[dict[str, Any]]:
+        """Every non-terminal task, plus terminal tasks (done/failed/
+        cancelled) updated within ``done_window_seconds`` of ``now``.
+        Newest activity first. Read-only: no reaping, no writes."""
+        now = _now() if now is None else float(now)
+        limit = max(1, min(int(limit), 500))
+        cutoff = now - float(done_window_seconds)
+        marks = ",".join("?" for _ in OPEN_TASK_STATUSES)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM muse_tasks WHERE status IN (" + marks + ")"
+                " OR updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
+                (*OPEN_TASK_STATUSES, cutoff, limit)).fetchall()
+        return [self._row_to_task(r) for r in rows]
+
+    # -- lanes ------------------------------------------------------------
+    @staticmethod
+    def _row_to_lane(row: sqlite3.Row) -> dict[str, Any]:
+        lane = dict(row)
+        for key in ("heartbeat_at", "created_at", "updated_at"):
+            lane[key] = _iso(lane.get(key))
+        lane["lane_id"] = lane["id"]
+        return lane
+
+    def upsert_lane(self, lane_id: Any, *, title: Any = None, chat: Any = None,
+                    stage: Any = None, status: Any = "running",
+                    blocker: Any = None, next_step: Any = None,
+                    detail: Any = None) -> dict[str, Any]:
+        """Create or update one Muse lane; refreshes heartbeat_at.
+
+        On update a None field keeps the stored value. blocker/next_step
+        may be cleared by passing an empty string (stored as NULL)."""
+        lane_id = _check_text("id", lane_id, MAX_LANE_ID_CHARS, required=True)
+        lane_id = lane_id.strip()
+        if status not in LANE_STATUSES:
+            raise MuseQueueError("INVALID_ARGUMENT",
+                                 f"lane status must be one of {LANE_STATUSES}")
+        title = _check_text("title", title, MAX_LANE_SHORT_CHARS)
+        chat = _check_text("chat", chat, MAX_LANE_SHORT_CHARS)
+        stage = _check_text("stage", stage, MAX_LANE_SHORT_CHARS)
+        blocker = _check_text("blocker", blocker, MAX_FIELD_CHARS)
+        next_step = _check_text("next_step", next_step, MAX_FIELD_CHARS)
+        detail = _check_text("detail", detail, MAX_FIELD_CHARS)
+        now = _now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute("SELECT * FROM muse_lanes WHERE id = ?",
+                                        (lane_id,)).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO muse_lanes (id, title, chat, stage, status,"
+                        " blocker, next_step, detail, heartbeat_at, created_at,"
+                        " updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (lane_id, title, chat, stage, status, blocker or None,
+                         next_step or None, detail, now, now, now))
+                else:
+                    def keep(new: Any, column: str, *, clearable: bool = False) -> Any:
+                        if new is None:
+                            return existing[column]
+                        if clearable and new == "":
+                            return None
+                        return new
+                    conn.execute(
+                        "UPDATE muse_lanes SET title=?, chat=?, stage=?, status=?,"
+                        " blocker=?, next_step=?, detail=?, heartbeat_at=?,"
+                        " updated_at=? WHERE id=?",
+                        (keep(title, "title"), keep(chat, "chat"),
+                         keep(stage, "stage"), status,
+                         keep(blocker, "blocker", clearable=True),
+                         keep(next_step, "next_step", clearable=True),
+                         keep(detail, "detail"), now, now, lane_id))
+                row = conn.execute("SELECT * FROM muse_lanes WHERE id = ?",
+                                   (lane_id,)).fetchone()
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return self._row_to_lane(row)
+
+    def list_lanes(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Lanes, most recently updated first."""
+        limit = max(1, min(int(limit), 500))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM muse_lanes ORDER BY updated_at DESC, id ASC"
+                " LIMIT ?", (limit,)).fetchall()
+        return [self._row_to_lane(r) for r in rows]
 
     def cancel(self, task_id: str) -> dict[str, Any]:
         """Cancel only a task that is not already terminal. A claimed/

@@ -129,6 +129,42 @@ column is additive (`progress_json`): a pre-progress database migrates
 in place on open, and an old-release CLI still writes status/result
 into the migrated database.
 
+## Muse lane status (/dashboard/activity)
+
+Owner decision 2026-12-24: one board, `/dashboard/activity` ("Tổng hợp"),
+shows what needs the owner, what is running, what is waiting and what just
+finished across Muse tasks, live sessions and recent queue rows. Muse adds
+**lanes**: one row per line of work it is driving (a chat, a PR, a rollout),
+stored in the same `muse_tasks.db` (table `muse_lanes`, additive -- an
+older release ignores it). Muse pushes status over the same SSH, no port:
+
+```
+ssh <hp> 'terminal-mcp-muse-queue lane-upsert --id pr-210 --status running \
+  --title "SpecGuard round 12" --chat muse-main --stage review \
+  --next-step "chờ CI xanh rồi merge"'
+ssh <hp> 'terminal-mcp-muse-queue lane-upsert --id pr-210 \
+  --status waiting_approval --blocker "cần anh duyệt merge"'
+ssh <hp> 'terminal-mcp-muse-queue lane-upsert --id pr-210 --status done --blocker ""'
+ssh <hp> 'terminal-mcp-muse-queue lane-list --limit 20'
+```
+
+If the entry point is not on PATH, the same CLI runs from the release
+directory as `python3 -m terminal_mcp.muse_queue_cli lane-upsert ...`.
+
+- `--status`: `running | waiting_approval | blocked | done` (anything else
+  is refused with `INVALID_ARGUMENT`). `waiting_approval`/`blocked` put the
+  lane in "Cần anh chốt".
+- Upsert keeps `created_at`; every call refreshes the heartbeat. An omitted
+  field keeps its stored value; `--blocker ""` / `--next-step ""` clear it.
+- **Stale after 15 minutes**: a `running` lane whose last upsert is older
+  than 15 minutes is shown under "Đang chờ" with a `stale` badge, never as
+  running. Muse must re-upsert (even unchanged) at least every ~10 minutes
+  while a lane is genuinely active.
+- Output is one JSON object (`{"lane": ...}` / `{"lanes": [...]}`), like
+  every other subcommand. Do not put credentials in lane text: anyone who
+  can read the dashboard sees title/chat/blocker/next_step; stage and
+  detail are shown to operator/owner only.
+
 ## Muse poller (hook, not cron-agent)
 
 Muse checks with a lightweight hook script every ~60s running only:

@@ -1,0 +1,676 @@
+"""Activity board: ONE screen answering "what needs me, what is running,
+what is waiting, what just finished" across every work source the owner has.
+
+Owner decision 2026-12-24 (/dashboard/activity): one page inside the
+existing dashboard, no new port/server. Sources, each failure-isolated:
+
+  * Muse tasks (muse_queue.MuseTaskStore.list_board_tasks) -- ChatGPT->Muse.
+  * Muse lanes (MuseTaskStore.list_lanes) -- Muse pushes "what each of my
+    lanes is doing" over SSH with ``terminal-mcp-muse-queue lane-upsert``.
+  * Live sessions (LiveSessionMonitor.snapshot) -- REUSED as-is: the session
+    state classification (RUNNING/WAITING/...) is the monitor's, never
+    re-derived here.
+  * Retired ChatGPT->Claude/Codex queue rows (queue_store.live_task_rows),
+    which may be empty or stale in production; deduped against sessions.
+
+``build_activity_payload`` is pure data in / data out so it is testable
+without a server. A source that cannot be read becomes a line in
+``source_errors``; the rest of the board still renders.
+
+Privacy: prompts are untrusted, owner-sensitive content. With
+``include_previews=False`` (role below operator) no card carries a summary
+or detail -- only title/status -- and titles never fall back to prompt text.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Iterable
+
+from .terminal_wall import _epoch
+
+COLUMNS = ("needs_owner", "running", "waiting", "done")
+
+QUIET_SECONDS = 10 * 60          # running but silent this long -> "quiet"
+LANE_STALE_SECONDS = 15 * 60     # lane heartbeat older -> never "running"
+APPROVAL_OLD_SECONDS = 24 * 3600  # waiting_approval this old -> "cũ"
+SESSION_RECENT_SECONDS = 3600    # idle/done session newer -> own card
+QUEUE_WINDOW_SECONDS = 48 * 3600
+SUMMARY_CHARS = 200
+DETAIL_CHARS = 4000
+DETAIL_TAIL_LINES = 8
+
+STATUS_LABELS = {
+    # muse tasks
+    "queued": "Đang xếp hàng",
+    "claimed": "Muse đã nhận",
+    "running": "Đang chạy",
+    "waiting_approval": "Chờ anh duyệt",
+    "done": "Xong",
+    "failed": "Lỗi",
+    "cancelled": "Đã hủy",
+    # lanes
+    "blocked": "Bị chặn",
+    # sessions
+    "RUNNING": "Đang chạy",
+    "WAITING": "Chờ nhập",
+    "ERROR": "Lỗi",
+    "IDLE": "Rảnh",
+    "DONE": "Xong",
+    "OFFLINE": "Mất kết nối",
+    "RESTRICTED": "Không có quyền đọc",
+    "UNKNOWN": "Không rõ",
+    # queue
+    "QUEUED": "Đang xếp hàng",
+    "PENDING": "Đang chờ",
+    "BLOCKED": "Bị chặn",
+    "FAILED": "Lỗi",
+    "COMPLETED": "Xong",
+}
+
+_SESSION_GROUP_TITLES = {
+    "IDLE": "{n} session idle cũ",
+    "OFFLINE": "{n} session mất kết nối",
+    "RESTRICTED": "{n} session không có quyền đọc",
+    "UNKNOWN": "{n} session không rõ trạng thái",
+}
+_SESSION_GROUP_BADGES = {"OFFLINE": "offline", "RESTRICTED": "restricted", "UNKNOWN": "unknown"}
+
+
+def _clip(text: Any, limit: int = SUMMARY_CHARS) -> str | None:
+    if text is None:
+        return None
+    compact = " ".join(str(text).split())
+    if not compact:
+        return None
+    return compact if len(compact) <= limit else compact[: limit - 1] + "…"
+
+
+def _block(text: Any, limit: int = DETAIL_CHARS) -> str | None:
+    if text is None:
+        return None
+    value = str(text).strip()
+    if not value:
+        return None
+    return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+def _join(*parts: Any) -> str | None:
+    kept = [str(p) for p in parts if p]
+    return _block("\n\n".join(kept)) if kept else None
+
+
+def _card(*, kind: str, source_label: str, title: str, status: str,
+          now: float, last_activity_at: float | None, machine: str | None = None,
+          session: str | None = None, summary: str | None = None,
+          detail: str | None = None, badges: Iterable[str] = (),
+          blocker: str | None = None, next_step: str | None = None,
+          progress_latest: Any = None, ref_id: str | None = None,
+          include_previews: bool = True, **extra: Any) -> dict[str, Any]:
+    card = {
+        "kind": kind,
+        "source_label": source_label,
+        "machine": machine,
+        "session": session,
+        "title": title,
+        "summary": summary if include_previews else None,
+        "detail": detail if include_previews else None,
+        "status": status,
+        "status_label": STATUS_LABELS.get(status, status),
+        "last_activity_at": last_activity_at,
+        "age_seconds": round(max(0.0, now - last_activity_at), 1)
+        if last_activity_at is not None else None,
+        "badges": list(badges),
+        "blocker": blocker,
+        "next_step": next_step,
+        "progress_latest": progress_latest,
+        "ref_id": ref_id,
+    }
+    card.update(extra)
+    return card
+
+
+# -- Muse tasks ---------------------------------------------------------------
+
+def _muse_task_cards(tasks: list[dict[str, Any]], now: float,
+                     include_previews: bool) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    for task in tasks:
+        status = str(task.get("status") or "")
+        updated = _epoch(task.get("updated_at"))
+        heartbeat = _epoch(task.get("heartbeat_at"))
+        latest = max([t for t in (updated, heartbeat) if t is not None], default=None)
+        badges: list[str] = []
+        if status == "waiting_approval":
+            column = "needs_owner"
+            if updated is not None and now - updated > APPROVAL_OLD_SECONDS:
+                badges.append("cũ")
+        elif status == "queued":
+            column = "waiting"
+        elif status in ("running", "claimed"):
+            column = "running"
+            if latest is not None and now - latest > QUIET_SECONDS:
+                badges.append("quiet")
+        elif status == "failed":
+            column = "needs_owner"
+        elif status in ("done", "cancelled"):
+            column = "done"
+        else:
+            continue
+        task_id = task.get("id") or task.get("task_id")
+        title = _clip(task.get("title"), 160)
+        if not title:
+            title = (_clip(task.get("prompt"), 120) if include_previews else None) \
+                or f"Muse task {task_id}"
+        progress = task.get("progress_latest")
+        if not include_previews:
+            progress = None  # progress notes are task content, same tier as result_md
+        blocker = None
+        if status == "failed":
+            blocker = _clip(task.get("error"), 300) if include_previews else "Task lỗi"
+        elif status == "waiting_approval":
+            blocker = _clip(task.get("approval_note"), 300) if include_previews \
+                else "Chờ anh duyệt"
+        out.append((column, _card(
+            kind="muse_task", source_label="ChatGPT → Muse", machine=None, session="muse",
+            title=title, status=status, now=now, last_activity_at=latest,
+            summary=_clip(task.get("prompt")),
+            detail=_join(task.get("prompt"),
+                         task.get("context") and f"Bối cảnh: {task.get('context')}",
+                         task.get("acceptance") and f"Nghiệm thu: {task.get('acceptance')}",
+                         task.get("limits") and f"Giới hạn: {task.get('limits')}",
+                         task.get("result_md") and f"Kết quả:\n{task.get('result_md')}",
+                         task.get("error") and f"Lỗi: {task.get('error')}"),
+            badges=badges, blocker=blocker, progress_latest=progress, ref_id=task_id,
+            include_previews=include_previews,
+            waiting_since=updated)))
+    return out
+
+
+# -- Muse lanes ---------------------------------------------------------------
+
+def _lane_cards(lanes: list[dict[str, Any]], now: float,
+                include_previews: bool) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    for lane in lanes:
+        status = str(lane.get("status") or "")
+        heartbeat = _epoch(lane.get("heartbeat_at"))
+        updated = _epoch(lane.get("updated_at"))
+        latest = max([t for t in (heartbeat, updated) if t is not None], default=None)
+        badges: list[str] = []
+        if status in ("waiting_approval", "blocked"):
+            column = "needs_owner"
+        elif status == "running":
+            if latest is None or now - latest > LANE_STALE_SECONDS:
+                # A lane Muse stopped reporting on is NOT running, however
+                # it last described itself.
+                column = "waiting"
+                badges.append("stale")
+            else:
+                column = "running"
+        elif status == "done":
+            column = "done"
+        else:
+            continue
+        lane_id = lane.get("id") or lane.get("lane_id")
+        title = _clip(lane.get("title"), 160) or f"Lane {lane_id}"
+        stage = _clip(lane.get("stage"), 120)
+        out.append((column, _card(
+            kind="muse_lane", source_label="Muse lane", machine=None,
+            session=_clip(lane.get("chat"), 120),
+            title=title, status=status, now=now, last_activity_at=latest,
+            summary=stage, detail=_join(stage and f"Giai đoạn: {stage}", lane.get("detail")),
+            badges=badges, blocker=_clip(lane.get("blocker"), 300),
+            next_step=_clip(lane.get("next_step"), 300), ref_id=lane_id,
+            include_previews=include_previews, waiting_since=updated)))
+    return out
+
+
+# -- live sessions ------------------------------------------------------------
+
+def _session_activity(entry: dict[str, Any]) -> float | None:
+    times = [t for t in (entry.get("last_activity_at"), entry.get("finished_at"),
+                         entry.get("activated_at"), entry.get("created_at"))
+             if isinstance(t, (int, float))]
+    return max(times) if times else None
+
+
+def _session_task_ids(entry: dict[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    task = entry.get("task") if isinstance(entry.get("task"), dict) else None
+    current = entry.get("current_task") if isinstance(entry.get("current_task"), dict) else None
+    for value in ((task or {}).get("id"), (current or {}).get("task_id")):
+        if value:
+            ids.add(str(value))
+    return ids
+
+
+def _session_title(entry: dict[str, Any], include_previews: bool) -> str:
+    current = entry.get("current_task") if isinstance(entry.get("current_task"), dict) else {}
+    task = entry.get("task") if isinstance(entry.get("task"), dict) else {}
+    # current_task.summary is already withheld by the monitor for low roles.
+    if current.get("summary"):
+        return _clip(current["summary"], 160) or ""
+    # A supervised task's "title" is its first prompt step: prompt-derived.
+    if task.get("title") and (include_previews or task.get("kind") != "supervised"):
+        return _clip(task["title"], 160) or ""
+    agent = entry.get("agent") or "session"
+    return f"{agent} · {entry.get('session') or '?'}"
+
+
+def _session_card(entry: dict[str, Any], column_status: str, now: float,
+                  include_previews: bool, badges: list[str]) -> dict[str, Any]:
+    task = entry.get("task") if isinstance(entry.get("task"), dict) else {}
+    preview = entry.get("last_input_preview") if include_previews else None
+    lines = [ln for ln in (entry.get("lines") or []) if str(ln).strip()]
+    summary = _clip(preview) or _clip(task.get("summary"))
+    tail = "\n".join(str(ln) for ln in lines[-DETAIL_TAIL_LINES:]) if lines else None
+    detail = _join(preview and f"Yêu cầu gần nhất: {preview}",
+                   task.get("summary") and f"Task: {task.get('summary')}",
+                   entry.get("reason") and f"Trạng thái: {entry.get('reason')}",
+                   tail and f"Màn hình cuối:\n{tail}")
+    completion = entry.get("completion") if isinstance(entry.get("completion"), dict) else None
+    return _card(
+        kind="session", source_label=f"Session {entry.get('agent') or ''}".strip(),
+        machine=entry.get("node_name") or entry.get("node_id"),
+        session=entry.get("session"),
+        title=_session_title(entry, include_previews), status=column_status, now=now,
+        last_activity_at=_session_activity(entry), summary=summary, detail=detail,
+        badges=badges, blocker=_clip(entry.get("blocker"), 300),
+        next_step=None,
+        progress_latest=({"ts": None, "note": _clip(completion.get("summary"), 300)}
+                         if completion and completion.get("summary") and include_previews
+                         else None),
+        ref_id=entry.get("key"), include_previews=include_previews,
+        branch=entry.get("branch"), repo=entry.get("repo"),
+        waiting_since=_session_activity(entry))
+
+
+def _session_cards(snapshot: dict[str, Any], now: float, include_previews: bool
+                   ) -> tuple[list[tuple[str, dict[str, Any]]], set[str]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    seen_task_ids: set[str] = set()
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for entry in snapshot.get("sessions") or []:
+        if not isinstance(entry, dict):
+            continue
+        seen_task_ids |= _session_task_ids(entry)
+        state = str(entry.get("state") or "UNKNOWN").upper()
+        activity = _session_activity(entry)
+        if state == "RUNNING":
+            badges = []
+            last = entry.get("last_activity_at")
+            if isinstance(last, (int, float)) and now - last > QUIET_SECONDS:
+                badges.append("quiet")
+            out.append(("running", _session_card(entry, state, now, include_previews, badges)))
+        elif state in ("WAITING", "ERROR"):
+            out.append(("needs_owner", _session_card(entry, state, now, include_previews, [])))
+        elif state in ("IDLE", "DONE"):
+            recent = activity is not None and now - activity <= SESSION_RECENT_SECONDS
+            if recent or entry.get("active"):
+                out.append(("waiting", _session_card(entry, state, now, include_previews, [])))
+            else:
+                node = str(entry.get("node_name") or entry.get("node_id") or "?")
+                groups.setdefault((node, "IDLE"), []).append(entry)
+        else:  # OFFLINE / RESTRICTED / UNKNOWN / anything new
+            node = str(entry.get("node_name") or entry.get("node_id") or "?")
+            key_state = state if state in _SESSION_GROUP_TITLES else "UNKNOWN"
+            groups.setdefault((node, key_state), []).append(entry)
+
+    for (node, state), entries in sorted(groups.items()):
+        members = []
+        for entry in entries:
+            activity = _session_activity(entry)
+            members.append({"session": entry.get("session"),
+                            "age_seconds": round(now - activity, 1) if activity else None})
+        members.sort(key=lambda m: (m["age_seconds"] is None, m["age_seconds"] or 0))
+        newest = max([a for a in (_session_activity(e) for e in entries) if a is not None],
+                     default=None)
+        badges = [_SESSION_GROUP_BADGES[state]] if state in _SESSION_GROUP_BADGES else ["cũ"]
+        title = _SESSION_GROUP_TITLES[state].format(n=len(entries))
+        listing = "\n".join(f"{m['session']} — {_age_text(m['age_seconds'])}" for m in members)
+        out.append(("waiting", _card(
+            kind="session_group", source_label="Sessions", machine=node, session=None,
+            title=title, status=state, now=now, last_activity_at=newest,
+            summary=None, detail=listing, badges=badges, ref_id=f"{node}:{state}",
+            include_previews=include_previews, members=members,
+            waiting_since=newest)))
+
+    for node in snapshot.get("unreachable_nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        name = node.get("node_name") or node.get("node_id") or "?"
+        out.append(("waiting", _card(
+            kind="node", source_label="Node", machine=name, session=None,
+            title=f"Node {name} không liên lạc được", status="OFFLINE", now=now,
+            last_activity_at=None, badges=["offline"],
+            blocker=_clip(node.get("status"), 80), ref_id=f"node:{node.get('node_id')}",
+            include_previews=include_previews, waiting_since=None)))
+    return out, seen_task_ids
+
+
+def _age_text(age: float | None) -> str:
+    if age is None:
+        return "không rõ"
+    minutes = int(age // 60)
+    if minutes < 60:
+        return f"{minutes} phút"
+    hours = minutes // 60
+    if hours < 48:
+        return f"{hours} giờ"
+    return f"{hours // 24} ngày"
+
+
+# -- retired queue ------------------------------------------------------------
+
+_QUEUE_COLUMNS = {
+    "QUEUED": "waiting", "PENDING": "waiting",
+    "RUNNING": "running",
+    "BLOCKED": "needs_owner", "FAILED": "needs_owner",
+    "COMPLETED": "done",
+}
+
+
+def _queue_cards(rows: list[dict[str, Any]], now: float, include_previews: bool,
+                 seen_task_ids: set[str]) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        task_id = str(row.get("id") or "")
+        if task_id and task_id in seen_task_ids:
+            continue  # already on the board as its session's card
+        status = str(row.get("status") or "").upper()
+        column = _QUEUE_COLUMNS.get(status)
+        if column is None:
+            continue
+        times = [_epoch(row.get(k)) for k in ("updated_at", "completed_at", "started_at",
+                                              "created_at")]
+        latest = max([t for t in times if t is not None], default=None)
+        if latest is None or now - latest > QUEUE_WINDOW_SECONDS:
+            continue
+        title = _clip(row.get("title"), 160)
+        if not title:
+            title = (_clip(row.get("prompt"), 120) if include_previews else None) \
+                or f"Queue task {task_id}"
+        out.append((column, _card(
+            kind="queue_task", source_label="ChatGPT → queue",
+            machine=row.get("execution_node_id") or row.get("node_id"),
+            session=row.get("execution_session") or row.get("session"),
+            title=title, status=status, now=now, last_activity_at=latest,
+            summary=_clip(row.get("prompt")),
+            detail=_join(row.get("prompt"),
+                         row.get("last_error") and f"Lỗi: {row.get('last_error')}"),
+            blocker=(_clip(row.get("last_error"), 300) if column == "needs_owner" else None),
+            ref_id=task_id or None, include_previews=include_previews,
+            waiting_since=_epoch(row.get("updated_at")) or latest)))
+    return out
+
+
+# -- assembly -----------------------------------------------------------------
+
+def _err_text(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    return text if len(text) <= 300 else text[:299] + "…"
+
+
+def _sort_columns(columns: dict[str, list[dict[str, Any]]]) -> None:
+    def ts(card: dict[str, Any], key: str = "last_activity_at") -> float:
+        value = card.get(key)
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    # Waiting longest first; a card with no time sorts last.
+    columns["needs_owner"].sort(key=lambda c: (
+        not isinstance(c.get("waiting_since"), (int, float)), ts(c, "waiting_since")))
+    columns["running"].sort(key=lambda c: -ts(c))
+    columns["waiting"].sort(key=lambda c: (c.get("kind") in ("session_group", "node"), -ts(c)))
+    columns["done"].sort(key=lambda c: -ts(c))
+
+
+def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | None,
+                           queue_rows: list[dict[str, Any]] | None = None,
+                           queue_error: str | None = None, now: float | None = None,
+                           include_previews: bool = True) -> dict[str, Any]:
+    now = time.time() if now is None else float(now)
+    errors: list[str] = []
+    placed: list[tuple[str, dict[str, Any]]] = []
+
+    if muse_store is None:
+        errors.append("muse_tasks: không đọc được (store unavailable)")
+    else:
+        try:
+            tasks = muse_store.list_board_tasks(now)
+            placed += _muse_task_cards(list(tasks or []), now, include_previews)
+        except Exception as exc:  # noqa: BLE001 -- one source never blanks the board
+            errors.append(f"muse_tasks: không đọc được ({_err_text(exc)})")
+        try:
+            lanes = muse_store.list_lanes()
+            placed += _lane_cards(list(lanes or []), now, include_previews)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"muse_lanes: không đọc được ({_err_text(exc)})")
+
+    seen_task_ids: set[str] = set()
+    if live_snapshot is None:
+        errors.append("live_sessions: không đọc được (no snapshot)")
+    else:
+        try:
+            session_cards, seen_task_ids = _session_cards(live_snapshot, now, include_previews)
+            placed += session_cards
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"live_sessions: không đọc được ({_err_text(exc)})")
+        if live_snapshot.get("error"):
+            errors.append(f"live_sessions: không đọc được ({live_snapshot.get('error')}: "
+                          f"{live_snapshot.get('detail') or ''})")
+        for err in live_snapshot.get("source_errors") or []:
+            errors.append(f"live_sessions/{err}")
+
+    if queue_error:
+        errors.append(f"queue: không đọc được ({queue_error})")
+    if queue_rows:
+        try:
+            placed += _queue_cards(list(queue_rows), now, include_previews, seen_task_ids)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"queue: không đọc được ({_err_text(exc)})")
+
+    columns: dict[str, list[dict[str, Any]]] = {name: [] for name in COLUMNS}
+    for column, card in placed:
+        columns[column].append(card)
+    _sort_columns(columns)
+    return {
+        "generated_at": now,
+        "columns": columns,
+        "counts": {name: len(cards) for name, cards in columns.items()},
+        "source_errors": errors,
+        "include_previews": include_previews,
+        "read_only": True,
+    }
+
+
+def empty_payload(error: str, detail: str, now: float | None = None) -> dict[str, Any]:
+    """What the route answers when the whole build failed: same shape, empty
+    columns, never a blank 5xx page."""
+    return {
+        "generated_at": time.time() if now is None else now,
+        "columns": {name: [] for name in COLUMNS},
+        "counts": {name: 0 for name in COLUMNS},
+        "source_errors": [f"activity: {error} ({detail})"],
+        "error": error,
+        "detail": detail,
+        "read_only": True,
+    }
+
+
+ACTIVITY_HTML = r"""<!doctype html>
+<html lang="vi"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tổng hợp hoạt động · Terminal MCP</title>
+<style>
+:root{--bg:#0f1115;--panel:#171a21;--card:#1e222b;--line:#2b303b;--text:#e6e8ee;
+--muted:#9aa3b2;--accent:#6ea8fe;--warn:#f0b429;--bad:#ef6b6b;--ok:#5ccf8f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.act-wrap{padding:12px 16px 32px}
+.act-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 16px;margin-bottom:10px}
+.act-head h1{font-size:18px;margin:0}
+.act-updated{color:var(--muted);font-size:13px}
+.act-errors{background:#3a2a10;border:1px solid var(--warn);color:#ffd98a;border-radius:6px;
+padding:6px 10px;margin:0 0 10px;font-size:13px}
+.act-errors[hidden]{display:none}
+.act-errors ul{margin:4px 0 0;padding-left:18px}
+.act-board{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:start}
+.act-col{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px;min-width:0}
+.act-col h2{font-size:14px;margin:2px 4px 8px;display:flex;justify-content:space-between}
+.act-col h2 .n{color:var(--muted);font-weight:400}
+.act-col[data-col=needs_owner] h2{color:var(--warn)}
+.act-col[data-col=running] h2{color:var(--accent)}
+.act-col[data-col=done] h2{color:var(--ok)}
+.act-empty{color:var(--muted);font-size:13px;padding:6px 4px}
+.act-card{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;
+margin-bottom:8px;overflow-wrap:anywhere}
+.act-src{color:var(--muted);font-size:12px}
+.act-title{font-weight:600;margin:2px 0}
+.act-summary{color:#c9ced8;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.act-meta{color:var(--muted);font-size:12px;margin-top:4px}
+.act-badge{display:inline-block;font-size:11px;padding:0 6px;border-radius:9px;margin-right:4px;
+background:#33394a;color:#dfe3ea}
+.act-badge.b-stale,.act-badge.b-cũ{background:#5a3b10;color:#ffd98a}
+.act-badge.b-quiet{background:#2b3b55;color:#b9d2ff}
+.act-badge.b-offline,.act-badge.b-restricted,.act-badge.b-unknown{background:#4a2730;color:#ffb3bf}
+.act-line{font-size:12px;margin-top:3px}
+.act-line b{color:var(--muted);font-weight:500}
+.act-card details{margin-top:4px}
+.act-card summary{cursor:pointer;color:var(--accent);font-size:12px}
+.act-card pre{white-space:pre-wrap;font-size:12px;background:#12151b;padding:6px;border-radius:4px;
+max-height:320px;overflow:auto;margin:4px 0 0}
+@media (max-width:900px){.act-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.act-board{grid-template-columns:1fr}.act-wrap{padding:8px}}
+</style></head>
+<body>
+<div class="act-wrap">
+  <div class="act-head">
+    <h1>Tổng hợp hoạt động</h1>
+    <span class="act-updated" id="act-updated">đang tải…</span>
+  </div>
+  <div class="act-errors" id="act-errors" hidden></div>
+  <div class="act-board" id="act-board">
+    <section class="act-col" data-col="needs_owner"><h2>Cần anh chốt <span class="n"></span></h2><div class="act-list"></div></section>
+    <section class="act-col" data-col="running"><h2>Đang chạy <span class="n"></span></h2><div class="act-list"></div></section>
+    <section class="act-col" data-col="waiting"><h2>Đang chờ <span class="n"></span></h2><div class="act-list"></div></section>
+    <section class="act-col" data-col="done"><h2>Xong gần đây <span class="n"></span></h2><div class="act-list"></div></section>
+  </div>
+</div>
+<script>
+(function(){
+  "use strict";
+  var API = "/dashboard/api/activity";
+  var POLL_MS = 12000;
+  var open = {};  // ref_id -> details open, kept across refreshes
+
+  function el(tag, cls, text){
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+  function pad(x){ return (x < 10 ? "0" : "") + x; }
+  function clock(ts){
+    var d = ts ? new Date(ts * 1000) : new Date();
+    return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  }
+  function ago(sec){
+    if (sec === null || sec === undefined) return "";
+    var m = Math.floor(sec / 60);
+    if (m < 1) return "vừa xong";
+    if (m < 60) return m + " phút trước";
+    var h = Math.floor(m / 60);
+    if (h < 48) return h + " giờ trước";
+    return Math.floor(h / 24) + " ngày trước";
+  }
+  function line(card, label, value){
+    if (!value) return;
+    var p = el("div", "act-line");
+    p.appendChild(el("b", null, label + ": "));
+    p.appendChild(document.createTextNode(String(value)));
+    card.appendChild(p);
+  }
+  function renderCard(c){
+    var card = el("div", "act-card");
+    var where = [c.source_label, c.machine, c.session].filter(Boolean).join(" · ");
+    card.appendChild(el("div", "act-src", where));
+    card.appendChild(el("div", "act-title", c.title || "(không tiêu đề)"));
+    if (c.summary) card.appendChild(el("div", "act-summary", c.summary));
+    var meta = el("div", "act-meta");
+    meta.appendChild(document.createTextNode(c.status_label || c.status || ""));
+    var a = ago(c.age_seconds);
+    if (a) meta.appendChild(document.createTextNode(" · hoạt động cuối " + a));
+    card.appendChild(meta);
+    if (c.badges && c.badges.length){
+      var bs = el("div", "act-meta");
+      c.badges.forEach(function(b){ bs.appendChild(el("span", "act-badge b-" + b, b)); });
+      card.appendChild(bs);
+    }
+    line(card, "Chặn bởi", c.blocker);
+    line(card, "Bước tiếp", c.next_step);
+    if (c.progress_latest && c.progress_latest.note) line(card, "Tiến độ", c.progress_latest.note);
+    var body = c.detail;
+    if (!body && c.members && c.members.length){
+      body = c.members.map(function(m){
+        return m.session + " — " + (m.age_seconds === null ? "không rõ" : ago(m.age_seconds));
+      }).join("\n");
+    }
+    if (body){
+      var det = el("details");
+      var key = c.kind + ":" + (c.ref_id || c.title);
+      if (open[key]) det.open = true;
+      det.addEventListener("toggle", function(){ open[key] = det.open; });
+      det.appendChild(el("summary", null, "Xem chi tiết"));
+      det.appendChild(el("pre", null, body));
+      card.appendChild(det);
+    }
+    return card;
+  }
+  function render(data){
+    var cols = (data && data.columns) || {};
+    document.querySelectorAll(".act-col").forEach(function(sec){
+      var name = sec.getAttribute("data-col");
+      var list = sec.querySelector(".act-list");
+      var cards = cols[name] || [];
+      sec.querySelector(".n").textContent = String(cards.length);
+      list.replaceChildren();
+      if (!cards.length){ list.appendChild(el("div", "act-empty", "Không có việc nào")); return; }
+      cards.forEach(function(c){ list.appendChild(renderCard(c)); });
+    });
+    var errs = (data && data.source_errors) || [];
+    var box = document.getElementById("act-errors");
+    box.replaceChildren();
+    if (errs.length){
+      box.appendChild(el("div", null, "Một số nguồn không đọc được:"));
+      var ul = el("ul");
+      errs.forEach(function(e){ ul.appendChild(el("li", null, e)); });
+      box.appendChild(ul);
+      box.hidden = false;
+    } else {
+      box.hidden = true;
+    }
+    document.getElementById("act-updated").textContent =
+      "cập nhật lúc " + clock(data && data.generated_at);
+  }
+  function poll(){
+    fetch(API, {credentials: "same-origin", cache: "no-store"})
+      .then(function(r){
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(render)
+      .catch(function(e){
+        document.getElementById("act-updated").textContent =
+          "lỗi tải lúc " + clock() + " (" + e.message + ")";
+      });
+  }
+  poll();
+  setInterval(poll, POLL_MS);
+})();
+</script>
+</body></html>
+"""

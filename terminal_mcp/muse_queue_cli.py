@@ -107,6 +107,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("task_id")
     p.add_argument("--action", required=True)
 
+    p = sub.add_parser(
+        "lane-upsert",
+        help="create/update one Muse lane shown on /dashboard/activity")
+    p.add_argument("--id", dest="lane_id", required=True)
+    p.add_argument("--status", default="running",
+                   help="running|waiting_approval|blocked|done")
+    p.add_argument("--title")
+    p.add_argument("--chat")
+    p.add_argument("--stage")
+    p.add_argument("--blocker", help="empty string clears it")
+    p.add_argument("--next-step", dest="next_step", help="empty string clears it")
+    p.add_argument("--detail")
+
+    p = sub.add_parser("lane-list", help="list Muse lanes, newest first")
+    p.add_argument("--limit", type=int, default=100)
+
     args = parser.parse_args(argv)
     try:
         store = MuseTaskStore(args.db)
@@ -150,6 +166,13 @@ def main(argv: list[str] | None = None) -> int:
             out = {"task": store.cancel(args.task_id)}
         elif args.command == "delegation-use":
             out = _delegation_use(store, args)
+        elif args.command == "lane-upsert":
+            out = {"lane": store.upsert_lane(
+                args.lane_id, status=args.status, title=args.title,
+                chat=args.chat, stage=args.stage, blocker=args.blocker,
+                next_step=args.next_step, detail=args.detail)}
+        elif args.command == "lane-list":
+            out = {"lanes": store.list_lanes(args.limit)}
         else:  # pragma: no cover - argparse enforces the set
             raise MuseQueueError("INVALID_ARGUMENT", args.command)
     except MuseQueueError as exc:
