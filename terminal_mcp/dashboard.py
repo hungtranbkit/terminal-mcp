@@ -15294,6 +15294,74 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         payload["expanded_tail_lines"] = EXPANDED_TAIL_LINES
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
+    # Activity board (activity_board.py): one read-only screen over Muse
+    # tasks, Muse lanes, the SAME live monitor as /dashboard/live, and the
+    # retired queue's recent rows. The muse store is opened lazily and kept;
+    # a failure to open it is a source_errors line, never a 5xx.
+    _activity_muse_box: list = [None]
+
+    def _activity_muse_store():
+        if _activity_muse_box[0] is None:
+            from .muse_queue import MuseTaskStore
+            _activity_muse_box[0] = MuseTaskStore()
+        return _activity_muse_box[0]
+
+    def _activity_payload(previews: bool) -> dict:
+        from .activity_board import build_activity_payload
+        now = time.time()
+        muse_store = None
+        muse_error = None
+        try:
+            muse_store = _activity_muse_store()
+        except Exception as exc:  # noqa: BLE001
+            muse_error = f"{type(exc).__name__}: {exc}"
+        try:
+            snapshot = live_monitor.snapshot(include_previews=previews)
+        except Exception as exc:  # noqa: BLE001
+            snapshot = {"error": "LIVE_SESSIONS_FAILED", "detail": f"{type(exc).__name__}: {exc}",
+                        "sessions": []}
+        queue_rows = None
+        queue_error = None
+        try:
+            since = datetime.fromtimestamp(now - 48 * 3600, tz=timezone.utc).isoformat()
+            queue_rows = _queue_store_for_worktrees().live_task_rows(since=since)
+        except Exception as exc:  # noqa: BLE001 -- queue is retired on HP; may be absent
+            queue_error = f"{type(exc).__name__}: {exc}"
+        payload = build_activity_payload(
+            muse_store=muse_store, live_snapshot=snapshot, queue_rows=queue_rows,
+            queue_error=queue_error, now=now, include_previews=previews)
+        if muse_error:
+            payload["source_errors"] = [
+                e for e in payload["source_errors"] if not e.startswith("muse_tasks:")
+            ] + [f"muse_tasks: không đọc được ({muse_error})"]
+        return payload
+
+    @server.custom_route("/dashboard/activity", methods=["GET"], include_in_schema=False)
+    async def dashboard_activity_page(request: Request) -> HTMLResponse | JSONResponse:
+        blocked, _identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        from .activity_board import ACTIVITY_HTML
+        return HTMLResponse(
+            _nav_page(ACTIVITY_HTML, "activity"),
+            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
+        )
+
+    @server.custom_route("/dashboard/api/activity", methods=["GET"], include_in_schema=False)
+    async def dashboard_activity(request: Request) -> JSONResponse:
+        """Read-only board payload. _read_guard only; prompt previews only
+        for operator/owner, exactly like /dashboard/api/live-sessions."""
+        blocked, identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        previews = _role(identity) in ("operator", "owner")
+        try:
+            payload = await anyio.to_thread.run_sync(lambda: _activity_payload(previews))
+        except Exception as exc:  # noqa: BLE001 -- the board never 5xxs the screen
+            from .activity_board import empty_payload
+            payload = empty_payload("ACTIVITY_FAILED", f"{type(exc).__name__}: {exc}")
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
     @server.custom_route("/dashboard/api/session-cleanup-preview", methods=["GET"], include_in_schema=False)
     async def dashboard_session_cleanup_preview(request: Request) -> JSONResponse:
         blocked, _identity = _read_guard(request)

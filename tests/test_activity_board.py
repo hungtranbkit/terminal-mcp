@@ -1,0 +1,444 @@
+"""/dashboard/activity: classification, store/CLI for Muse lanes, routes.
+
+The board's promise: every source lands in the right one of four columns
+(needs_owner / running / waiting / done), a source that cannot be read
+becomes a source_errors line instead of a blank page, and a low-privilege
+reader never sees prompt text.
+"""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+from starlette.testclient import TestClient
+
+from terminal_mcp import muse_queue
+from terminal_mcp.activity_board import (
+    ACTIVITY_HTML,
+    COLUMNS,
+    build_activity_payload,
+)
+from terminal_mcp.muse_queue import MuseQueueError, MuseTaskStore
+from terminal_mcp.muse_queue_cli import main as cli_main
+
+NOW = 1_800_000_000.0
+SECRET_PROMPT = "PROMPT-SECRET-7f3a please refactor billing"
+
+
+def _iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+class FakeMuse:
+    def __init__(self, tasks=(), lanes=(), fail_tasks=False, fail_lanes=False):
+        self.tasks = list(tasks)
+        self.lanes = list(lanes)
+        self.fail_tasks = fail_tasks
+        self.fail_lanes = fail_lanes
+
+    def list_board_tasks(self, now):
+        if self.fail_tasks:
+            raise RuntimeError("disk I/O error")
+        return self.tasks
+
+    def list_lanes(self, limit=100):
+        if self.fail_lanes:
+            raise RuntimeError("no such table")
+        return self.lanes
+
+
+def _task(task_id, status, *, updated, heartbeat=None, title=None, prompt=SECRET_PROMPT):
+    return {"id": task_id, "status": status, "title": title, "prompt": prompt,
+            "updated_at": _iso(updated), "heartbeat_at": _iso(heartbeat) if heartbeat else None,
+            "progress_latest": {"ts": _iso(updated), "note": "step note"}}
+
+
+def _lane(lane_id, status, *, heartbeat, title="lane", blocker=None, next_step=None):
+    return {"id": lane_id, "status": status, "title": title, "chat": "chat-1", "stage": "review",
+            "blocker": blocker, "next_step": next_step, "detail": "lane detail",
+            "heartbeat_at": _iso(heartbeat), "updated_at": _iso(heartbeat),
+            "created_at": _iso(heartbeat)}
+
+
+def _session(name, state, *, node="dell", last_activity=None, created=None, task=None,
+             preview=SECRET_PROMPT, current_task=None, active=None):
+    return {"key": f"{node}/{name}", "session": name, "node_id": node, "node_name": node.upper(),
+            "state": state, "reason": f"{state.lower()} reason", "agent": "claude",
+            "active": state in ("RUNNING", "WAITING", "ERROR") if active is None else active,
+            "last_activity_at": last_activity, "created_at": created, "finished_at": None,
+            "activated_at": None, "last_input_preview": preview, "task": task,
+            "current_task": current_task, "blocker": None, "lines": ["$ make test", "ok"]}
+
+
+def _snapshot(*sessions, errors=()):
+    return {"sessions": list(sessions), "source_errors": list(errors), "unreachable_nodes": []}
+
+
+def _ids(payload, column):
+    return [c["ref_id"] for c in payload["columns"][column]]
+
+
+def _all_cards(payload):
+    return [c for col in COLUMNS for c in payload["columns"][col]]
+
+
+# -- classification -----------------------------------------------------------
+
+def test_muse_task_columns_and_badges():
+    tasks = [
+        _task("muse_wait_old", "waiting_approval", updated=NOW - 30 * 3600),
+        _task("muse_wait_new", "waiting_approval", updated=NOW - 60),
+        _task("muse_q", "queued", updated=NOW - 60),
+        _task("muse_run_quiet", "running", updated=NOW - 20 * 60, heartbeat=NOW - 20 * 60),
+        _task("muse_run", "running", updated=NOW - 60, heartbeat=NOW - 30),
+        _task("muse_fail", "failed", updated=NOW - 120),
+        _task("muse_done", "done", updated=NOW - 60),
+        _task("muse_cancel", "cancelled", updated=NOW - 120),
+    ]
+    p = build_activity_payload(muse_store=FakeMuse(tasks), live_snapshot=_snapshot(), now=NOW)
+    # Waiting longest first.
+    assert _ids(p, "needs_owner") == ["muse_wait_old", "muse_fail", "muse_wait_new"]
+    assert _ids(p, "waiting") == ["muse_q"]
+    assert _ids(p, "running") == ["muse_run", "muse_run_quiet"]  # newest activity first
+    assert set(_ids(p, "done")) == {"muse_done", "muse_cancel"}
+    cards = {c["ref_id"]: c for c in _all_cards(p)}
+    assert "cũ" in cards["muse_wait_old"]["badges"]
+    assert "cũ" not in cards["muse_wait_new"]["badges"]
+    assert "quiet" in cards["muse_run_quiet"]["badges"]
+    assert "quiet" not in cards["muse_run"]["badges"]
+    assert p["counts"]["needs_owner"] == 3
+    assert p["source_errors"] == []
+
+
+def test_stale_lane_is_never_running():
+    lanes = [
+        _lane("fresh", "running", heartbeat=NOW - 60),
+        _lane("stale", "running", heartbeat=NOW - 16 * 60),
+        _lane("appr", "waiting_approval", heartbeat=NOW - 60, blocker="cần duyệt merge"),
+        _lane("blk", "blocked", heartbeat=NOW - 60),
+        _lane("fin", "done", heartbeat=NOW - 60),
+    ]
+    p = build_activity_payload(muse_store=FakeMuse(lanes=lanes), live_snapshot=_snapshot(),
+                               now=NOW)
+    assert _ids(p, "running") == ["fresh"]
+    assert "stale" in _ids(p, "waiting")
+    stale = next(c for c in p["columns"]["waiting"] if c["ref_id"] == "stale")
+    assert "stale" in stale["badges"]
+    assert set(_ids(p, "needs_owner")) == {"appr", "blk"}
+    appr = next(c for c in p["columns"]["needs_owner"] if c["ref_id"] == "appr")
+    assert appr["blocker"] == "cần duyệt merge"
+    assert _ids(p, "done") == ["fin"]
+
+
+def test_session_states_and_old_idle_grouped_per_node():
+    sessions = [
+        _session("run", "RUNNING", last_activity=NOW - 5),
+        _session("run-quiet", "RUNNING", last_activity=NOW - 30 * 60),
+        _session("wait", "WAITING", last_activity=NOW - 60),
+        _session("err", "ERROR", last_activity=NOW - 60),
+        _session("idle-recent", "IDLE", last_activity=NOW - 10 * 60),
+        _session("idle-old-1", "IDLE", last_activity=NOW - 5 * 3600),
+        _session("idle-old-2", "DONE", created=NOW - 3 * 86400),
+        _session("idle-old-3", "IDLE", node="m910", last_activity=NOW - 9 * 3600),
+        _session("off-1", "OFFLINE"),
+        _session("off-2", "OFFLINE"),
+        _session("nope", "RESTRICTED", node="m910"),
+    ]
+    p = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(*sessions), now=NOW)
+    assert _ids(p, "running") == ["dell/run", "dell/run-quiet"]
+    quiet = p["columns"]["running"][1]
+    assert "quiet" in quiet["badges"]
+    assert set(_ids(p, "needs_owner")) == {"dell/wait", "dell/err"}
+    waiting = p["columns"]["waiting"]
+    individual = [c for c in waiting if c["kind"] == "session"]
+    groups = {c["ref_id"]: c for c in waiting if c["kind"] == "session_group"}
+    assert [c["ref_id"] for c in individual] == ["dell/idle-recent"]
+    assert set(groups) == {"DELL:IDLE", "M910:IDLE", "DELL:OFFLINE", "M910:RESTRICTED"}
+    dell_idle = groups["DELL:IDLE"]
+    assert dell_idle["title"] == "2 session idle cũ"
+    assert "idle-old-1" in dell_idle["detail"] and "idle-old-2" in dell_idle["detail"]
+    assert "5 giờ" in dell_idle["detail"]
+    assert [m["session"] for m in dell_idle["members"]] == ["idle-old-1", "idle-old-2"]
+    assert groups["DELL:OFFLINE"]["badges"] == ["offline"]
+    assert groups["M910:RESTRICTED"]["badges"] == ["restricted"]
+    assert groups["DELL:OFFLINE"]["title"] == "2 session mất kết nối"
+
+
+def test_queue_rows_dedupe_window_and_columns():
+    sessions = [_session("worker", "RUNNING", last_activity=NOW - 5,
+                         task={"kind": "queue", "id": "q-in-session", "status": "RUNNING",
+                               "title": "queue title", "summary": SECRET_PROMPT})]
+    rows = [
+        {"id": "q-in-session", "status": "RUNNING", "title": "dup", "prompt": "x",
+         "updated_at": _iso(NOW - 60)},
+        {"id": "q-queued", "status": "QUEUED", "title": "a", "prompt": "x",
+         "updated_at": _iso(NOW - 60)},
+        {"id": "q-pending", "status": "PENDING", "title": "b", "prompt": "x",
+         "updated_at": _iso(NOW - 60)},
+        {"id": "q-blocked", "status": "BLOCKED", "title": "c", "prompt": "x",
+         "last_error": "needs login", "updated_at": _iso(NOW - 60)},
+        {"id": "q-failed", "status": "FAILED", "title": "d", "prompt": "x",
+         "updated_at": _iso(NOW - 60)},
+        {"id": "q-done", "status": "COMPLETED", "title": "e", "prompt": "x",
+         "updated_at": _iso(NOW - 60)},
+        {"id": "q-ancient", "status": "QUEUED", "title": "f", "prompt": "x",
+         "updated_at": _iso(NOW - 72 * 3600)},
+    ]
+    p = build_activity_payload(muse_store=FakeMuse(), live_snapshot=_snapshot(*sessions),
+                               queue_rows=rows, now=NOW)
+    every = [c["ref_id"] for c in _all_cards(p)]
+    assert "q-in-session" not in every          # deduped against the session card
+    assert "q-ancient" not in every             # outside the 48h window
+    assert set(_ids(p, "waiting")) == {"q-queued", "q-pending"}
+    assert set(_ids(p, "needs_owner")) == {"q-blocked", "q-failed"}
+    assert _ids(p, "done") == ["q-done"]
+    assert _ids(p, "running") == ["dell/worker"]
+
+
+def test_unreadable_sources_become_source_errors_and_board_survives():
+    tasks = [_task("muse_x", "queued", updated=NOW - 60)]
+    lanes = [_lane("l1", "running", heartbeat=NOW - 60)]
+    p = build_activity_payload(
+        muse_store=FakeMuse(tasks, lanes, fail_tasks=True),
+        live_snapshot=_snapshot(_session("run", "RUNNING", last_activity=NOW - 5)),
+        queue_rows=None, queue_error="OperationalError: database is locked", now=NOW)
+    errs = p["source_errors"]
+    assert any(e.startswith("muse_tasks: không đọc được (") and "disk I/O error" in e for e in errs)
+    assert "queue: không đọc được (OperationalError: database is locked)" in errs
+    # Everything that WAS readable is still on the board.
+    assert set(_ids(p, "running")) == {"l1", "dell/run"}
+
+    p2 = build_activity_payload(muse_store=FakeMuse(tasks, fail_lanes=True),
+                                live_snapshot=None, now=NOW)
+    assert _ids(p2, "waiting") == ["muse_x"]
+    assert any(e.startswith("muse_lanes: không đọc được") for e in p2["source_errors"])
+    assert any(e.startswith("live_sessions:") for e in p2["source_errors"])
+
+
+def test_live_monitor_source_errors_are_forwarded():
+    p = build_activity_payload(muse_store=FakeMuse(),
+                               live_snapshot=_snapshot(errors=["audit: boom"]), now=NOW)
+    assert any("audit: boom" in e for e in p["source_errors"])
+
+
+def test_without_previews_no_card_leaks_the_prompt():
+    tasks = [_task("muse_a", "waiting_approval", updated=NOW - 60),
+             _task("muse_b", "running", updated=NOW - 60, heartbeat=NOW - 60)]
+    sessions = [_session("s1", "RUNNING", last_activity=NOW - 5,
+                         task={"kind": "supervised", "id": "dt-1", "status": "RUNNING",
+                               "title": SECRET_PROMPT, "summary": SECRET_PROMPT}),
+                _session("s2", "WAITING", last_activity=NOW - 5,
+                         current_task={"summary": None, "summary_withheld": True,
+                                       "task_id": None}),
+                _session("old", "IDLE", last_activity=NOW - 9 * 3600)]
+    rows = [{"id": "q1", "status": "QUEUED", "title": None, "prompt": SECRET_PROMPT,
+             "updated_at": _iso(NOW - 60)}]
+    for previews in (True, False):
+        p = build_activity_payload(muse_store=FakeMuse(tasks), live_snapshot=_snapshot(*sessions),
+                                   queue_rows=rows, now=NOW, include_previews=previews)
+        blob = json.dumps(p, ensure_ascii=False)
+        if previews:
+            assert SECRET_PROMPT in blob     # operator sees it
+            assert any(c["detail"] for c in _all_cards(p))
+        else:
+            assert "PROMPT-SECRET-7f3a" not in blob
+            for card in _all_cards(p):
+                assert card["summary"] is None
+                assert card["detail"] is None
+                assert card["title"]           # still has a title/status
+                assert card["status_label"]
+            # The idle group still lists names (no prompt) via members.
+            group = next(c for c in p["columns"]["waiting"] if c["kind"] == "session_group")
+            assert group["members"][0]["session"] == "old"
+
+
+def test_html_renders_without_innerhtml_and_polls():
+    assert "innerHTML" not in ACTIVITY_HTML
+    assert "/dashboard/api/activity" in ACTIVITY_HTML
+    assert "12000" in ACTIVITY_HTML
+    for label in ("Cần anh chốt", "Đang chạy", "Đang chờ", "Xong gần đây", "Không có việc nào",
+                  "cập nhật lúc"):
+        assert label in ACTIVITY_HTML
+    assert "@media (max-width:640px)" in ACTIVITY_HTML
+
+
+# -- store / CLI --------------------------------------------------------------
+
+@pytest.fixture()
+def store(tmp_path):
+    return MuseTaskStore(tmp_path / "muse_tasks.db")
+
+
+def test_upsert_lane_create_update_keeps_created_at(store, monkeypatch):
+    clock = [NOW]
+    monkeypatch.setattr(muse_queue, "_now", lambda: clock[0])
+    lane = store.upsert_lane("pr-210", title="SpecGuard", chat="c1", stage="review",
+                             blocker="chờ CI", next_step="merge", detail="d")
+    assert lane["status"] == "running"
+    assert lane["created_at"] == lane["heartbeat_at"] == _iso(NOW)
+    clock[0] = NOW + 120
+    lane2 = store.upsert_lane("pr-210", status="waiting_approval", stage="deploy",
+                              blocker="", next_step=None)
+    assert lane2["created_at"] == _iso(NOW)
+    assert lane2["heartbeat_at"] == lane2["updated_at"] == _iso(NOW + 120)
+    assert lane2["title"] == "SpecGuard" and lane2["chat"] == "c1"   # None keeps
+    assert lane2["stage"] == "deploy"
+    assert lane2["blocker"] is None                                  # "" clears
+    assert lane2["next_step"] == "merge"                             # None keeps
+    assert lane2["status"] == "waiting_approval"
+    clock[0] = NOW + 240
+    store.upsert_lane("other")
+    assert [l["id"] for l in store.list_lanes()] == ["other", "pr-210"]
+    assert len(store.list_lanes(limit=1)) == 1
+
+
+def test_upsert_lane_validation(store):
+    for bad in ("queued", "RUNNING", "", None):
+        with pytest.raises(MuseQueueError) as exc:
+            store.upsert_lane("x", status=bad)
+        assert exc.value.code == "INVALID_ARGUMENT"
+    with pytest.raises(MuseQueueError):
+        store.upsert_lane("")
+    with pytest.raises(MuseQueueError):
+        store.upsert_lane("x", title="t" * 301)
+    with pytest.raises(MuseQueueError):
+        store.upsert_lane("x", detail="d" * 5001)
+    assert store.list_lanes() == []
+
+
+def test_lanes_table_is_additive_on_an_old_db(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE muse_tasks (id TEXT PRIMARY KEY, created_at REAL NOT NULL,"
+                 " updated_at REAL NOT NULL, source TEXT NOT NULL DEFAULT 'chatgpt', title TEXT,"
+                 " prompt TEXT NOT NULL, context TEXT, acceptance TEXT, limits TEXT,"
+                 " status TEXT NOT NULL DEFAULT 'queued', claimed_at REAL, heartbeat_at REAL,"
+                 " attempts INTEGER NOT NULL DEFAULT 0, result_md TEXT, error TEXT,"
+                 " approval_note TEXT, idempotency_key TEXT)")
+    conn.execute("INSERT INTO muse_tasks (id, created_at, updated_at, prompt) "
+                 "VALUES ('muse_old', 1, 1, 'p')")
+    conn.commit()
+    conn.close()
+    store = MuseTaskStore(db)
+    assert store.get("muse_old")["prompt"] == "p"
+    store.upsert_lane("l")
+    assert store.list_lanes()[0]["id"] == "l"
+
+
+def test_list_board_tasks_48h_window(store, monkeypatch):
+    clock = [NOW - 72 * 3600]
+    monkeypatch.setattr(muse_queue, "_now", lambda: clock[0])
+    old_done = store.submit("old done")
+    store.claim_next()
+    store.set_status(old_done["id"], "done", result_md="r")
+    old_open = store.submit("old but still waiting")
+    store.claim_next()
+    store.set_status(old_open["id"], "waiting_approval")
+    old_queued = store.submit("old queued")
+    clock[0] = NOW - 3600
+    new_cancel = store.submit("recent cancel")
+    store.cancel(new_cancel["id"])          # terminal, but inside the window
+    clock[0] = NOW
+    ids = {t["id"] for t in store.list_board_tasks(NOW)}
+    assert ids == {old_open["id"], old_queued["id"], new_cancel["id"]}
+    task = next(t for t in store.list_board_tasks(NOW) if t["id"] == new_cancel["id"])
+    assert task["progress_latest"]["note"] == "cancelled"
+    assert {t["id"] for t in store.list_board_tasks(NOW, done_window_seconds=100 * 3600)} \
+        == ids | {old_done["id"]}
+
+
+def test_cli_lane_upsert_and_list(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    assert cli_main(["--db", db, "lane-upsert", "--id", "lane-a", "--status", "running",
+                     "--title", "Board", "--chat", "muse-main", "--stage", "code",
+                     "--next-step", "write tests"]) == 0
+    lane = json.loads(capsys.readouterr().out)["lane"]
+    assert lane["id"] == "lane-a" and lane["next_step"] == "write tests"
+    assert cli_main(["--db", db, "lane-upsert", "--id", "lane-a", "--status", "blocked",
+                     "--blocker", "chờ anh"]) == 0
+    capsys.readouterr()
+    assert cli_main(["--db", db, "lane-list", "--limit", "5"]) == 0
+    lanes = json.loads(capsys.readouterr().out)["lanes"]
+    assert len(lanes) == 1
+    assert lanes[0]["status"] == "blocked" and lanes[0]["blocker"] == "chờ anh"
+    assert lanes[0]["title"] == "Board"
+    assert cli_main(["--db", db, "lane-upsert", "--id", "lane-a", "--status", "bogus"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "INVALID_ARGUMENT"
+
+
+# -- routes -------------------------------------------------------------------
+
+def _server(tmp_path, monkeypatch, *, access: bool = False):
+    from terminal_mcp.audit import AuditStore
+    from terminal_mcp.config import (AppConfig, DashboardConfig, InputPolicyConfig,
+                                     PermissionsConfig)
+    from terminal_mcp.core import TerminalService
+    from terminal_mcp.dashboard import register_dashboard
+    from terminal_mcp.grants import SessionGrantStore
+    from terminal_mcp.mcp_app import build_mcp
+
+    monkeypatch.setenv("TERMINAL_MCP_MUSE_DB", str(tmp_path / "muse_tasks.db"))
+    dashboard = DashboardConfig(cloudflare_access_team_domain="test-team.cloudflareaccess.com",
+                                cloudflare_access_audience="test-aud") if access \
+        else DashboardConfig()
+    config = AppConfig(PermissionsConfig(True, True), ("test-*",), 50, 20,
+                       InputPolicyConfig(allowed_session_patterns=("test-*",)),
+                       dashboard=dashboard)
+    service = TerminalService(config, audit=AuditStore(tmp_path / "audit.db"),
+                              grants=SessionGrantStore(tmp_path / "grants.db"))
+    server = build_mcp(service)
+    register_dashboard(server, service)
+    return server
+
+
+def test_routes_are_read_guarded_when_access_is_configured(tmp_path, monkeypatch):
+    MuseTaskStore(tmp_path / "muse_tasks.db").submit(SECRET_PROMPT, title="t")
+    server = _server(tmp_path, monkeypatch, access=True)
+    client = TestClient(server.streamable_http_app())
+    for path in ("/dashboard/activity", "/dashboard/api/activity"):
+        response = client.get(path)
+        assert response.status_code == 403, path
+        assert response.json()["error"] == "CLOUDFLARE_ACCESS_VERIFICATION_FAILED"
+        assert "PROMPT-SECRET-7f3a" not in response.text
+
+
+def test_page_and_api_when_auth_is_off(tmp_path, monkeypatch):
+    from terminal_mcp.dashboard_nav import NAV_MARKER
+
+    store = MuseTaskStore(tmp_path / "muse_tasks.db")
+    store.submit(SECRET_PROMPT, title="Muse visible task")
+    store.upsert_lane("lane-route", title="Route lane")
+    server = _server(tmp_path, monkeypatch)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    page = client.get("/dashboard/activity")
+    assert page.status_code == 200
+    assert NAV_MARKER in page.text
+    assert 'href="/dashboard/activity"' in page.text
+    assert page.headers["cache-control"] == "no-store"
+    assert page.headers["x-frame-options"] == "DENY"
+    api = client.get("/dashboard/api/activity")
+    assert api.status_code == 200
+    assert api.headers["cache-control"] == "no-store"
+    body = api.json()
+    assert set(body["columns"]) == {"needs_owner", "running", "waiting", "done"}
+    titles = [c["title"] for col in body["columns"].values() for c in col]
+    assert "Muse visible task" in titles and "Route lane" in titles
+
+
+def test_api_never_5xxs_when_the_build_explodes(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    import terminal_mcp.activity_board as board
+
+    def boom(**_kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(board, "build_activity_payload", boom)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    api = client.get("/dashboard/api/activity")
+    assert api.status_code == 200
+    body = api.json()
+    assert body["error"] == "ACTIVITY_FAILED"
+    assert all(body["columns"][c] == [] for c in COLUMNS)
+    assert api.headers["cache-control"] == "no-store"
