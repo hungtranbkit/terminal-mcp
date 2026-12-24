@@ -141,7 +141,8 @@ older release ignores it). Muse pushes status over the same SSH, no port:
 ```
 ssh <hp> 'terminal-mcp-muse-queue lane-upsert --id pr-210 --status running \
   --title "SpecGuard round 12" --chat muse-main --stage review \
-  --next-step "chờ CI xanh rồi merge"'
+  --next-step "chờ CI xanh rồi merge" \
+  --chat-id 3f2a9c1e-5b7d-4e8f-9a01-23456789abcd'
 ssh <hp> 'terminal-mcp-muse-queue lane-upsert --id pr-210 \
   --status waiting_approval --blocker "cần anh duyệt merge"'
 ssh <hp> 'terminal-mcp-muse-queue lane-upsert --id pr-210 --status done --blocker ""'
@@ -156,6 +157,15 @@ directory as `python3 -m terminal_mcp.muse_queue_cli lane-upsert ...`.
   lane in "Cần anh chốt".
 - Upsert keeps `created_at`; every call refreshes the heartbeat. An omitted
   field keeps its stored value; `--blocker ""` / `--next-step ""` clear it.
+- `--chat-id`: which Muse chat is running the lane, so the lane card gets
+  a **"↗ Mở chat Muse"** button. A chat/thread UUID (any case; stored
+  canonical lowercase) links to `hatch://thread/<uuid>`; the literal
+  `main` (or the main chat's own UUID) links to `hatch://chat`. Anything
+  else (a URL, free text) is refused with `INVALID_ARGUMENT` and nothing is
+  written. Omitted keeps the stored value; `--chat-id ""` clears it (no
+  button). The board re-validates on read, so a hand-edited bad value just
+  shows no button. An existing `muse_lanes` table gains the `chat_id`
+  column in place on first open (old rows: no chat_id, no button).
 - **Stale after 15 minutes**: a `running` lane whose last upsert is older
   than 15 minutes is shown under "Đang chờ" with a `stale` badge, never as
   running. Muse must re-upsert (even unchanged) at least every ~10 minutes

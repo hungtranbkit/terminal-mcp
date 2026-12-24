@@ -17,6 +17,7 @@ from terminal_mcp import muse_queue
 from terminal_mcp.activity_board import (
     ACTIVITY_HTML,
     COLUMNS,
+    MAIN_CHAT_ID,
     build_activity_payload,
 )
 from terminal_mcp.muse_queue import MuseQueueError, MuseTaskStore
@@ -54,11 +55,12 @@ def _task(task_id, status, *, updated, heartbeat=None, title=None, prompt=SECRET
             "progress_latest": {"ts": _iso(updated), "note": "step note"}}
 
 
-def _lane(lane_id, status, *, heartbeat, title="lane", blocker=None, next_step=None):
+def _lane(lane_id, status, *, heartbeat, title="lane", blocker=None, next_step=None,
+          chat_id=None):
     return {"id": lane_id, "status": status, "title": title, "chat": "chat-1", "stage": "review",
             "blocker": blocker, "next_step": next_step, "detail": "lane detail",
             "heartbeat_at": _iso(heartbeat), "updated_at": _iso(heartbeat),
-            "created_at": _iso(heartbeat)}
+            "created_at": _iso(heartbeat), "chat_id": chat_id}
 
 
 def _session(name, state, *, node="dell", last_activity=None, created=None, task=None,
@@ -439,6 +441,54 @@ def test_html_shows_wait_reason_and_hidden_line():
     assert 'id="act-hidden"' in ACTIVITY_HTML
     assert "hidden_sessions" in ACTIVITY_HTML
     assert '"/dashboard/live"' in ACTIVITY_HTML
+
+
+def test_lane_card_chat_url():
+    uid = "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd"
+    lanes = [
+        _lane("thread", "running", heartbeat=NOW - 60, chat_id=uid),
+        _lane("upper", "running", heartbeat=NOW - 60, chat_id=uid.upper()),
+        _lane("main", "running", heartbeat=NOW - 60, chat_id="main"),
+        _lane("mainid", "running", heartbeat=NOW - 60, chat_id=MAIN_CHAT_ID),
+        _lane("none", "running", heartbeat=NOW - 60),
+        _lane("empty", "running", heartbeat=NOW - 60, chat_id=""),
+        # hand-edited DB junk: never becomes a link
+        _lane("url", "running", heartbeat=NOW - 60, chat_id="https://evil.example"),
+        _lane("js", "running", heartbeat=NOW - 60, chat_id="javascript:alert(1)"),
+        _lane("pre", "running", heartbeat=NOW - 60, chat_id="hatch://thread/" + uid),
+        _lane("num", "blocked", heartbeat=NOW - 60, chat_id=42),
+    ]
+    p = build_activity_payload(muse_store=FakeMuse(lanes=lanes), live_snapshot=_snapshot(),
+                               now=NOW)
+    cards = {c["ref_id"]: c for col in p["columns"].values() for c in col
+             if c["kind"] == "muse_lane"}
+    assert cards["thread"]["chat_url"] == "hatch://thread/" + uid
+    assert cards["upper"]["chat_url"] == "hatch://thread/" + uid
+    assert cards["main"]["chat_url"] == "hatch://chat"
+    assert cards["mainid"]["chat_url"] == "hatch://chat"
+    for key in ("none", "empty", "url", "js", "pre", "num"):
+        assert cards[key]["chat_url"] is None, key
+    # Low-privilege readers still get the link (it carries no prompt text).
+    low = build_activity_payload(muse_store=FakeMuse(lanes=lanes), live_snapshot=_snapshot(),
+                                 now=NOW, include_previews=False)
+    low_cards = {c["ref_id"]: c for col in low["columns"].values() for c in col
+                 if c["kind"] == "muse_lane"}
+    assert low_cards["thread"]["chat_url"] == "hatch://thread/" + uid
+
+
+def test_lane_chat_button_in_html():
+    assert "↗ Mở chat Muse" in ACTIVITY_HTML
+    assert 'u === "hatch://chat"' in ACTIVITY_HTML
+    assert 'u.indexOf("hatch://thread/") === 0' in ACTIVITY_HTML
+    assert 'c.kind === "muse_lane"' in ACTIVITY_HTML
+
+
+def test_store_lane_chat_id_reaches_board_card(store):
+    uid = "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd"
+    store.upsert_lane("l1", title="t", chat_id=uid)
+    p = build_activity_payload(muse_store=store, live_snapshot=_snapshot(), now=time.time())
+    card = p["columns"]["running"][0]
+    assert card["ref_id"] == "l1" and card["chat_url"] == "hatch://thread/" + uid
 
 
 # -- store / CLI --------------------------------------------------------------
