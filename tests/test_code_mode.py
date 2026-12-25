@@ -142,9 +142,23 @@ def test_response_cap_omits_whole_results_and_never_records_them_as_seen(svc, mo
     assert omitted and all("digest" not in op and op["id"] not in out["digests"] for op in omitted)
 
 
+def test_time_budget_skips_an_op_that_would_not_fit(svc):
+    """Review round 3: 4 ops of 3s fit 12s exactly; a 5th would end past it."""
+    compact, _, _ = svc
+    clock = {"t": 0.0}
+
+    def slow_turn(**kw):
+        clock["t"] += 3.0
+        return {"status": "OK"}
+    ops = cm.validate_ops([{"id": f"o{i}", "action": "list_nodes"} for i in range(6)])[0]
+    out = cm.run_batch(slow_turn, ops, monotonic=lambda: clock["t"], budget_seconds=12.0)
+    assert [op["status"] for op in out["ops"]] == ["OK"] * 4 + ["SKIPPED"] * 2
+    assert clock["t"] <= 12.0
+
+
 def test_time_budget_skips_remaining_ops(svc):
     compact, _, _ = svc
-    ticks = iter([0.0, 0.0, 999.0, 999.0, 999.0])
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 999.0, 999.0, 999.0, 999.0])
     out = cm.run_batch(compact.turn, cm.validate_ops([{"action": "inspect", "target": "zgh-a"},
                                                       {"action": "inspect", "target": "zgh-b"}])[0],
                        monotonic=lambda: next(ticks))
@@ -229,7 +243,7 @@ def test_benchmark_replays_the_same_check_both_ways_on_synthetic_panes():
                "tasks": {"dt_x": {"status": "RUNNING", "title": "t"}}, "active": ["s0"]}
     out = run(fixture, rounds=4)
     assert out["classic"]["calls"] == 4 * (1 + 4 + 1) and out["batched"]["calls"] == 4 * 3
-    assert out["code_mode"]["calls"] == 4
+    assert out["code_mode"]["calls"] == 4 + 1          # plus the one-time workflow_save
     assert out["code_mode"]["later_round_chars_median"] < out["batched"]["later_round_chars_median"]
     assert out["token_saving_vs_batched_pct"] < out["token_saving_vs_classic_pct"] < 100
 
@@ -249,6 +263,7 @@ def test_remote_node_targets_get_a_valid_automatic_id():
     ({"tail": "used 512 MB"}, {"tail": "used 900 MB"}),
     ({"tail": "Tests 3\nhours"}, {"tail": "Tests 4\nhours"}),
     ({"state": "IDLE"}, {"state": "WAITING_INPUT"}),
+    ({"tail": "cpu 250m retries: 2h"}, {"tail": "cpu 900m retries: 9h"}),
 ])
 def test_digest_never_masks_a_real_change(before, after):
     """Review F3."""
@@ -258,6 +273,7 @@ def test_digest_never_masks_a_real_change(before, after):
 @pytest.mark.parametrize("before,after", [
     ({"last_activity_s": 1, "checked_at": "x", "ts": 1}, {"last_activity_s": 9, "checked_at": "y", "ts": 2}),
     ({"tail": "✻ Working… (12s · esc to interrupt)"}, {"tail": "✻ Working… (1m 47s · esc to interrupt)"}),
+    ({"tail": "• Working (2h 5m • esc)"}, {"tail": "• Working (450ms • esc)"}),
 ])
 def test_digest_ignores_clocks(before, after):
     assert cm.digest(before) == cm.digest(after)

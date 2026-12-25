@@ -54,8 +54,10 @@ MAX_FILTER_TERMS = 10
 MAX_FILTER_TERM_CHARS = 100
 MAX_OP_CHARS = 16000
 MAX_BATCH_RESPONSE_CHARS = 60000
-#: No op STARTS after this; with the existing per-read bounds the whole batch
-#: stays under the ChatGPT sidecar's 30s backend timeout.
+#: Time budget for one batch. An op starts only if the time used so far plus
+#: the slowest op seen so far still fits, so a batch of normal reads ends well
+#: inside the ChatGPT sidecar's 30s backend timeout. A single slow op is bounded
+#: only by the same limits as the single call.
 BATCH_BUDGET_SECONDS = 12.0
 MAX_WORKFLOWS = 100
 MAX_WORKFLOW_CHARS = 32000
@@ -76,9 +78,9 @@ _TEXT_FIELDS = frozenset({"tail", "output", "last_output"})
 #: op shows the actual change. CPU/RAM figures are real data and do count, so
 #: list_nodes is rarely "unchanged" on a busy node.
 _VOLATILE_KEY = re.compile(r"^(?:ts|time|now|timestamp|activity|idle_since)$|_(?:at|ts|s|ms|seconds)$")
-#: Elapsed-time counters agents print, e.g. "(12s", "1m 23s", "450ms": digits
-#: glued to a lowercase unit. Sizes such as "900M" or "5 GB" are not matched.
-_DURATION = re.compile(r"\b\d+(?:\.\d+)?(?:ms|s|m|h)(?:[ \t]+\d+(?:\.\d+)?(?:ms|s|m|h))*\b")
+#: Elapsed-time counters agents print: "12s", "450ms", "1m 23s", "2h 5m".
+#: A lone "250m" (millicores) or "2h", and sizes such as "900M", still count.
+_DURATION = re.compile(r"\b(?:\d+h[ \t]+)?(?:\d+m[ \t]+)?\d+(?:\.\d+)?(?:ms|s)\b|\b\d+h[ \t]+\d+m\b")
 
 
 def _error(code: str, **extra: Any) -> dict[str, Any]:
@@ -203,24 +205,27 @@ def run_batch(turn: Callable[..., dict[str, Any]], ops: list[dict[str, Any]], *,
               budget_seconds: float = BATCH_BUDGET_SECONDS) -> dict[str, Any]:
     """Run validated ops in order through `turn`; never raises."""
     since = since if isinstance(since, dict) else {}
-    deadline = monotonic() + budget_seconds
+    started = monotonic()
+    slowest = 0.0
     results: list[dict[str, Any]] = []
     digests: dict[str, str] = {}
     used = 0
     counts = {"ok": 0, "failed": 0, "unchanged": 0, "skipped": 0}
     for op in ops:
         row: dict[str, Any] = {"id": op["id"], "action": op["action"]}
-        if monotonic() > deadline:
+        if monotonic() - started + slowest > budget_seconds:
             row.update(status="SKIPPED", error="BATCH_BUDGET_EXCEEDED")
             counts["skipped"] += 1
             results.append(row)
             continue
         kwargs = {k: op[k] for k in ("target", "targets", "task_id", "task_ids", "idempotency_key",
                                      "tail_lines", "compact", "args") if op.get(k) is not None}
+        op_started = monotonic()
         try:
             answer = turn(action=op["action"], **kwargs)
         except Exception as exc:  # noqa: BLE001 -- one op never sinks the batch
             answer = _error("OP_EXCEPTION", detail=type(exc).__name__)
+        slowest = max(slowest, monotonic() - op_started)
         answer = apply_filters(answer, op)
         # The digest is returned once, in the top-level `digests` map.
         digests[op["id"]] = current = digest(answer)

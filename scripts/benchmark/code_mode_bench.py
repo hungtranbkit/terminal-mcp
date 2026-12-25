@@ -101,6 +101,13 @@ def run(fixture: dict[str, Any], rounds: int = 10) -> dict[str, Any]:
                               "read_allowed": True, "effective_read": True, "node_id": "node-a"}
                              for n in panes]}
 
+    def _batch_status(ids: list[str]) -> dict[str, Any]:
+        # The production terminal_task_batch_status 5-field projection.
+        return {"tasks": [{"task_id": t, "state": (tasks.get(t) or {}).get("state"),
+                           "status": (tasks.get(t) or {}).get("state"),
+                           "session": (tasks.get(t) or {}).get("target"), "queue_position": None}
+                          for t in ids]}
+
     def call(**kwargs: Any) -> tuple[int, dict[str, Any]]:
         answer = tools.turn(**kwargs)
         return _size(kwargs) + _size(answer), answer
@@ -108,14 +115,13 @@ def run(fixture: dict[str, Any], rounds: int = 10) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         tools = CompactTerminalTools(_Terminal(controller), controller, run_journal=None,
                                      handlers={"list_sessions": list_sessions,
-                                               "task_batch_status": lambda ids: {
-                                                   "tasks": [dict(tasks.get(t) or {}) for t in ids]}})
+                                               "task_batch_status": _batch_status})
         tools.direct_tasks = _Tasks(tasks)
         tools.workflows = WorkflowStore(Path(tmp) / "wf.db")
         ops: list[dict[str, Any]] = [{"id": "sessions", "action": "list_sessions"}]
         ops += [{"id": f"pane{i}", "action": "inspect", "target": n} for i, n in enumerate(panes)]
         ops += [{"id": f"task{i}", "action": "task_status", "task_id": t} for i, t in enumerate(tasks)]
-        tools.turn(action="workflow_save", args={"name": "check", "ops": ops})
+        setup_chars = call(action="workflow_save", args={"name": "check", "ops": ops})[0]
         classic = {"chars": [], "calls": 0, "ms": []}
         batched = {"chars": [], "calls": 0, "ms": []}
         code = {"chars": [], "calls": 0, "ms": []}
@@ -144,8 +150,8 @@ def run(fixture: dict[str, Any], rounds: int = 10) -> dict[str, Any]:
             total, answer = call(action="workflow_run", args={"name": "check", "since": since})
             since = answer.get("digests", {})
             code["ms"].append((time.perf_counter() - started) * 1000)
-            code["chars"].append(total)
-            code["calls"] += 1
+            code["chars"].append(total + (setup_chars if r == 0 else 0))   # one-time save
+            code["calls"] += 2 if r == 0 else 1
     result: dict[str, Any] = {"rounds": rounds, "sessions": len(panes), "tasks": len(tasks),
                               "active_sessions": len(active), "token_estimate": "chars/4"}
     for label, data in (("classic", classic), ("batched", batched), ("code_mode", code)):
