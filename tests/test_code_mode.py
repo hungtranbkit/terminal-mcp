@@ -39,7 +39,8 @@ def test_batch_runs_several_reads_in_one_call(svc):
     assert out["untrusted_output"] is True and set(out["digests"]) == set(rows)
 
 
-@pytest.mark.parametrize("action", ["send", "send_wait", "start", "supervise", "create_session", "delete_session",
+@pytest.mark.parametrize("action", ["send", "send_wait", "start", "supervise", "supervise_status",
+                                    "create_session", "delete_session",
                                     "wait", "node_ssh", "enqueue_task", "batch", "workflow_run", "browser_verify"])
 def test_batch_refuses_anything_but_typed_reads_before_running_any_op(svc, action):
     compact, terminal, controller = svc
@@ -302,3 +303,48 @@ def test_list_sessions_activity_time_is_not_a_change():
     b = {"sessions": [{"name": "s", "activity": "2026-12-25T10:07:00+00:00", "attached": False}]}
     c = {"sessions": [{"name": "s", "activity": "2026-12-25T10:07:00+00:00", "attached": True}]}
     assert cm.digest(a) == cm.digest(b) != cm.digest(c)
+
+
+def test_supervised_tasks_are_read_in_a_batch_without_a_refresh(svc):
+    """Review round 4 F1: supervise_status refreshes (may dispatch); a batch
+    reads dt_ tasks through task_status, which never refreshes."""
+    compact, _, _ = svc
+    calls = []
+
+    class Tasks:
+        def get(self, task_id, refresh=True):
+            calls.append(refresh)
+            return {"status": "RUNNING", "task_id": task_id}
+    compact.direct_tasks = Tasks()
+    out = batch(compact, [{"action": "task_status", "task_id": "dt_abc"}])
+    assert out["ops"][0]["status"] == "OK" and calls == [False]
+
+
+@pytest.mark.parametrize("before,after", [
+    ({"sessions": [{"name": "job-1s"}]}, {"sessions": [{"name": "job-2s"}]}),
+    ({"branch": "fix-10s"}, {"branch": "fix-20s"}),
+    ({"tasks": {"build_s": {"state": "RUNNING"}}}, {"tasks": {"build_s": {"state": "DONE"}}}),
+])
+def test_digest_compares_names_and_nested_records_in_full(before, after):
+    """Review round 4 F3."""
+    assert cm.digest(before) != cm.digest(after)
+
+
+def test_names_and_ids_reject_a_trailing_newline(svc):
+    """Review round 4 F4."""
+    compact, _, _ = svc
+    assert compact.turn(action="workflow_save", args={"name": "check\n", "ops": [{"action": "list_nodes"}]}
+                        )["error"] == "INVALID_NAME"
+    assert cm.validate_ops([{"id": "a\n", "action": "list_nodes"}])[1]["error"] == "INVALID_OP"
+
+
+def test_workflow_store_closes_its_connections(tmp_path):
+    """Review round 4 F5."""
+    import gc
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        store = cm.WorkflowStore(tmp_path / "c.db")
+        store.save("w", cm.validate_ops([{"action": "list_nodes"}])[0])
+        store.get("w"), store.list(), store.delete("w")
+        gc.collect()

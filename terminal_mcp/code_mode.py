@@ -31,6 +31,7 @@ the one existing `terminal_turn` tool:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -38,7 +39,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -46,18 +47,22 @@ CODE_MODE_ACTIONS = ("batch", "describe", "workflow_save", "workflow_run", "work
 
 #: Read-only actions a batch may contain. Anything that sends input, creates
 #: or deletes, waits, or dispatches is refused with OP_NOT_ALLOWED.
-BATCH_READ_ACTIONS = ("inspect", "supervise_status", "list_sessions", "list_nodes", "task_status",
-                      "task_batch_status", "describe")
+#: supervise_status is deliberately absent: it refreshes (and may advance) the
+#: supervised task. task_status with a dt_ id reads the same task without
+#: refreshing it.
+BATCH_READ_ACTIONS = ("inspect", "list_sessions", "list_nodes", "task_status", "task_batch_status",
+                      "describe")
 
 MAX_OPS = 20
 MAX_FILTER_TERMS = 10
 MAX_FILTER_TERM_CHARS = 100
 MAX_OP_CHARS = 16000
 MAX_BATCH_RESPONSE_CHARS = 60000
-#: Time budget for one batch. An op starts only if the time used so far plus
-#: the slowest op seen so far still fits, so a batch of normal reads ends well
-#: inside the ChatGPT sidecar's 30s backend timeout. A single slow op is bounded
-#: only by the same limits as the single call.
+#: Soft time budget for one batch: an op starts only if the time used so far
+#: plus the slowest op seen so far still fits. This keeps a batch of normal
+#: reads well inside the ChatGPT sidecar's 30s backend timeout, but it is NOT
+#: a hard bound -- an op that turns out slow (e.g. a hung node) runs to the
+#: same limits as the single call; split such checks into separate batches.
 BATCH_BUDGET_SECONDS = 12.0
 MAX_WORKFLOWS = 100
 MAX_WORKFLOW_CHARS = 32000
@@ -71,6 +76,8 @@ _OP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 #: Pane-text fields a filter applies to (inspect rows carry `tail`).
 _TEXT_FIELDS = frozenset({"tail", "output", "last_output"})
+#: Fields whose elapsed-time counters ("12s") are ignored by the digest.
+_DURATION_FIELDS = _TEXT_FIELDS | {"reason", "next_action"}
 #: Keys that change on every read without anything having happened.
 #: Clock-like keys only: an exact name or a time-unit SUFFIX (never a prefix,
 #: so `at_risk`, `status`, `state` always count).
@@ -132,7 +139,7 @@ def validate_ops(ops: Any) -> tuple[list[dict[str, Any]] | None, dict[str, Any] 
         op_id = op.get("id")
         if op_id is None:
             op_id = f"{index}:{action}"
-        elif not isinstance(op_id, str) or not _OP_ID.match(op_id):
+        elif not isinstance(op_id, str) or not _OP_ID.fullmatch(op_id):
             return None, _error("INVALID_OP", index=index, detail="id: [A-Za-z0-9_.:-], <= 64 chars")
         if op_id in seen:
             return None, _error("INVALID_OP", index=index, detail="id: unique, [A-Za-z0-9_.:-], <= 64 chars",
@@ -185,12 +192,17 @@ def apply_filters(value: Any, op: dict[str, Any]) -> Any:
 
 
 def _stable(value: Any) -> Any:
+    """Drop clock-like SCALAR fields; blank elapsed counters in pane text only.
+    Names, branches, ids and nested records are always compared in full."""
     if isinstance(value, dict):
-        return {k: _stable(v) for k, v in sorted(value.items()) if not _VOLATILE_KEY.search(str(k))}
+        out = {}
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+            if _VOLATILE_KEY.search(str(k)) and not isinstance(v, (dict, list)):
+                continue
+            out[k] = _DURATION.sub("#", v) if k in _DURATION_FIELDS and isinstance(v, str) else _stable(v)
+        return out
     if isinstance(value, list):
         return [_stable(v) for v in value]
-    if isinstance(value, str):
-        return _DURATION.sub("#", value)
     return value
 
 
@@ -262,7 +274,8 @@ DESCRIBE: dict[str, str] = {
     "wait": "target, desired_states, timeout. One durable bounded wait; resume with resume_token.",
     "resume": "resume_token.",
     "supervise": "target, text, title, idempotency_key. Durable supervised task (dt_...).",
-    "supervise_status": "task_id | idempotency_key | target. Read-only.",
+    "supervise_status": "task_id | idempotency_key | target. Refreshes the task (may advance it); "
+                        "not batchable -- in a batch use task_status with the dt_ id.",
     "list_sessions": "no args. Read-only.",
     "list_nodes": "no args. Read-only.",
     "task_status": "task_id. Read-only.",
@@ -317,10 +330,14 @@ class WorkflowStore:
         except OSError:
             pass
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def save(self, name: str, ops: list[dict[str, Any]]) -> dict[str, Any]:
         stored = json.dumps([{k: v for k, v in op.items() if v not in (None, [], {})} for op in ops],
@@ -366,7 +383,7 @@ def workflow_turn(store: WorkflowStore | None, action: str, args: dict[str, Any]
     if action == "workflow_list":
         return {"status": "OK", "action": action, "workflows": store.list()}
     name = args.get("name")
-    if not isinstance(name, str) or not _NAME.match(name):
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
         return _error("INVALID_NAME", action=action, detail="args.name: [a-z0-9][a-z0-9_.-]{0,63}")
     if action == "workflow_save":
         ops, err = validate_ops(args.get("ops"))
