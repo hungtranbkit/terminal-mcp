@@ -231,7 +231,7 @@ def test_benchmark_replays_the_same_check_both_ways_on_synthetic_panes():
     assert out["classic"]["calls"] == 4 * (1 + 4 + 1) and out["batched"]["calls"] == 4 * 3
     assert out["code_mode"]["calls"] == 4
     assert out["code_mode"]["later_round_chars_median"] < out["batched"]["later_round_chars_median"]
-    assert 0 < out["token_saving_vs_batched_pct"] < out["token_saving_vs_classic_pct"] < 100
+    assert out["token_saving_vs_batched_pct"] < out["token_saving_vs_classic_pct"] < 100
 
 
 def test_remote_node_targets_get_a_valid_automatic_id():
@@ -271,3 +271,18 @@ def test_ops_and_stored_workflows_are_bounded(svc):
         assert batch(compact, [{"action": "inspect", **bad}])["error"] == "INVALID_OP", bad
     big = [{"id": f"o{i}", "action": "inspect", "targets": ["t" * 190] * 25} for i in range(cm.MAX_OPS)]
     assert compact.turn(action="workflow_save", args={"name": "big", "ops": big})["error"] == "WORKFLOW_TOO_LARGE"
+
+
+def test_describe_never_offers_retired_queue_actions(svc):
+    """Review round 2: same public vocabulary as INVALID_ACTION."""
+    compact, _, _ = svc
+    listing = compact.turn(action="describe")["actions"]
+    assert "enqueue_task" not in listing and "start" not in listing and "batch" in listing
+    assert compact.turn(action="describe", args={"name": "enqueue"})["error"] == "INVALID_ACTION"
+
+
+def test_list_sessions_activity_time_is_not_a_change():
+    a = {"sessions": [{"name": "s", "activity": "2026-12-25T10:00:00+00:00", "attached": False}]}
+    b = {"sessions": [{"name": "s", "activity": "2026-12-25T10:07:00+00:00", "attached": False}]}
+    c = {"sessions": [{"name": "s", "activity": "2026-12-25T10:07:00+00:00", "attached": True}]}
+    assert cm.digest(a) == cm.digest(b) != cm.digest(c)

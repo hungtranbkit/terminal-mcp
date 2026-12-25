@@ -14,8 +14,9 @@ outside a temp dir):
   client would (round 1 is a full answer; later rounds carry only the
   operations whose result changed).
 
-Response size is measured as compact JSON characters; tokens are estimated as
-chars / 4 (no tokenizer dependency; the ratio between the two modes is what
+Every call is measured as compact JSON characters of the request arguments
+(including Code Mode's ``since`` map, which the model must send back) plus the
+response; tokens are estimated as chars / 4 (no tokenizer dependency; the ratio between the two modes is what
 matters). Latency is in-process only -- the real saving is mostly the MCP
 round trips avoided, reported as `calls`.
 
@@ -41,14 +42,24 @@ from terminal_mcp.compact_tools import CompactTerminalTools
 
 
 class _Controller:
-    def __init__(self, panes: dict[str, str]) -> None:
+    """Active sessions look like production while working: RUNNING, a context
+    `resource` block that grows, and a moving list_sessions `activity`."""
+
+    def __init__(self, panes: dict[str, str], active: list[str]) -> None:
         self.panes = panes
+        self.active = set(active)
+        self.tick = 0
 
     def terminal_status(self, session: str) -> dict[str, Any]:
         if session not in self.panes:
             return {"error": "SESSION_NOT_FOUND", "session": session}
-        return {"session": session, "state": "IDLE", "reason": "", "exists": True, "node_id": "node-a",
-                "cwd": "/work/" + session, "last_activity_s": time.time() % 1000}
+        busy = session in self.active
+        used = 40000 + (1500 * self.tick if busy else 0)
+        return {"session": session, "state": "RUNNING" if busy else "IDLE", "reason": "", "exists": True,
+                "node_id": "node-a", "cwd": "/work/" + session, "last_activity_s": time.time() % 1000,
+                "resource": {"context": {"used_tokens": used, "max_tokens": 200000,
+                                         "used_pct": round(100 * used / 200000, 1), "level": "ok"},
+                             "git": {"branch": "agent/" + session[:20], "dirty": busy}}}
 
     def terminal_status_bounded(self, session: str, timeout_seconds: float) -> dict[str, Any]:
         return self.terminal_status(session)
@@ -82,12 +93,17 @@ def run(fixture: dict[str, Any], rounds: int = 10) -> dict[str, Any]:
     panes = dict(fixture["sessions"])
     tasks = fixture.get("tasks", {})
     active = list(fixture.get("active", []))
-    controller = _Controller(panes)
+    controller = _Controller(panes, active)
 
     def list_sessions(**_: Any) -> dict[str, Any]:
         return {"sessions": [{"name": n, "allowed": True, "attached": False, "windows": 1,
+                              "activity": f"2026-12-25T10:{controller.tick if n in active else 0:02d}:00+00:00",
                               "read_allowed": True, "effective_read": True, "node_id": "node-a"}
                              for n in panes]}
+
+    def call(**kwargs: Any) -> tuple[int, dict[str, Any]]:
+        answer = tools.turn(**kwargs)
+        return _size(kwargs) + _size(answer), answer
 
     with tempfile.TemporaryDirectory() as tmp:
         tools = CompactTerminalTools(_Terminal(controller), controller, run_journal=None,
@@ -105,29 +121,30 @@ def run(fixture: dict[str, Any], rounds: int = 10) -> dict[str, Any]:
         code = {"chars": [], "calls": 0, "ms": []}
         since: dict[str, str] = {}
         for r in range(rounds):
+            controller.tick = r
             for name in active:
                 panes[name] += f"\nstep {r}: build ok"
             started, total = time.perf_counter(), 0
-            total += _size(tools.turn(action="list_sessions"))
+            total += call(action="list_sessions")[0]
             for name in panes:
-                total += _size(tools.turn(action="inspect", target=name))
+                total += call(action="inspect", target=name)[0]
             for task_id in tasks:
-                total += _size(tools.turn(action="task_status", task_id=task_id))
+                total += call(action="task_status", task_id=task_id)[0]
             classic["ms"].append((time.perf_counter() - started) * 1000)
             classic["chars"].append(total)
             classic["calls"] += 1 + len(panes) + len(tasks)
             started = time.perf_counter()
-            total = _size(tools.turn(action="list_sessions"))
-            total += _size(tools.turn(action="inspect", targets=list(panes)))
-            total += _size(tools.turn(action="task_batch_status", task_ids=list(tasks))) if tasks else 0
+            total = call(action="list_sessions")[0]
+            total += call(action="inspect", targets=list(panes))[0]
+            total += call(action="task_batch_status", task_ids=list(tasks))[0] if tasks else 0
             batched["ms"].append((time.perf_counter() - started) * 1000)
             batched["chars"].append(total)
             batched["calls"] += 2 + (1 if tasks else 0)
             started = time.perf_counter()
-            answer = tools.turn(action="workflow_run", args={"name": "check", "since": since})
+            total, answer = call(action="workflow_run", args={"name": "check", "since": since})
             since = answer.get("digests", {})
             code["ms"].append((time.perf_counter() - started) * 1000)
-            code["chars"].append(_size(answer))
+            code["chars"].append(total)
             code["calls"] += 1
     result: dict[str, Any] = {"rounds": rounds, "sessions": len(panes), "tasks": len(tasks),
                               "active_sessions": len(active), "token_estimate": "chars/4"}

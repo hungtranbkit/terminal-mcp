@@ -54,8 +54,9 @@ MAX_FILTER_TERMS = 10
 MAX_FILTER_TERM_CHARS = 100
 MAX_OP_CHARS = 16000
 MAX_BATCH_RESPONSE_CHARS = 60000
-#: Below the ChatGPT sidecar's 30s backend timeout, so a batch answers in time.
-BATCH_BUDGET_SECONDS = 20.0
+#: No op STARTS after this; with the existing per-read bounds the whole batch
+#: stays under the ChatGPT sidecar's 30s backend timeout.
+BATCH_BUDGET_SECONDS = 12.0
 MAX_WORKFLOWS = 100
 MAX_WORKFLOW_CHARS = 32000
 MAX_OP_TARGETS = 25
@@ -71,7 +72,10 @@ _TEXT_FIELDS = frozenset({"tail", "output", "last_output"})
 #: Keys that change on every read without anything having happened.
 #: Clock-like keys only: an exact name or a time-unit SUFFIX (never a prefix,
 #: so `at_risk`, `status`, `state` always count).
-_VOLATILE_KEY = re.compile(r"^(?:ts|time|now|timestamp)$|_(?:at|ts|s|ms|seconds)$|^idle_since$")
+#: `activity` is list_sessions' tmux last-output time; the pane's own inspect
+#: op shows the actual change. CPU/RAM figures are real data and do count, so
+#: list_nodes is rarely "unchanged" on a busy node.
+_VOLATILE_KEY = re.compile(r"^(?:ts|time|now|timestamp|activity|idle_since)$|_(?:at|ts|s|ms|seconds)$")
 #: Elapsed-time counters agents print, e.g. "(12s", "1m 23s", "450ms": digits
 #: glued to a lowercase unit. Sizes such as "900M" or "5 GB" are not matched.
 _DURATION = re.compile(r"\b\d+(?:\.\d+)?(?:ms|s|m|h)(?:[ \t]+\d+(?:\.\d+)?(?:ms|s|m|h))*\b")

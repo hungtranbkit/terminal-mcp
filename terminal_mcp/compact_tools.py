@@ -2782,7 +2782,10 @@ class CompactTerminalTools:
         from . import code_mode
         args = args if isinstance(args, dict) else {}
         if action == "describe":
-            return code_mode.describe(args.get("name"), TURN_ACTIONS, TURN_ACTION_ALIASES)
+            # Same public vocabulary as INVALID_ACTION: never queue-first guidance.
+            public = tuple(a for a in TURN_ACTIONS if a not in QUEUE_SUBMISSION_ACTIONS)
+            aliases = {k: v for k, v in TURN_ACTION_ALIASES.items() if v not in QUEUE_SUBMISSION_ACTIONS}
+            return code_mode.describe(args.get("name"), public, aliases)
         if action == "batch":
             ops, err = code_mode.validate_ops(args.get("ops"))
             if err:
