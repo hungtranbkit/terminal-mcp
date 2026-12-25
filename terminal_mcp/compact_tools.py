@@ -1,6 +1,7 @@
 """Compact, high-level terminal operations built from existing guarded APIs."""
 from __future__ import annotations
 
+import logging
 import math
 import hashlib
 import json
@@ -389,7 +390,10 @@ TURN_ACTION_ALIASES: dict[str, str] = {
     "run": "start",
 }
 HEADLESS_ACTIONS = ("headless_start", "headless_status", "headless_checkpoint", "headless_cleanup", "headless_cancel", "headless_list")
-TURN_ACTIONS = (*TURN_PANE_ACTIONS, *TURN_HANDLER_ACTIONS, *HEADLESS_ACTIONS)
+# Code Mode (code_mode.py): typed read batches, delta, filtering, discovery and
+# durable named workflows -- all executed back through `turn` itself.
+from .code_mode import CODE_MODE_ACTIONS  # noqa: E402 -- grouped with the action tables
+TURN_ACTIONS = (*TURN_PANE_ACTIONS, *TURN_HANDLER_ACTIONS, *HEADLESS_ACTIONS, *CODE_MODE_ACTIONS)
 
 BROWSER_ARGS: dict[str, frozenset[str]] = {
     "browser_verify": frozenset({"url", "assertions", "viewport_width", "viewport_height",
@@ -515,6 +519,11 @@ class CompactTerminalTools:
         # task_labels.TaskLabeler, injected by mcp_app. Records the session's
         # "current task" label for the Live Session Monitor; None = off.
         self.task_labels: Any = None
+        # code_mode.WorkflowStore, or a factory for one injected by mcp_app
+        # (built on first workflow_* call, so a bad DB never stops startup).
+        # Both None disables workflow_* (batch/describe need no store).
+        self.workflows: Any = None
+        self.workflow_factory: Callable[[], Any] | None = None
         # spec_steward.SpecSteward, injected by mcp_app when enabled. Records
         # each delegated intent (advisory only, never refuses); None = off.
         self.spec_steward: Any = None
@@ -1374,6 +1383,9 @@ class CompactTerminalTools:
                        if canonical not in QUEUE_SUBMISSION_ACTIONS}
             return {"status": "FAILED", "error": "INVALID_ACTION",
                     "allowed": allowed, "aliases": aliases}
+
+        if normalized in CODE_MODE_ACTIONS:
+            return self._code_mode_turn(normalized, args)
 
         # Issue #118: with the legacy queue retired (production), `start`
         # persists a supervised direct task FIRST and returns its durable
@@ -2763,6 +2775,32 @@ class CompactTerminalTools:
         except Exception:  # noqa: BLE001 -- never fail a started task over its follower
             return {"following": False, "reason": "FOLLOWER_ERROR"}
         return result if isinstance(result, dict) else {"following": bool(result)}
+
+    def _code_mode_turn(self, action: str, args: dict | None) -> dict[str, Any]:
+        """batch / describe / workflow_*: every operation re-enters `turn`,
+        so this layer adds no authorization, send or redaction path."""
+        from . import code_mode
+        args = args if isinstance(args, dict) else {}
+        if action == "describe":
+            # Same public vocabulary as INVALID_ACTION: never queue-first guidance.
+            public = tuple(a for a in TURN_ACTIONS if a not in QUEUE_SUBMISSION_ACTIONS)
+            aliases = {k: v for k, v in TURN_ACTION_ALIASES.items() if v not in QUEUE_SUBMISSION_ACTIONS}
+            return code_mode.describe(args.get("name"), public, aliases)
+        if action == "batch":
+            ops, err = code_mode.validate_ops(args.get("ops"))
+            if err:
+                return {**err, "action": action}
+            since = args.get("since")
+            if since is not None and not isinstance(since, dict):
+                return {"status": "FAILED", "error": "INVALID_SINCE", "action": action,
+                        "detail": "args.since is the `digests` object of a previous answer"}
+            return code_mode.run_batch(self.turn, ops, since=since, monotonic=self.monotonic)
+        if self.workflows is None and self.workflow_factory is not None:
+            try:
+                self.workflows = self.workflow_factory()
+            except Exception:  # noqa: BLE001 -- additive feature, fail soft
+                logging.getLogger(__name__).exception("code mode workflow store unavailable")
+        return code_mode.workflow_turn(self.workflows, action, args, self.turn, monotonic=self.monotonic)
 
     def _handler_turn(self, action: str, *, target: str | None, text: str | None,
                       agent_type: str, required_tools: tuple[str, ...], working_directory: str | None,
