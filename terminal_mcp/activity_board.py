@@ -24,8 +24,17 @@ Session cards' ``latest_output`` (screen lines) is withheld the same way.
 
 Owner decisions: Muse task/lane cards carry their newest owner decision
 (muse_queue owner_decisions table) and ``decidable`` when the "Chốt làm" /
-"Chốt không làm" buttons apply. The board payload itself stays read-only;
-the click goes to POST /dashboard/api/activity/decision (dashboard.py).
+"Chốt không làm" buttons apply. Clicks go to POST
+/dashboard/api/activity/decision (dashboard.py).
+
+Auto-chốt (owner delegation 2026-12-25 11:28, default ON): building the
+payload first runs ``muse_store.sweep_auto_decisions()`` -- an eligible card
+(task waiting_approval; lane waiting_approval/blocked) gets an approve
+decision with source=auto, so it does not depend on the owner having the
+page open (the Muse CLI ``decisions-list`` sweeps too). Failed tasks and
+sessions waiting for input are never auto-decided; they carry ``auto_note``
+saying so. ``auto_decision`` in the payload is the on/off state; the toggle
+is POST /dashboard/api/activity/auto-decision.
 
 Đang chờ shows only real waiting (owner decision 2026-12-24, phần C): each
 card carries a plain-Vietnamese ``wait_reason``. Idle/offline/restricted/
@@ -589,6 +598,10 @@ def public_decision(d: dict[str, Any], include_previews: bool) -> dict[str, Any]
         "decided_at": d.get("decided_at_ts"),
         "pending": bool(d.get("pending")),
         "acked_at": d.get("acked_at_ts"),
+        "source": d.get("source") or "manual",
+        "auto": d.get("source") == "auto",
+        "withdrawn": bool(d.get("withdrawn")),
+        "withdrawn_at": d.get("withdrawn_at_ts"),
         # Owner-written note and the decider's identity: operator tier only.
         "note": d.get("note") if include_previews else None,
         "decided_by": d.get("decided_by") if include_previews else None,
@@ -614,6 +627,33 @@ def _attach_decisions(placed: list[tuple[str, dict[str, Any]]],
             include_previews and column == "needs_owner"
             and card.get("status") in _DECIDABLE[kind]
             and not (found and found.get("pending")))
+
+
+# Needs-owner cards auto-chốt never touches, and why (shown on the card).
+AUTO_NOTE_SESSION_WAITING = "Session đang chờ người nhập — auto chốt không áp dụng, cần anh nhập"
+AUTO_NOTE_FAILED = "Task lỗi — auto chốt không áp dụng, cần anh xem"
+
+
+def public_auto_state(state: dict[str, Any] | None, include_previews: bool) -> dict[str, Any]:
+    if not state:
+        return {"enabled": None, "available": False}
+    return {
+        "enabled": bool(state.get("enabled")),
+        "available": True,
+        "default": bool(state.get("default")),
+        "updated_at": state.get("updated_at_ts"),
+        "updated_by": state.get("updated_by") if include_previews else None,
+    }
+
+
+def _attach_auto_notes(placed: list[tuple[str, dict[str, Any]]]) -> None:
+    for column, card in placed:
+        if column != "needs_owner":
+            continue
+        if card.get("kind") == "session" and card.get("status") == "WAITING":
+            card["auto_note"] = AUTO_NOTE_SESSION_WAITING
+        elif card.get("kind") == "muse_task" and card.get("status") == "failed":
+            card["auto_note"] = AUTO_NOTE_FAILED
 
 
 # -- assembly -----------------------------------------------------------------
@@ -644,9 +684,21 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
     errors: list[str] = []
     placed: list[tuple[str, dict[str, Any]]] = []
 
+    auto_state: dict[str, Any] | None = None
     if muse_store is None:
         errors.append("muse_tasks: không đọc được (store unavailable)")
     else:
+        # Auto-chốt first, so the cards below already show its decisions.
+        # Failure-isolated like every source: the board still renders.
+        sweep = getattr(muse_store, "sweep_auto_decisions", None)
+        get_auto = getattr(muse_store, "get_auto_decision", None)
+        if callable(sweep) and callable(get_auto):
+            try:
+                auto_state = get_auto()
+                if auto_state.get("enabled"):
+                    sweep()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"auto_decision: không chạy được ({_err_text(exc)})")
         try:
             tasks = muse_store.list_board_tasks(now)
             placed += _muse_task_cards(list(tasks or []), now, include_previews)
@@ -690,6 +742,7 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
         except Exception as exc:  # noqa: BLE001
             errors.append(f"queue: không đọc được ({_err_text(exc)})")
 
+    _attach_auto_notes(placed)
     columns: dict[str, list[dict[str, Any]]] = {name: [] for name in COLUMNS}
     for column, card in placed:
         columns[column].append(card)
@@ -703,6 +756,7 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
         "hidden_sessions": hidden_sessions_summary(hidden),
         "source_errors": errors,
         "include_previews": include_previews,
+        "auto_decision": public_auto_state(auto_state, include_previews),
         "read_only": True,
     }
 
@@ -787,6 +841,19 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
 .act-dec-note{font-size:12px;color:#c9ced8;margin-top:2px;white-space:pre-wrap}
 .act-dec-err{font-size:12px;color:var(--bad);margin-top:4px}
 .act-why{display:inline-block;font-size:12px;font-weight:600;color:var(--warn);margin:2px 0}
+.act-auto{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;background:var(--panel);
+border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:0 0 10px;font-size:13px}
+.act-auto[hidden]{display:none}
+.act-auto-b{min-height:44px;min-width:120px;border-radius:6px;border:1px solid var(--line);
+font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff;background:#33394a}
+.act-auto-b.on{background:#1f5a3a;border-color:#2f8a5a}
+.act-auto-b:disabled{opacity:.6;cursor:default}
+.act-auto-st{font-weight:600}
+.act-auto-st.on{color:var(--ok)}
+.act-auto-st.off{color:var(--warn)}
+.act-auto-help{color:var(--muted);font-size:12px;flex:1 1 260px}
+.act-dec-done.auto{color:var(--ok)}
+.act-dec-done.wd{color:var(--muted)}
 .act-hidden{font-size:12px;color:var(--muted);padding:6px 4px 2px;border-top:1px dashed var(--line)}
 .act-hidden[hidden]{display:none}
 .act-hidden a{color:var(--accent);display:inline-block;min-height:44px;line-height:44px}
@@ -799,6 +866,7 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
     <h1>Tổng hợp hoạt động</h1>
     <span class="act-updated" id="act-updated">đang tải…</span>
   </div>
+  <div class="act-auto" id="act-auto" hidden></div>
   <div class="act-errors" id="act-errors" hidden></div>
   <div class="act-board" id="act-board">
     <section class="act-col" data-col="needs_owner"><h2>Cần anh chốt <span class="n"></span></h2><div class="act-list"></div></section>
@@ -881,8 +949,66 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
     return pad(d.getHours()) + ":" + pad(d.getMinutes());
   }
   function decisionText(d){
+    var at = d.decided_at ? " lúc " + hhmm(d.decided_at) : "";
+    if (d.auto && d.withdrawn) return "Auto chốt" + at + " đã rút lại (Auto chốt đang tắt)";
+    if (d.auto) return "Đã auto chốt" + at + " theo ủy quyền của anh";
     var what = d.decision === "approve" ? "làm" : "không làm";
-    return "Anh đã chốt: " + what + (d.decided_at ? " lúc " + hhmm(d.decided_at) : "");
+    return "Anh đã chốt: " + what + at;
+  }
+  function decisionClass(d){
+    if (d.withdrawn) return "wd";
+    if (d.auto) return "auto";
+    return d.decision === "approve" ? "ok" : "no";
+  }
+  // -- auto-chốt toggle ---------------------------------------------------
+  var AUTO_API = "/dashboard/api/activity/auto-decision";
+  var autoSending = false;
+  var autoErr = "";
+  function renderAuto(data){
+    var st = (data && data.auto_decision) || {};
+    var box = document.getElementById("act-auto");
+    box.replaceChildren();
+    if (!st.available){ box.hidden = true; return; }
+    box.hidden = false;
+    var on = !!st.enabled;
+    box.appendChild(el("b", null, "Auto chốt:"));
+    box.appendChild(el("span", "act-auto-st " + (on ? "on" : "off"), on ? "Bật" : "Tắt"));
+    var canSet = !!(data && data.include_previews);
+    if (canSet){
+      var b = el("button", "act-auto-b" + (on ? "" : " on"), on ? "Tắt auto chốt" : "Bật auto chốt");
+      b.type = "button";
+      b.disabled = autoSending;
+      b.addEventListener("click", function(){ setAuto(!on); });
+      box.appendChild(b);
+    }
+    box.appendChild(el("span", "act-auto-help", on
+      ? "Thẻ Muse chờ duyệt (task chờ duyệt, lane bị chặn/chờ duyệt) tự chốt làm theo ủy quyền của anh 25/12/2026. Task lỗi và session chờ nhập vẫn cần anh. Tắt: quyết định auto Muse chưa xử lý sẽ được rút lại, nút bấm tay hiện lại."
+      : "Đang tắt: thẻ Cần anh chốt chờ anh bấm tay. Bật lại: các thẻ đủ điều kiện được auto chốt ngay."));
+    if (autoErr) box.appendChild(el("span", "act-dec-err", autoErr));
+  }
+  function setAuto(enabled){
+    if (autoSending) return;
+    autoSending = true;
+    autoErr = "";
+    if (lastData) renderAuto(lastData);
+    fetch(AUTO_API, {
+      method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({enabled: !!enabled})
+    }).then(function(r){
+      return r.json().catch(function(){ return {}; }).then(function(j){
+        if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
+        return j;
+      });
+    }).then(function(j){
+      if (lastData && j.auto_decision) lastData.auto_decision = j.auto_decision;
+    }).catch(function(e){
+      autoErr = "Không đổi được: " + e.message;
+    }).then(function(){
+      autoSending = false;
+      if (lastData) renderAuto(lastData);
+      poll();
+    });
   }
   function renderDecision(card, c){
     var key = c.decision_kind + ":" + c.ref_id;
@@ -893,8 +1019,8 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
     var pendingLocal = decided[key] && decided[key].pending;
     var box = el("div", "act-dec");
     if (d){
-      var shown = el("div", "act-dec-done " + (d.decision === "approve" ? "ok" : "no"),
-                     decisionText(d) + (d.pending ? "" : " · Muse đã xử lý"));
+      var shown = el("div", "act-dec-done " + decisionClass(d),
+                     decisionText(d) + (d.pending || d.withdrawn ? "" : " · Muse đã xử lý"));
       box.appendChild(shown);
       if (d.note) box.appendChild(el("div", "act-dec-note", "Ghi chú: " + d.note));
     }
@@ -955,6 +1081,7 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
     card.appendChild(el("div", "act-src", where));
     card.appendChild(el("div", "act-title", c.title || "(không tiêu đề)"));
     if (c.wait_reason) card.appendChild(el("div", "act-why", c.wait_reason));
+    if (c.auto_note) card.appendChild(el("div", "act-why", c.auto_note));
     if (c.summary) card.appendChild(el("div", "act-summary", c.summary));
     var meta = el("div", "act-meta");
     meta.appendChild(document.createTextNode(c.status_label || c.status || ""));
@@ -995,6 +1122,7 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff}
   }
   function render(data){
     lastData = data;
+    renderAuto(data);
     var cols = (data && data.columns) || {};
     document.querySelectorAll(".act-col").forEach(function(sec){
       var name = sec.getAttribute("data-col");

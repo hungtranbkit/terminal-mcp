@@ -776,6 +776,7 @@ def test_decisions_table_is_additive_on_an_old_db(tmp_path):
 
 def test_payload_carries_decision_and_decidable(store, monkeypatch):
     monkeypatch.setattr(muse_queue, "_now", lambda: NOW - 60)
+    store.set_auto_decision(False)          # manual flow; auto-chốt tested below
     waiting = _waiting_task(store)
     decided_id = _waiting_task(store)
     store.upsert_lane("lane-blk", title="Lane chặn", status="blocked", blocker="chờ anh")
@@ -964,3 +965,348 @@ def test_decision_route_refused_when_mutations_disabled(tmp_path, monkeypatch):
                     json={"kind": "task", "id": task_id, "decision": "approve"})
     assert r.status_code == 403 and r.json()["error"] == "DASHBOARD_MUTATIONS_DISABLED"
     assert _decision_rows(tmp_path) == []
+
+
+# -- auto-chốt (owner delegation 2026-12-25) -------------------------------------
+
+def _failed_task(store):
+    task = store.submit("broken", title="Task lỗi")
+    store.claim_next()
+    store.set_status(task["id"], "failed", error="boom")
+    return task["id"]
+
+
+def _reask(store, task_id, note):
+    """Muse resumes the task and pauses it again on a NEW question."""
+    store.set_status(task_id, "running")
+    store.set_status(task_id, "waiting_approval", approval_note=note)
+
+
+def test_auto_sweep_approves_only_eligible_cards_with_audit_fields(store, monkeypatch):
+    monkeypatch.setattr(muse_queue, "_now", lambda: NOW)
+    waiting = _waiting_task(store)
+    failed = _failed_task(store)
+    queued = store.submit("still queued")["id"]
+    store.upsert_lane("lane-blk", title="Lane chặn", status="blocked", blocker="chờ CI đỏ")
+    store.upsert_lane("lane-wait", title="Lane chờ", status="waiting_approval")
+    store.upsert_lane("lane-run", status="running")
+    store.upsert_lane("lane-done", status="done")
+    assert store.get_auto_decision()["enabled"] is True        # default ON
+    created = store.sweep_auto_decisions()
+    assert {(d["card_kind"], d["ref_id"]) for d in created} == {
+        ("task", waiting), ("lane", "lane-blk"), ("lane", "lane-wait")}
+    for d in created:
+        assert d["decision"] == "approve" and d["pending"] is True
+        assert d["source"] == "auto" and d["auto"] is True and d["withdrawn"] is False
+        assert d["decided_by"] == muse_queue.AUTO_DECIDED_BY
+        assert "ủy quyền chủ 25/12/2026" in d["decided_by"]
+        assert d["note"] == f"Auto chốt theo ủy quyền chủ 25/12/2026 — lúc {_iso(NOW)}"
+        assert d["decided_at"] == _iso(NOW) and d["fingerprint"]
+    task_dec = next(d for d in created if d["ref_id"] == waiting)
+    assert task_dec["card_status"] == "waiting_approval"
+    assert task_dec["card_title"] == "Merge PR 300?"
+    # Never: failed task, queued task, running/done lanes.
+    refs = {d["ref_id"] for d in store.list_decisions(pending_only=False)}
+    assert not refs & {failed, queued, "lane-run", "lane-done"}
+    # Second sweep: nothing new.
+    assert store.sweep_auto_decisions() == []
+    assert len(store.list_decisions(pending_only=False)) == 3
+
+
+def test_auto_sweep_concurrent_callers_never_duplicate(tmp_path):
+    import threading
+
+    db = tmp_path / "muse_tasks.db"
+    store = MuseTaskStore(db)
+    for _ in range(3):
+        _waiting_task(store)
+    store.upsert_lane("lane-blk", status="blocked", blocker="x")
+    results, errors = [], []
+
+    def run():
+        try:
+            results.append(MuseTaskStore(db).sweep_auto_decisions())
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert sum(len(r) for r in results) == 4
+    rows = store.list_decisions(pending_only=False)
+    assert len(rows) == 4 and len({(d["card_kind"], d["ref_id"]) for d in rows}) == 4
+
+
+def test_auto_after_ack_waits_for_a_new_question(store):
+    task_id = _waiting_task(store)
+    store.upsert_lane("lane-blk", title="L", status="blocked", blocker="chờ deploy",
+                      stage="s1", next_step="n1")
+    first = {d["ref_id"]: d for d in store.sweep_auto_decisions()}
+    for d in first.values():
+        store.ack_decision(d["id"], note="đã làm")
+    # Still waiting on the SAME question: no auto-chốt again, however often.
+    assert store.sweep_auto_decisions() == []
+    # Stage / next_step / heartbeat churn is not a new question.
+    store.upsert_lane("lane-blk", status="blocked", stage="s2", next_step="n2")
+    assert store.sweep_auto_decisions() == []
+    # A real change of blocker / approval_note is: auto-chốt again.
+    store.upsert_lane("lane-blk", status="blocked", blocker="chờ duyệt rollout")
+    _reask(store, task_id, "cần anh duyệt deploy")
+    again = {d["ref_id"]: d for d in store.sweep_auto_decisions()}
+    assert set(again) == {task_id, "lane-blk"}
+    assert again[task_id]["id"] != first[task_id]["id"]
+    assert again["lane-blk"]["fingerprint"] != first["lane-blk"]["fingerprint"]
+
+
+def test_auto_never_duplicates_or_overturns_a_manual_decision(store):
+    store.set_auto_decision(False)
+    pending_manual = _waiting_task(store)
+    rejected = _waiting_task(store)
+    d1, _ = store.record_decision("task", pending_manual, "approve", decided_by="owner@x")
+    d2, _ = store.record_decision("task", rejected, "reject", decided_by="owner@x")
+    store.ack_decision(d2["id"], note="đã hủy")
+    assert d1["source"] == "manual" and d1["fingerprint"]
+    result = store.set_auto_decision(True)
+    # Pending manual: untouched. Acked manual reject, same question: NOT
+    # turned into an auto approve.
+    assert result["created"] == []
+    assert len(store.list_decisions(pending_only=False)) == 2
+
+
+def test_toggle_off_withdraws_pending_auto_and_on_redecides(store, monkeypatch):
+    monkeypatch.setattr(muse_queue, "_now", lambda: NOW - 30)
+    task_id = _waiting_task(store)
+    auto, = store.sweep_auto_decisions()
+    manual_task = _waiting_task(store)      # created after the sweep: no auto yet
+    store.set_auto_decision(False, updated_by="owner@example.com")
+    m, _ = store.record_decision("task", manual_task, "reject", decided_by="owner@x")
+    result = store.set_auto_decision(False, updated_by="owner@example.com")
+    assert result["withdrawn"] == []        # already off; manual pending kept
+    state = store.get_auto_decision()
+    assert state["enabled"] is False and state["default"] is False
+    assert state["updated_by"] == "owner@example.com"
+    gone = next(d for d in store.list_decisions(pending_only=False) if d["id"] == auto["id"])
+    assert gone["withdrawn"] is True and gone["pending"] is False
+    assert gone["acked_by"] == muse_queue.AUTO_WITHDRAWN_BY
+    assert gone["ack_note"] == muse_queue.AUTO_WITHDRAWN_NOTE
+    assert [d["id"] for d in store.list_decisions()] == [m["id"]]   # Muse sees no auto
+    assert store.sweep_auto_decisions() == []                       # off: nothing new
+    # Muse acking the rescinded one is a no-op that says so.
+    acked, newly = store.ack_decision(auto["id"], note="late")
+    assert newly is False and acked["withdrawn"] is True
+    # Board while off: manual buttons back, the withdrawn auto shown as such.
+    p = build_activity_payload(muse_store=store, live_snapshot=_snapshot(), now=NOW)
+    assert p["auto_decision"]["enabled"] is False
+    card = next(c for c in _all_cards(p) if c["ref_id"] == task_id)
+    assert card["decidable"] is True
+    assert card["decision"]["withdrawn"] is True and card["decision"]["auto"] is True
+    # On again: the withdrawn card is auto-chốt'd again, at once.
+    result = store.set_auto_decision(True, updated_by="owner@example.com")
+    assert [d["ref_id"] for d in result["created"]] == [task_id]
+    assert result["auto_decision"]["enabled"] is True
+    with pytest.raises(MuseQueueError):
+        store.set_auto_decision("off")
+
+
+def test_auto_migration_on_an_old_db_keeps_data_and_defaults_on(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE muse_tasks (id TEXT PRIMARY KEY, created_at REAL NOT NULL,"
+                 " updated_at REAL NOT NULL, source TEXT NOT NULL DEFAULT 'chatgpt', title TEXT,"
+                 " prompt TEXT NOT NULL, context TEXT, acceptance TEXT, limits TEXT,"
+                 " status TEXT NOT NULL DEFAULT 'queued', claimed_at REAL, heartbeat_at REAL,"
+                 " attempts INTEGER NOT NULL DEFAULT 0, result_md TEXT, error TEXT,"
+                 " approval_note TEXT, idempotency_key TEXT, progress_json TEXT)")
+    conn.execute("CREATE TABLE muse_lanes (id TEXT PRIMARY KEY, title TEXT, chat TEXT,"
+                 " stage TEXT, status TEXT NOT NULL, blocker TEXT, next_step TEXT, detail TEXT,"
+                 " heartbeat_at REAL NOT NULL, created_at REAL NOT NULL,"
+                 " updated_at REAL NOT NULL, chat_id TEXT)")
+    conn.execute("CREATE TABLE owner_decisions (id TEXT PRIMARY KEY, card_kind TEXT NOT NULL,"
+                 " ref_id TEXT NOT NULL, decision TEXT NOT NULL, note TEXT, card_status TEXT,"
+                 " card_title TEXT, decided_by TEXT, decided_at REAL NOT NULL, acked_at REAL,"
+                 " acked_by TEXT, ack_note TEXT)")
+    conn.execute("INSERT INTO muse_tasks (id, created_at, updated_at, title, prompt, status,"
+                 " approval_note) VALUES ('muse_old', 1, 1, 'Old', 'p', 'waiting_approval',"
+                 " 'vc384')")
+    conn.execute("INSERT INTO muse_lanes VALUES ('lane-old', 'L', NULL, NULL, 'blocked',"
+                 " 'chờ anh', NULL, NULL, 1, 1, 1, NULL)")
+    # The owner's 11:27 manual approve, already acked by Muse.
+    conn.execute("INSERT INTO owner_decisions VALUES ('dec_old', 'task', 'muse_old', 'approve',"
+                 " NULL, 'waiting_approval', 'Old', 'owner@x', 5, 6, 'muse', 'ok')")
+    conn.commit()
+    conn.close()
+    store = MuseTaskStore(db)
+    MuseTaskStore(db)                       # second open: idempotent
+    conn = sqlite3.connect(db)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(owner_decisions)")}
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    conn.close()
+    assert {"source", "fingerprint", "withdrawn_at"} <= cols
+    assert "muse_settings" in tables
+    old = store.list_decisions(pending_only=False)[0]
+    assert old["id"] == "dec_old" and old["source"] == "manual" and old["auto"] is False
+    assert old["acked_by"] == "muse" and old["decided_by"] == "owner@x"
+    assert old["fingerprint"] == muse_queue.card_fingerprint(
+        "task", "waiting_approval", "vc384", "Old")
+    state = store.get_auto_decision()
+    assert state["enabled"] is True and state["default"] is True
+    # The task the owner already approved by hand is not auto-chốt'd again;
+    # the never-decided lane is.
+    created = store.sweep_auto_decisions()
+    assert [(d["card_kind"], d["ref_id"]) for d in created] == [("lane", "lane-old")]
+    assert store.get("muse_old")["approval_note"] == "vc384"
+
+
+def test_payload_auto_state_cards_and_non_auto_needs_owner(store, monkeypatch):
+    monkeypatch.setattr(muse_queue, "_now", lambda: NOW - 60)
+    waiting = _waiting_task(store)
+    failed = _failed_task(store)
+    snap = _snapshot(_session("needs-input", "WAITING", last_activity=NOW - 30))
+    p = build_activity_payload(muse_store=store, live_snapshot=snap, now=NOW)
+    assert p["auto_decision"]["enabled"] is True and p["auto_decision"]["available"] is True
+    cards = {c["ref_id"]: c for c in p["columns"]["needs_owner"]}
+    w = cards[waiting]
+    assert w["decision"]["auto"] is True and w["decision"]["source"] == "auto"
+    assert w["decision"]["pending"] is True and w["decidable"] is False
+    assert w["decision"]["decided_at"] == NOW - 60
+    f = cards[failed]
+    assert f["decision"] is None and f["decidable"] is False
+    from terminal_mcp.activity_board import AUTO_NOTE_FAILED, AUTO_NOTE_SESSION_WAITING
+    assert f["auto_note"] == AUTO_NOTE_FAILED
+    s = cards["dell/needs-input"]
+    assert s["wait_reason"] == "Session chờ nhập"
+    assert s["auto_note"] == AUTO_NOTE_SESSION_WAITING
+    assert "decision" not in s
+    # Low role: auto state visible, who switched it withheld.
+    store.set_auto_decision(True, updated_by="owner@example.com")
+    low = build_activity_payload(muse_store=store, live_snapshot=snap, now=NOW,
+                                 include_previews=False)
+    assert low["auto_decision"]["enabled"] is True
+    assert low["auto_decision"]["updated_by"] is None
+    assert "owner@example.com" not in json.dumps(low, ensure_ascii=False)
+
+
+def test_payload_auto_sweep_failure_is_a_source_error():
+    class Broken(FakeMuse):
+        def get_auto_decision(self):
+            return {"enabled": True}
+
+        def sweep_auto_decisions(self):
+            raise RuntimeError("database is locked")
+
+    p = build_activity_payload(
+        muse_store=Broken([_task("muse_w", "waiting_approval", updated=NOW - 60)]),
+        live_snapshot=_snapshot(), now=NOW)
+    assert _ids(p, "needs_owner") == ["muse_w"]
+    assert p["auto_decision"]["enabled"] is True
+    assert any(e.startswith("auto_decision: không chạy được") for e in p["source_errors"])
+
+
+def test_html_has_auto_toggle_and_auto_text_without_innerhtml():
+    for label in ("Auto chốt:", "Tắt auto chốt", "Bật auto chốt", "Đã auto chốt",
+                  "theo ủy quyền của anh", "/dashboard/api/activity/auto-decision",
+                  'id="act-auto"', "c.auto_note"):
+        assert label in ACTIVITY_HTML, label
+    assert "innerHTML" not in ACTIVITY_HTML
+
+
+def test_cli_decisions_list_sweeps_and_auto_decision_command(tmp_path, capsys):
+    db = str(tmp_path / "cli.db")
+    store = MuseTaskStore(db)
+    task_id = _waiting_task(store)
+    assert cli_main(["--db", db, "decisions-list", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["auto_decision"]["enabled"] is True
+    assert len(out["auto_created"]) == 1
+    dec, = out["decisions"]
+    assert dec["id"] == out["auto_created"][0] and dec["ref_id"] == task_id
+    assert dec["source"] == "auto" and dec["auto"] is True
+    assert cli_main(["--db", db, "decisions-list"]) == 0           # repeat: no duplicate
+    again = json.loads(capsys.readouterr().out)
+    assert again["auto_created"] == [] and [d["id"] for d in again["decisions"]] == [dec["id"]]
+    assert cli_main(["--db", db, "auto-decision"]) == 0
+    assert json.loads(capsys.readouterr().out)["auto_decision"]["enabled"] is True
+    assert cli_main(["--db", db, "auto-decision", "--set", "off", "--by", "muse-test"]) == 0
+    off = json.loads(capsys.readouterr().out)
+    assert off["auto_decision"]["enabled"] is False and off["withdrawn"] == [dec["id"]]
+    assert off["auto_decision"]["updated_by"] == "muse-test"
+    assert cli_main(["--db", db, "decisions-list"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["decisions"] == [] and listed["auto_created"] == []
+    assert cli_main(["--db", db, "decisions-ack", "--id", dec["id"]]) == 0
+    ack = json.loads(capsys.readouterr().out)
+    assert ack["already_acked"] is True and ack["withdrawn"] is True
+    assert cli_main(["--db", db, "auto-decision", "--set", "on"]) == 0
+    on = json.loads(capsys.readouterr().out)
+    assert on["auto_decision"]["enabled"] is True and len(on["created"]) == 1
+    assert on["created"][0] != dec["id"]
+
+
+AUTO_URL = "/dashboard/api/activity/auto-decision"
+
+
+def test_auto_route_toggles_and_board_follows(tmp_path, monkeypatch):
+    store = MuseTaskStore(tmp_path / "muse_tasks.db")
+    task_id = _waiting_task(store)
+    server = _server(tmp_path, monkeypatch)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    board = client.get("/dashboard/api/activity").json()          # GET sweeps
+    assert board["auto_decision"]["enabled"] is True
+    card = next(c for c in board["columns"]["needs_owner"] if c["ref_id"] == task_id)
+    assert card["decision"]["auto"] is True and card["decidable"] is False
+    auto_id = card["decision"]["id"]
+    r = client.post(AUTO_URL, headers=ORIGIN, json={"enabled": False})
+    assert r.status_code == 200, r.text
+    assert r.headers["cache-control"] == "no-store"
+    assert r.json()["auto_decision"]["enabled"] is False
+    assert r.json()["withdrawn"] == [auto_id]
+    board = client.get("/dashboard/api/activity").json()
+    card = next(c for c in board["columns"]["needs_owner"] if c["ref_id"] == task_id)
+    assert board["auto_decision"]["enabled"] is False
+    assert card["decidable"] is True and card["decision"]["withdrawn"] is True
+    r = client.post(AUTO_URL, headers=ORIGIN, json={"enabled": True})
+    assert r.status_code == 200 and len(r.json()["created"]) == 1
+    for bad in ({}, {"enabled": "off"}, {"enabled": 1}, {"enabled": None}):
+        r = client.post(AUTO_URL, headers=ORIGIN, json=bad)
+        assert r.status_code == 400 and r.json()["error"] == "INVALID_REQUEST", bad
+
+
+def test_auto_route_blocks_without_auth_origin_or_role(tmp_path, monkeypatch):
+    import terminal_mcp.dashboard as dashboard_mod
+    from terminal_mcp.cf_access import AccessIdentity
+
+    MuseTaskStore(tmp_path / "muse_tasks.db")
+    server = _server(tmp_path, monkeypatch, access=True)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    body = {"enabled": False}
+    r = client.post(AUTO_URL, headers=ORIGIN, json=body)
+    assert r.status_code == 403 and r.json()["error"] == "CLOUDFLARE_ACCESS_VERIFICATION_FAILED"
+    r = client.post(AUTO_URL, headers={"Origin": "https://evil.example"}, json=body)
+    assert r.status_code == 403 and r.json()["error"] == "ORIGIN_NOT_ALLOWED"
+    r = client.post(AUTO_URL, json=body)
+    assert r.status_code == 403 and r.json()["error"] == "ORIGIN_NOT_ALLOWED"
+    who = AccessIdentity(email="owner@example.com", subject="s", raw_claims={})
+    monkeypatch.setattr(dashboard_mod, "verify_access_assertion", lambda *a, **k: who)
+    monkeypatch.setattr(dashboard_mod, "role_for_identity", lambda *a, **k: "anonymous")
+    r = client.post(AUTO_URL, headers={**ORIGIN, "Cf-Access-Jwt-Assertion": "x"}, json=body)
+    assert r.status_code == 403 and r.json()["error"] == "OPERATOR_REQUIRED"
+    assert MuseTaskStore(tmp_path / "muse_tasks.db").get_auto_decision()["enabled"] is True
+    monkeypatch.setattr(dashboard_mod, "role_for_identity", lambda *a, **k: "operator")
+    r = client.post(AUTO_URL, headers={**ORIGIN, "Cf-Access-Jwt-Assertion": "x"},
+                    json={**body, "updated_by": "spoof@example.com"})
+    assert r.status_code == 200
+    state = MuseTaskStore(tmp_path / "muse_tasks.db").get_auto_decision()
+    assert state["enabled"] is False and state["updated_by"] == "owner@example.com"
+
+
+def test_auto_route_refused_when_mutations_disabled(tmp_path, monkeypatch):
+    MuseTaskStore(tmp_path / "muse_tasks.db")
+    server = _server(tmp_path, monkeypatch, mutations=False)
+    client = TestClient(server.streamable_http_app(), base_url="https://testserver")
+    r = client.post(AUTO_URL, headers=ORIGIN, json={"enabled": False})
+    assert r.status_code == 403 and r.json()["error"] == "DASHBOARD_MUTATIONS_DISABLED"
+    assert MuseTaskStore(tmp_path / "muse_tasks.db").get_auto_decision()["enabled"] is True

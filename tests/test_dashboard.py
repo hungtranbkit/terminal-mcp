@@ -1749,6 +1749,8 @@ def test_dashboard_mobile_batch_no_unexpected_route_changes(read_config):
         "/dashboard/activity": {"GET", "HEAD"},
         "/dashboard/api/activity": {"GET", "HEAD"},
         "/dashboard/api/activity/decision": {"POST"},
+        # "Auto chốt" Bật/Tắt switch: same guard stack as the decision POST.
+        "/dashboard/api/activity/auto-decision": {"POST"},
         # Fleet-aware lifecycle preview and explicitly confirmed safe cleanup.
         "/dashboard/api/session-cleanup-preview": {"GET", "HEAD"},
         "/dashboard/api/session-cleanup-safe": {"POST"},

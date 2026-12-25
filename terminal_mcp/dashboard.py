@@ -15371,8 +15371,11 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
 
     @server.custom_route("/dashboard/api/activity", methods=["GET"], include_in_schema=False)
     async def dashboard_activity(request: Request) -> JSONResponse:
-        """Read-only board payload. _read_guard only; prompt previews only
-        for operator/owner, exactly like /dashboard/api/live-sessions."""
+        """Board payload. _read_guard only; prompt previews only for
+        operator/owner, exactly like /dashboard/api/live-sessions. Its one
+        write is the idempotent auto-chốt sweep (owner delegation
+        2026-12-25, switchable via /dashboard/api/activity/auto-decision);
+        it never depends on who is reading."""
         blocked, identity = _read_guard(request)
         if blocked is not None:
             return blocked
@@ -15446,6 +15449,45 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         from .activity_board import public_decision
         return JSONResponse({"created": created, "kind": kind, "id": ref_id,
                              "decision": public_decision(recorded, True)},
+                            headers=no_store)
+
+    @server.custom_route("/dashboard/api/activity/auto-decision", methods=["POST"],
+                         include_in_schema=False)
+    async def dashboard_activity_auto_decision(request: Request) -> JSONResponse:
+        """"Auto chốt" Bật/Tắt switch on /dashboard/activity (owner
+        delegation 2026-12-25). Same guard stack, role check and audit as
+        the decision POST above. Body: {"enabled": true|false}. OFF
+        withdraws pending auto decisions (history kept); ON sweeps now."""
+        no_store = {"Cache-Control": "no-store"}
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        if _role(identity) not in ("operator", "owner"):
+            return JSONResponse({"error": "OPERATOR_REQUIRED"}, status_code=403, headers=no_store)
+        body = await _json_body(request)
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return JSONResponse({"error": "INVALID_REQUEST", "detail": "enabled=true|false"},
+                                status_code=400, headers=no_store)
+        actor = (identity.email if identity else None) or "dashboard:unverified"
+        try:
+            store = _activity_muse_store()
+            result = await anyio.to_thread.run_sync(
+                lambda: store.set_auto_decision(enabled, updated_by=actor))
+        except Exception as exc:  # noqa: BLE001 -- the store is a separate file; say so
+            return JSONResponse({"error": "MUSE_QUEUE_UNAVAILABLE",
+                                 "detail": type(exc).__name__}, status_code=503, headers=no_store)
+        withdrawn = [d["id"] for d in result["withdrawn"]]
+        created = [d["id"] for d in result["created"]]
+        terminal.audit.record(
+            action="activity_auto_decision", session=None,
+            result=("ON" if enabled else "OFF"), actor=actor,
+            reason=(f"auto_decision={'on' if enabled else 'off'};"
+                    f" withdrawn={len(withdrawn)}; auto_created={len(created)}"),
+            source_transport="dashboard", policy_source="owner_decision")
+        from .activity_board import public_auto_state
+        return JSONResponse({"auto_decision": public_auto_state(result["auto_decision"], True),
+                             "withdrawn": withdrawn, "created": created},
                             headers=no_store)
 
     @server.custom_route("/dashboard/api/session-cleanup-preview", methods=["GET"], include_in_schema=False)
