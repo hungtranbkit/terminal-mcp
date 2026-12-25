@@ -34,7 +34,7 @@ def test_batch_runs_several_reads_in_one_call(svc):
                           {"id": "missing", "action": "inspect", "target": "gone"}])
     assert out["status"] == "OK" and out["counts"] == {"ok": 3, "failed": 0, "unchanged": 0, "skipped": 0}
     rows = {op["id"]: op for op in out["ops"]}
-    assert rows["0:inspect:zgh-a"]["result"]["result"]["targets"][0]["state"] == "RUNNING"
+    assert rows["0:inspect"]["result"]["result"]["targets"][0]["state"] == "RUNNING"
     assert rows["missing"]["result"]["result"]["targets"][0]["error"] == "SESSION_NOT_FOUND"
     assert out["untrusted_output"] is True and set(out["digests"]) == set(rows)
 
@@ -127,7 +127,8 @@ def test_include_exclude_are_plain_substrings_and_report_what_was_dropped(svc):
 def test_filter_and_cap_bounds(svc):
     compact, _, _ = svc
     out = batch(compact, [{"action": "inspect", "target": "zgh-a", "max_chars": 5}])
-    assert "[truncated to 5 chars]" in out["ops"][0]["result"]["result"]["targets"][0]["tail"]
+    tail = out["ops"][0]["result"]["result"]["targets"][0]["tail"]
+    assert tail == "[kept the last 5 chars]\nout 3"                       # newest text is kept
     for bad in ({"include": ["x"] * (cm.MAX_FILTER_TERMS + 1)}, {"exclude": ["x" * 101]}, {"include": [""]},
                 {"max_chars": 0}, {"max_chars": cm.MAX_OP_CHARS + 1}, {"max_chars": True}):
         assert batch(compact, [{"action": "inspect", "target": "zgh-a", **bad}])["error"] == "INVALID_FILTER"
@@ -165,32 +166,37 @@ def test_describe_lists_actions_and_explains_one_on_demand(svc):
 
 # --- durable workflows ------------------------------------------------------------
 
-def test_workflow_is_durable_and_returns_only_changes_since_its_last_run(svc, tmp_path):
+def test_workflow_is_durable_and_runs_like_a_batch_with_client_held_digests(svc, tmp_path):
     compact, _, controller = svc
     ops = [{"id": "a", "action": "inspect", "target": "zgh-a", "exclude": ["esc to interrupt"]},
            {"id": "b", "action": "inspect", "target": "zgh-b"}]
     assert compact.turn(action="workflow_save", args={"name": "zgh-check", "ops": ops})["status"] == "OK"
     first = compact.turn(action="workflow_run", args={"name": "zgh-check"})
-    assert first["counts"]["ok"] == 2 and first["delta_from_last_run"] is False
+    assert first["counts"]["ok"] == 2
     compact.workflows = cm.WorkflowStore(tmp_path / "wf.db")                 # restart: reopen the store
     controller.tails["zgh-b"] = "› ready\nmore"
-    second = compact.turn(action="workflow_run", args={"name": "zgh-check"})
-    assert second["delta_from_last_run"] is True
+    second = compact.turn(action="workflow_run", args={"name": "zgh-check", "since": first["digests"]})
     assert {op["id"]: op.get("unchanged", False) for op in second["ops"]} == {"a": True, "b": False}
-    other = compact.turn(action="workflow_run", args={"name": "zgh-check", "cursor": "muse"})
-    assert other["counts"]["unchanged"] == 0                                # each cursor is independent
-    full = compact.turn(action="workflow_run", args={"name": "zgh-check", "full": True})
-    assert full["counts"]["unchanged"] == 0
     assert [w["name"] for w in compact.turn(action="workflow_list")["workflows"]] == ["zgh-check"]
 
 
-def test_changing_a_workflow_resets_its_cursors_and_delete_removes_it(svc):
+def test_a_lost_workflow_answer_never_hides_a_change(svc):
+    """Review F1: the server keeps no 'seen' state; only the client's since counts."""
+    compact, _, controller = svc
+    compact.turn(action="workflow_save", args={"name": "w", "ops": [{"id": "s", "action": "inspect",
+                                                                     "target": "zgh-b"}]})
+    seen = compact.turn(action="workflow_run", args={"name": "w"})["digests"]
+    controller.statuses["zgh-b"]["state"] = "WAITING_INPUT"
+    compact.turn(action="workflow_run", args={"name": "w", "since": seen})   # this answer is lost
+    third = compact.turn(action="workflow_run", args={"name": "w", "since": seen})
+    assert "unchanged" not in third["ops"][0] and "WAITING_INPUT" in json.dumps(third["ops"][0]["result"])
+
+
+def test_replacing_and_deleting_a_workflow(svc):
     compact, _, _ = svc
     compact.turn(action="workflow_save", args={"name": "w", "ops": [{"id": "a", "action": "list_sessions"}]})
-    compact.turn(action="workflow_run", args={"name": "w"})
     again = compact.turn(action="workflow_save", args={"name": "w", "ops": [{"id": "a", "action": "list_nodes"}]})
     assert again["replaced"] is True
-    assert compact.turn(action="workflow_run", args={"name": "w"})["delta_from_last_run"] is False
     assert compact.turn(action="workflow_delete", args={"name": "w"})["deleted"] is True
     assert compact.turn(action="workflow_run", args={"name": "w"})["error"] == "WORKFLOW_NOT_FOUND"
     assert compact.turn(action="workflow_delete", args={"name": "w"})["error"] == "WORKFLOW_NOT_FOUND"
@@ -201,8 +207,7 @@ def test_workflows_validate_names_ops_and_refuse_mutations(svc):
     assert compact.turn(action="workflow_save", args={"name": "Bad Name", "ops": []})["error"] == "INVALID_NAME"
     assert compact.turn(action="workflow_save", args={"name": "w", "ops": [{"action": "send", "target": "x"}]}
                         )["error"] == "OP_NOT_ALLOWED"
-    assert compact.turn(action="workflow_run", args={"name": "w", "cursor": "../x"})["error"] in (
-        "INVALID_NAME", "WORKFLOW_NOT_FOUND")
+    assert compact.turn(action="workflow_run", args={"name": "../x"})["error"] == "INVALID_NAME"
 
 
 def test_workflows_fail_soft_without_a_store(svc):
@@ -223,6 +228,46 @@ def test_benchmark_replays_the_same_check_both_ways_on_synthetic_panes():
     fixture = {"sessions": {f"s{i}": "\n".join(f"line {j}" for j in range(30)) for i in range(4)},
                "tasks": {"dt_x": {"status": "RUNNING", "title": "t"}}, "active": ["s0"]}
     out = run(fixture, rounds=4)
-    assert out["classic"]["calls"] == 4 * (1 + 4 + 1) and out["code_mode"]["calls"] == 4
-    assert out["code_mode"]["later_round_chars_median"] < out["classic"]["later_round_chars_median"]
-    assert 0 < out["token_saving_pct"] < 100
+    assert out["classic"]["calls"] == 4 * (1 + 4 + 1) and out["batched"]["calls"] == 4 * 3
+    assert out["code_mode"]["calls"] == 4
+    assert out["code_mode"]["later_round_chars_median"] < out["batched"]["later_round_chars_median"]
+    assert 0 < out["token_saving_vs_batched_pct"] < out["token_saving_vs_classic_pct"] < 100
+
+
+def test_remote_node_targets_get_a_valid_automatic_id():
+    """Review F2: node/session targets and long names must not break the auto id."""
+    ops, err = cm.validate_ops([{"action": "inspect", "target": "hp/zgh-a"},
+                                {"action": "inspect", "target": "x" * 70 + "1"},
+                                {"action": "inspect", "target": "x" * 70 + "2"}])
+    assert err is None and [op["id"] for op in ops] == ["0:inspect", "1:inspect", "2:inspect"]
+    assert cm.validate_ops([{"id": "a/b", "action": "list_nodes"}])[1]["error"] == "INVALID_OP"
+
+
+@pytest.mark.parametrize("before,after", [
+    ({"status": "RUNNING", "at_risk": False}, {"status": "RUNNING", "at_risk": True}),
+    ({"tail": "Avail 900M"}, {"tail": "Avail 5M"}),
+    ({"tail": "used 512 MB"}, {"tail": "used 900 MB"}),
+    ({"tail": "Tests 3\nhours"}, {"tail": "Tests 4\nhours"}),
+    ({"state": "IDLE"}, {"state": "WAITING_INPUT"}),
+])
+def test_digest_never_masks_a_real_change(before, after):
+    """Review F3."""
+    assert cm.digest(before) != cm.digest(after)
+
+
+@pytest.mark.parametrize("before,after", [
+    ({"last_activity_s": 1, "checked_at": "x", "ts": 1}, {"last_activity_s": 9, "checked_at": "y", "ts": 2}),
+    ({"tail": "✻ Working… (12s · esc to interrupt)"}, {"tail": "✻ Working… (1m 47s · esc to interrupt)"}),
+])
+def test_digest_ignores_clocks(before, after):
+    assert cm.digest(before) == cm.digest(after)
+
+
+def test_ops_and_stored_workflows_are_bounded(svc):
+    compact, _, _ = svc
+    for bad in ({"targets": ["s"] * (cm.MAX_OP_TARGETS + 1)}, {"target": "x" * (cm.MAX_OP_STRING_CHARS + 1)},
+                {"task_ids": ["t"] * (cm.MAX_OP_TASK_IDS + 1)}, {"args": {"k": "v" * cm.MAX_OP_ARGS_CHARS}},
+                {"task_id": 5}):
+        assert batch(compact, [{"action": "inspect", **bad}])["error"] == "INVALID_OP", bad
+    big = [{"id": f"o{i}", "action": "inspect", "targets": ["t" * 190] * 25} for i in range(cm.MAX_OPS)]
+    assert compact.turn(action="workflow_save", args={"name": "big", "ops": big})["error"] == "WORKFLOW_TOO_LARGE"

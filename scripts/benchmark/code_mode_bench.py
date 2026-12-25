@@ -5,9 +5,13 @@ Replays the same "check the agents" workload in-process through the real
 outside a temp dir):
 
 * classic -- one MCP call per item every round: list_sessions, inspect per
-  session, task_status per task (how clients check today);
+  session, task_status per task (what the production call mix shows clients
+  mostly do);
+* batched -- the best existing calls: list_sessions, ONE inspect with
+  targets=[...], ONE task_batch_status (3 calls a round, full answers);
 * code    -- one ``workflow_run`` per round of a saved workflow holding the
-  same operations (round 1 is a full answer; later rounds return only the
+  same operations, passing the previous answer's digests as ``since`` like a
+  client would (round 1 is a full answer; later rounds carry only the
   operations whose result changed).
 
 Response size is measured as compact JSON characters; tokens are estimated as
@@ -20,7 +24,7 @@ Fixture (JSON, kept OUTSIDE the repo when it holds real pane text):
    "tasks": {"<dt_id>": {<task record>}, ...},
    "active": ["<name>", ...]}      # sessions that print one new line per round
 
-Usage: python -m scripts.benchmark.code_mode_bench FIXTURE [--rounds N] [--filter-term T ...]
+Usage: python -m scripts.benchmark.code_mode_bench FIXTURE [--rounds N]
 """
 from __future__ import annotations
 
@@ -74,7 +78,7 @@ def _size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str))
 
 
-def run(fixture: dict[str, Any], rounds: int = 10, filter_terms: list[str] | None = None) -> dict[str, Any]:
+def run(fixture: dict[str, Any], rounds: int = 10) -> dict[str, Any]:
     panes = dict(fixture["sessions"])
     tasks = fixture.get("tasks", {})
     active = list(fixture.get("active", []))
@@ -87,16 +91,19 @@ def run(fixture: dict[str, Any], rounds: int = 10, filter_terms: list[str] | Non
 
     with tempfile.TemporaryDirectory() as tmp:
         tools = CompactTerminalTools(_Terminal(controller), controller, run_journal=None,
-                                     handlers={"list_sessions": list_sessions})
+                                     handlers={"list_sessions": list_sessions,
+                                               "task_batch_status": lambda ids: {
+                                                   "tasks": [dict(tasks.get(t) or {}) for t in ids]}})
         tools.direct_tasks = _Tasks(tasks)
         tools.workflows = WorkflowStore(Path(tmp) / "wf.db")
         ops: list[dict[str, Any]] = [{"id": "sessions", "action": "list_sessions"}]
-        ops += [{"id": f"pane{i}", "action": "inspect", "target": n,
-                 **({"exclude": filter_terms} if filter_terms else {})} for i, n in enumerate(panes)]
+        ops += [{"id": f"pane{i}", "action": "inspect", "target": n} for i, n in enumerate(panes)]
         ops += [{"id": f"task{i}", "action": "task_status", "task_id": t} for i, t in enumerate(tasks)]
         tools.turn(action="workflow_save", args={"name": "check", "ops": ops})
         classic = {"chars": [], "calls": 0, "ms": []}
+        batched = {"chars": [], "calls": 0, "ms": []}
         code = {"chars": [], "calls": 0, "ms": []}
+        since: dict[str, str] = {}
         for r in range(rounds):
             for name in active:
                 panes[name] += f"\nstep {r}: build ok"
@@ -110,21 +117,30 @@ def run(fixture: dict[str, Any], rounds: int = 10, filter_terms: list[str] | Non
             classic["chars"].append(total)
             classic["calls"] += 1 + len(panes) + len(tasks)
             started = time.perf_counter()
-            answer = tools.turn(action="workflow_run", args={"name": "check"})
+            total = _size(tools.turn(action="list_sessions"))
+            total += _size(tools.turn(action="inspect", targets=list(panes)))
+            total += _size(tools.turn(action="task_batch_status", task_ids=list(tasks))) if tasks else 0
+            batched["ms"].append((time.perf_counter() - started) * 1000)
+            batched["chars"].append(total)
+            batched["calls"] += 2 + (1 if tasks else 0)
+            started = time.perf_counter()
+            answer = tools.turn(action="workflow_run", args={"name": "check", "since": since})
+            since = answer.get("digests", {})
             code["ms"].append((time.perf_counter() - started) * 1000)
             code["chars"].append(_size(answer))
             code["calls"] += 1
     result: dict[str, Any] = {"rounds": rounds, "sessions": len(panes), "tasks": len(tasks),
                               "active_sessions": len(active), "token_estimate": "chars/4"}
-    for label, data in (("classic", classic), ("code_mode", code)):
+    for label, data in (("classic", classic), ("batched", batched), ("code_mode", code)):
         result[label] = {"calls": data["calls"], "chars": sum(data["chars"]),
                          "tokens_est": sum(data["chars"]) // 4,
                          "first_round_chars": data["chars"][0],
                          "later_round_chars_median": statistics.median(data["chars"][1:] or data["chars"]),
                          "in_process_ms_median": round(statistics.median(data["ms"]), 3)}
-    saved = 1 - result["code_mode"]["chars"] / max(1, result["classic"]["chars"])
-    result["token_saving_pct"] = round(100 * saved, 1)
-    result["calls_saving_pct"] = round(100 * (1 - code["calls"] / max(1, classic["calls"])), 1)
+    for base, data in (("classic", classic), ("batched", batched)):
+        saved = 1 - result["code_mode"]["chars"] / max(1, result[base]["chars"])
+        result[f"token_saving_vs_{base}_pct"] = round(100 * saved, 1)
+        result[f"calls_saving_vs_{base}_pct"] = round(100 * (1 - code["calls"] / max(1, data["calls"])), 1)
     return result
 
 
@@ -132,9 +148,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("fixture")
     parser.add_argument("--rounds", type=int, default=10)
-    parser.add_argument("--filter-term", action="append", default=None)
     ns = parser.parse_args()
-    print(json.dumps(run(json.loads(Path(ns.fixture).read_text()), ns.rounds, ns.filter_term), indent=2))
+    print(json.dumps(run(json.loads(Path(ns.fixture).read_text()), ns.rounds), indent=2))
 
 
 if __name__ == "__main__":

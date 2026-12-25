@@ -9,21 +9,24 @@ the one existing `terminal_turn` tool:
   actions are allowlisted (BATCH_READ_ACTIONS). Every operation is executed by
   calling ``CompactTerminalTools.turn`` itself, so authorization, read grants,
   node routing, redaction, untrusted-output marking and every turn-level guard
-  apply exactly as for a single call. Nothing here sends input, takes a lease
-  or changes a session. No code is evaluated: operations are data.
-* delta         -- every operation result carries a ``digest``. Passing the
-  previous digests back (``since``) turns an unchanged result into
-  ``{"unchanged": true}``. The digest ignores clock-like fields only.
+  apply exactly as for a single call, and each op does exactly what the same
+  single call does -- no more. No code is evaluated: operations are data.
+* delta         -- the answer carries one ``digest`` per operation. Passing
+  those digests back (``since``) turns an unchanged result into
+  ``{"unchanged": true}``. The digest ignores clock-like keys and the short
+  elapsed-time counters agents print (``12s``); anything else is a change.
+  The delta base is always what the CLIENT sends: the server never marks a
+  result as seen, so a lost response can never hide a change.
 * filtering     -- per operation ``include`` / ``exclude`` keep or drop pane
   lines by plain, case-insensitive substrings (no regex: bounded CPU) and
-  ``max_chars`` caps each pane text further. Filtering only removes text from
+  ``max_chars`` keeps only the newest characters of each pane text. Filtering only removes text from
   output that was already redacted downstream.
 * ``describe``  -- lazy discovery: the action list, or one action's arguments,
   on demand instead of in every prompt.
 * ``workflow_save`` / ``workflow_run`` / ``workflow_list`` /
-  ``workflow_delete`` -- a named batch stored durably (SQLite), run by name.
-  The store keeps the last digests per cursor, so a repeated check returns
-  only what changed since the previous run, across reconnects and restarts.
+  ``workflow_delete`` -- a named batch stored durably (SQLite, bounded), run
+  by name from any client and across restarts; ``workflow_run`` takes the same
+  ``since`` as ``batch``.
 """
 
 from __future__ import annotations
@@ -51,9 +54,14 @@ MAX_FILTER_TERMS = 10
 MAX_FILTER_TERM_CHARS = 100
 MAX_OP_CHARS = 16000
 MAX_BATCH_RESPONSE_CHARS = 60000
-BATCH_BUDGET_SECONDS = 60.0
+#: Below the ChatGPT sidecar's 30s backend timeout, so a batch answers in time.
+BATCH_BUDGET_SECONDS = 20.0
 MAX_WORKFLOWS = 100
-MAX_CURSORS_PER_WORKFLOW = 20
+MAX_WORKFLOW_CHARS = 32000
+MAX_OP_TARGETS = 25
+MAX_OP_TASK_IDS = 100
+MAX_OP_STRING_CHARS = 200
+MAX_OP_ARGS_CHARS = 2000
 _OP_KEYS = frozenset({"id", "action", "target", "targets", "task_id", "task_ids", "idempotency_key",
                       "tail_lines", "compact", "include", "exclude", "max_chars", "args"})
 _OP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
@@ -61,10 +69,12 @@ _NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 #: Pane-text fields a filter applies to (inspect rows carry `tail`).
 _TEXT_FIELDS = frozenset({"tail", "output", "last_output"})
 #: Keys that change on every read without anything having happened.
-_VOLATILE_KEY = re.compile(r"(?:^|_)(?:at|age|ago|ts|time|elapsed|latency|duration|seconds|activity_s|"
-                           r"checked|generated|now)(?:_|$)|last_activity", re.IGNORECASE)
-_DURATION = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|m|min|mins|minutes|h|hrs|hours)\b",
-                       re.IGNORECASE)
+#: Clock-like keys only: an exact name or a time-unit SUFFIX (never a prefix,
+#: so `at_risk`, `status`, `state` always count).
+_VOLATILE_KEY = re.compile(r"^(?:ts|time|now|timestamp)$|_(?:at|ts|s|ms|seconds)$|^idle_since$")
+#: Elapsed-time counters agents print, e.g. "(12s", "1m 23s", "450ms": digits
+#: glued to a lowercase unit. Sizes such as "900M" or "5 GB" are not matched.
+_DURATION = re.compile(r"\b\d+(?:\.\d+)?(?:ms|s|m|h)(?:[ \t]+\d+(?:\.\d+)?(?:ms|s|m|h))*\b")
 
 
 def _error(code: str, **extra: Any) -> dict[str, Any]:
@@ -111,14 +121,35 @@ def validate_ops(ops: Any) -> tuple[list[dict[str, Any]] | None, dict[str, Any] 
             return None, _error("INVALID_FILTER", index=index, detail=f"max_chars: 1..{MAX_OP_CHARS}")
         if op.get("args") is not None and not isinstance(op.get("args"), dict):
             return None, _error("INVALID_OP", index=index, detail="args must be an object")
-        target = op.get("target")
-        op_id = str(op.get("id") or f"{index}:{action}" + (f":{target}" if isinstance(target, str) else ""))[:64]
-        if not _OP_ID.match(op_id) or op_id in seen:
+        if err := _bounds_error(op, index):
+            return None, err
+        op_id = op.get("id")
+        if op_id is None:
+            op_id = f"{index}:{action}"
+        elif not isinstance(op_id, str) or not _OP_ID.match(op_id):
+            return None, _error("INVALID_OP", index=index, detail="id: [A-Za-z0-9_.:-], <= 64 chars")
+        if op_id in seen:
             return None, _error("INVALID_OP", index=index, detail="id: unique, [A-Za-z0-9_.:-], <= 64 chars",
                                 id=op_id)
         seen.add(op_id)
         out.append({**op, "id": op_id, "action": action, "include": include, "exclude": exclude})
     return out, None
+
+
+def _bounds_error(op: dict[str, Any], index: int) -> dict[str, Any] | None:
+    for key in ("target", "task_id", "idempotency_key"):
+        value = op.get(key)
+        if value is not None and (not isinstance(value, str) or len(value) > MAX_OP_STRING_CHARS):
+            return _error("INVALID_OP", index=index, detail=f"{key}: a string of <= {MAX_OP_STRING_CHARS} chars")
+    for key, limit in (("targets", MAX_OP_TARGETS), ("task_ids", MAX_OP_TASK_IDS)):
+        value = op.get(key)
+        if value is not None and (not isinstance(value, list) or len(value) > limit or any(
+                not isinstance(v, str) or len(v) > MAX_OP_STRING_CHARS for v in value)):
+            return _error("INVALID_OP", index=index,
+                          detail=f"{key}: up to {limit} strings of <= {MAX_OP_STRING_CHARS} chars")
+    if op.get("args") is not None and len(json.dumps(op["args"], default=str)) > MAX_OP_ARGS_CHARS:
+        return _error("INVALID_OP", index=index, detail=f"args: <= {MAX_OP_ARGS_CHARS} chars of JSON")
+    return None
 
 
 def _filter_text(text: str, include: list[str], exclude: list[str], max_chars: int | None) -> str:
@@ -131,7 +162,7 @@ def _filter_text(text: str, include: list[str], exclude: list[str], max_chars: i
         if len(kept) != len(lines):
             text += f"\n[filtered: kept {len(kept)} of {len(lines)} lines]"
     if max_chars is not None and len(text) > max_chars:
-        text = text[:max_chars] + f"\n[truncated to {max_chars} chars]"
+        text = f"[kept the last {max_chars} chars]\n" + text[-max_chars:]
     return text
 
 
@@ -232,8 +263,7 @@ DESCRIBE: dict[str, str] = {
              "args.since: {op id: digest} from a previous answer -> unchanged ops return {unchanged: true}.",
     "describe": "args.name: one action -> its arguments; no name -> the action list.",
     "workflow_save": "args.name, args.ops (as batch). Stores a named read-only batch durably.",
-    "workflow_run": "args.name, args.cursor (default 'default'), args.full (ignore last digests). "
-                    "Runs it; returns only what changed since the cursor's last run.",
+    "workflow_run": "args.name, args.since (digests from a previous answer, as for batch).",
     "workflow_list": "no args.",
     "workflow_delete": "args.name.",
 }
@@ -264,7 +294,7 @@ def default_workflow_path() -> Path:
 
 
 class WorkflowStore:
-    """Named read-only batches plus last digests per cursor (SQLite, 0600)."""
+    """Named read-only batches (SQLite, 0600, bounded)."""
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path is not None else default_workflow_path()
@@ -272,8 +302,7 @@ class WorkflowStore:
         self._lock = threading.Lock()
         with self._connect() as c:
             c.execute("CREATE TABLE IF NOT EXISTS workflows (name TEXT PRIMARY KEY, ops TEXT NOT NULL, "
-                      "created_at REAL NOT NULL, updated_at REAL NOT NULL, cursors TEXT NOT NULL DEFAULT '{}', "
-                      "runs INTEGER NOT NULL DEFAULT 0, last_run_at REAL)")
+                      "created_at REAL NOT NULL, updated_at REAL NOT NULL)")
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -282,52 +311,37 @@ class WorkflowStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         return conn
 
     def save(self, name: str, ops: list[dict[str, Any]]) -> dict[str, Any]:
+        stored = json.dumps([{k: v for k, v in op.items() if v not in (None, [], {})} for op in ops],
+                            sort_keys=True)
+        if len(stored) > MAX_WORKFLOW_CHARS:
+            return _error("WORKFLOW_TOO_LARGE", max_chars=MAX_WORKFLOW_CHARS)
         now = time.time()
-        stored = [{k: v for k, v in op.items() if v not in (None, [], {})} for op in ops]
         with self._lock, self._connect() as c:
+            c.execute("BEGIN IMMEDIATE")
             exists = c.execute("SELECT 1 FROM workflows WHERE name = ?", (name,)).fetchone()
             if not exists and c.execute("SELECT COUNT(*) FROM workflows").fetchone()[0] >= MAX_WORKFLOWS:
+                c.execute("ROLLBACK")
                 return _error("WORKFLOW_LIMIT", max_workflows=MAX_WORKFLOWS)
-            # Changing the ops resets the cursors: old digests describe other ops.
             c.execute("INSERT INTO workflows (name, ops, created_at, updated_at) VALUES (?, ?, ?, ?) "
-                      "ON CONFLICT(name) DO UPDATE SET ops = excluded.ops, updated_at = excluded.updated_at, "
-                      "cursors = CASE WHEN workflows.ops = excluded.ops THEN workflows.cursors ELSE '{}' END",
-                      (name, json.dumps(stored, sort_keys=True), now, now))
-        return {"status": "OK", "action": "workflow_save", "name": name, "ops": len(stored),
+                      "ON CONFLICT(name) DO UPDATE SET ops = excluded.ops, updated_at = excluded.updated_at",
+                      (name, stored, now, now))
+            c.execute("COMMIT")
+        return {"status": "OK", "action": "workflow_save", "name": name, "ops": len(ops),
                 "replaced": bool(exists)}
 
-    def get(self, name: str) -> dict[str, Any] | None:
+    def get(self, name: str) -> list[dict[str, Any]] | None:
         with self._connect() as c:
-            row = c.execute("SELECT * FROM workflows WHERE name = ?", (name,)).fetchone()
-        if row is None:
-            return None
-        return {**dict(row), "ops": json.loads(row["ops"]), "cursors": json.loads(row["cursors"])}
-
-    def record_run(self, name: str, ops_json: str, cursor: str, digests: dict[str, str]) -> None:
-        """Store this run's digests under `cursor`, only if the ops did not
-        change meanwhile. Undelivered (omitted) ops keep their old digest."""
-        with self._lock, self._connect() as c:
-            row = c.execute("SELECT ops, cursors FROM workflows WHERE name = ?", (name,)).fetchone()
-            if row is None or row["ops"] != ops_json:
-                return
-            cursors = json.loads(row["cursors"])
-            merged = {**cursors.get(cursor, {}), **digests}
-            cursors[cursor] = merged
-            if len(cursors) > MAX_CURSORS_PER_WORKFLOW:
-                cursors = dict(list(cursors.items())[-MAX_CURSORS_PER_WORKFLOW:])
-            c.execute("UPDATE workflows SET cursors = ?, runs = runs + 1, last_run_at = ? WHERE name = ?",
-                      (json.dumps(cursors), time.time(), name))
+            row = c.execute("SELECT ops FROM workflows WHERE name = ?", (name,)).fetchone()
+        return None if row is None else json.loads(row["ops"])
 
     def list(self) -> list[dict[str, Any]]:
         with self._connect() as c:
-            rows = c.execute("SELECT name, ops, runs, last_run_at, updated_at FROM workflows ORDER BY name"
-                             ).fetchall()
-        return [{"name": r["name"], "ops": len(json.loads(r["ops"])), "runs": r["runs"],
-                 "last_run_at": r["last_run_at"], "updated_at": r["updated_at"]} for r in rows]
+            rows = c.execute("SELECT name, ops, updated_at FROM workflows ORDER BY name").fetchall()
+        return [{"name": r["name"], "ops": len(json.loads(r["ops"])), "updated_at": r["updated_at"]}
+                for r in rows]
 
     def delete(self, name: str) -> bool:
         with self._lock, self._connect() as c:
@@ -354,16 +368,13 @@ def workflow_turn(store: WorkflowStore | None, action: str, args: dict[str, Any]
         if not store.delete(name):
             return _error("WORKFLOW_NOT_FOUND", action=action, name=name)
         return {"status": "OK", "action": action, "name": name, "deleted": True}
-    flow = store.get(name)
-    if flow is None:
+    stored = store.get(name)
+    if stored is None:
         return _error("WORKFLOW_NOT_FOUND", action=action, name=name)
-    cursor = args.get("cursor", "default")
-    if not isinstance(cursor, str) or not _NAME.match(cursor):
-        return _error("INVALID_NAME", action=action, detail="args.cursor: [a-z0-9][a-z0-9_.-]{0,63}")
-    ops, err = validate_ops(flow["ops"])
+    since = args.get("since")
+    if since is not None and not isinstance(since, dict):
+        return _error("INVALID_SINCE", action=action, detail="args.since is the `digests` object of a previous answer")
+    ops, err = validate_ops(stored)
     if err:
         return {**err, "action": action, "name": name}
-    since = {} if args.get("full") is True else flow["cursors"].get(cursor, {})
-    result = run_batch(turn, ops, since=since, monotonic=monotonic)
-    store.record_run(name, json.dumps(flow["ops"], sort_keys=True), cursor, result["digests"])
-    return {**result, "action": action, "name": name, "cursor": cursor, "delta_from_last_run": bool(since)}
+    return {**run_batch(turn, ops, since=since, monotonic=monotonic), "action": action, "name": name}

@@ -995,8 +995,8 @@ Direct actions:
                 pane text; pass the answer's `digests` back as args.since and unchanged
                 ops return {unchanged: true}. describe (args.name) explains any action.
   workflow_save/workflow_run/workflow_list/workflow_delete  a named batch stored
-                durably; workflow_run (args.name) returns only what changed since
-                that cursor's last run.
+                durably for any client; workflow_run (args.name, args.since) runs it
+                like batch.
 
 TASK LABEL (shown as "Task hiện tại" on /dashboard/live and /app/live):
   When you ASSIGN or CHANGE a session's task, pass BOTH title="<short summary>"
