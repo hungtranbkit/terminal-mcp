@@ -217,6 +217,68 @@ ssh <hp> 'terminal-mcp-muse-queue decisions-ack --id dec_... --note "đã merge 
 - Once acked, if the same task/lane comes back to "Cần anh chốt" for a new
   question, the buttons return and a new decision may be recorded.
 
+## Auto chốt (owner delegation 2026-12-25)
+
+Owner, 2026-12-25 11:28, verbatim: "mấy cái cần anh chốt có thể auto chốt
+không, chứ nhieu khi ko theo kip het, gio auto het di". From then on the
+"Cần anh chốt" cards are approved automatically; the owner no longer has
+to click. **Auto chốt is ON by default** (old and new DBs alike).
+
+What it does:
+
+- An eligible card -- Muse task `waiting_approval`, Muse lane
+  `waiting_approval`/`blocked` -- with no pending decision gets one
+  `approve` row in `owner_decisions` with `source=auto`,
+  `decided_by="auto (ủy quyền chủ 25/12/2026)"`, note
+  `"Auto chốt theo ủy quyền chủ 25/12/2026 — lúc <UTC ISO time>"` and the
+  usual decided_at/card_status/card_title. The card shows "Đã auto chốt lúc
+  HH:MM theo ủy quyền của anh" instead of the buttons. Muse handles it
+  exactly like a click (same sync loop, same scope, same ack).
+- **Not** auto: failed tasks (they never become "làm"), sessions waiting
+  for input (the card keeps saying a person must type), and any card that
+  already has a pending decision. Manual decisions are never overwritten
+  or overturned.
+- **No repeat for the same question.** Each decision (manual or auto)
+  stores a fingerprint of the card: kind + status + blocker (lane) /
+  approval_note (task) + title -- not stage/next_step/heartbeat. After
+  Muse acks, a card still waiting on the same fingerprint is not auto-chốt'd
+  again (the manual buttons return for an override). A real change of
+  blocker/approval_note (or title/status) is a new question and is
+  auto-chốt'd again. Decisions recorded before this feature were given the
+  fingerprint of their card's state at migration time.
+- **Where the sweep runs** (no dependency on the page being open): every
+  build of the board payload (`GET /dashboard/api/activity`) and every
+  `decisions-list` (the 10-minute Muse sync loop). It is idempotent under
+  concurrency (write lock + the pending unique index).
+
+Switching it off / on:
+
+- On the page: the "Auto chốt: Bật/Tắt" switch at the top of
+  `/dashboard/activity` -> `POST /dashboard/api/activity/auto-decision`
+  `{"enabled": false|true}`, same guard stack, operator/owner role and
+  audit (`activity_auto_decision`) as the decision POST.
+- Over SSH: `terminal-mcp-muse-queue auto-decision` prints the state;
+  `auto-decision --set off|on [--by NAME]` switches it.
+- **Off**: no new auto decisions; the manual buttons come back; every
+  auto decision still pending (Muse has not acked it) is **withdrawn** --
+  `withdrawn_at` set and closed (`acked_by=auto-off`, ack_note says why),
+  never deleted. Muse must not act on a withdrawn decision:
+  `decisions-list` no longer returns it, and `decisions-ack` on it answers
+  `"withdrawn": true`.
+- **On** again: sweeps immediately; a card whose auto decision was
+  withdrawn is auto-chốt'd again. The setting is durable (`muse_settings`
+  table in `muse_tasks.db`).
+
+`decisions-list` output now also carries `auto_decision` (state),
+`auto_created` (ids created by this call's sweep) and each decision's
+`source` / `auto` / `withdrawn`.
+
+Limits -- auto chốt replaces **only the owner's DUYỆT click on this
+page**. It does not bypass the Muse runtime's own approval prompts, risk
+gates, credential/PIN requests, or any chốt the owner gives outside this
+page; it authorizes nothing beyond the step the card was paused on, the
+same scope as a manual "Chốt làm".
+
 ## Muse poller (hook, not cron-agent)
 
 Muse checks with a lightweight hook script every ~60s running only:

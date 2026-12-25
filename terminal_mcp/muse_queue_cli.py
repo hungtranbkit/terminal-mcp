@@ -7,7 +7,9 @@ and exit 1. No network port is opened; this runs over the owner's SSH.
 
 ``decisions-list`` / ``decisions-ack`` carry the owner's "Chốt làm" /
 "Chốt không làm" clicks from /dashboard/activity to Muse: list the pending
-ones, act on each, then ack it by id.
+ones, act on each, then ack it by id. ``decisions-list`` first runs the
+auto-chốt sweep (owner delegation 2026-12-25, default ON); ``auto-decision``
+shows it and ``auto-decision --set on|off`` switches it.
 """
 from __future__ import annotations
 
@@ -144,6 +146,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--note", default=None, help="short note on what Muse did")
     p.add_argument("--by", dest="acked_by", default="muse")
 
+    p = sub.add_parser(
+        "auto-decision",
+        help="show auto-chốt state; --set on|off switches it (off withdraws "
+             "pending auto decisions, on auto-chốts eligible cards now)")
+    p.add_argument("--set", dest="set_to", choices=("on", "off"), default=None)
+    p.add_argument("--by", dest="set_by", default="cli")
+
     args = parser.parse_args(argv)
     try:
         store = MuseTaskStore(args.db)
@@ -196,12 +205,33 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "lane-list":
             out = {"lanes": store.list_lanes(args.limit)}
         elif args.command == "decisions-list":
-            out = {"decisions": store.list_decisions(pending_only=not args.all,
-                                                     limit=args.limit)}
+            # Auto-chốt sweep first, so the 10-minute sync loop picks up
+            # eligible cards even when nobody has the board open. A sweep
+            # failure must not hide the decisions already recorded.
+            out = {}
+            try:
+                out["auto_created"] = [d["id"] for d in store.sweep_auto_decisions()]
+            except (MuseQueueError, sqlite3.Error) as exc:
+                out["auto_sweep_error"] = getattr(exc, "code", type(exc).__name__)
+            out["auto_decision"] = store.get_auto_decision()
+            out["decisions"] = store.list_decisions(pending_only=not args.all,
+                                                    limit=args.limit)
         elif args.command == "decisions-ack":
             decision, newly = store.ack_decision(args.decision_id, acked_by=args.acked_by,
                                                  note=args.note)
-            out = {"decision": decision, "already_acked": not newly}
+            # withdrawn: the owner switched auto-chốt off before this ack --
+            # the auto decision was rescinded; do not act on it.
+            out = {"decision": decision, "already_acked": not newly,
+                   "withdrawn": bool(decision.get("withdrawn"))}
+        elif args.command == "auto-decision":
+            if args.set_to is None:
+                out = {"auto_decision": store.get_auto_decision()}
+            else:
+                result = store.set_auto_decision(args.set_to == "on",
+                                                 updated_by=args.set_by)
+                out = {"auto_decision": result["auto_decision"],
+                       "withdrawn": [d["id"] for d in result["withdrawn"]],
+                       "created": [d["id"] for d in result["created"]]}
         else:  # pragma: no cover - argparse enforces the set
             raise MuseQueueError("INVALID_ARGUMENT", args.command)
     except MuseQueueError as exc:

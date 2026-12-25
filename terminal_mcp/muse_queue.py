@@ -21,6 +21,7 @@ as long as they take.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -83,6 +84,34 @@ DECIDABLE_STATUSES = {"task": ("waiting_approval",),
                       "lane": ("waiting_approval", "blocked")}
 HEARTBEAT_TTL_SECONDS = 1_800    # claimed/running with no heartbeat -> requeue
 MAX_ATTEMPTS = 3
+# Auto-chốt (owner delegation 2026-12-25 11:28: "gio auto het di"). Default
+# ON; the owner can switch it off on /dashboard/activity or with the CLI.
+# An auto decision replaces only the owner's DUYỆT click on the board for a
+# card in DECIDABLE_STATUSES -- failed tasks and sessions waiting for input
+# are never auto-decided (they are not in this table at all).
+DECISION_SOURCES = ("manual", "auto")
+AUTO_DECISION_SETTING = "auto_decision"
+AUTO_DECIDED_BY = "auto (ủy quyền chủ 25/12/2026)"
+AUTO_DECISION_NOTE = "Auto chốt theo ủy quyền chủ 25/12/2026"
+AUTO_WITHDRAWN_BY = "auto-off"
+AUTO_WITHDRAWN_NOTE = "Rút lại: Auto chốt đã tắt trước khi Muse xử lý"
+
+
+def card_fingerprint(card_kind: str, status: Any, question: Any, title: Any) -> str:
+    """Stable identity of "what the card is waiting on": status + the
+    blocker (lane) / approval_note (task) + title. stage / next_step /
+    heartbeats are deliberately left out -- they move on every upsert and
+    must not make auto-chốt fire again for the same question."""
+    def norm(v: Any) -> str:
+        return " ".join(str(v).split()) if v is not None else ""
+
+    raw = json.dumps([card_kind, norm(status), norm(question), norm(title)],
+                     ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _card_question_column(card_kind: str) -> str:
+    return "approval_note" if card_kind == "task" else "blocker"
 
 
 class MuseQueueError(ValueError):
@@ -263,6 +292,32 @@ class MuseTaskStore:
                 conn.execute("""
                 CREATE INDEX IF NOT EXISTS owner_decisions_card
                 ON owner_decisions(card_kind, ref_id, decided_at)""")
+                # Auto-chốt (2026-12-25): additive columns. Old rows become
+                # source='manual'. A withdrawn auto decision (owner switched
+                # auto off before Muse acked) is closed with acked_at set too,
+                # so the pending unique index and any older CLI never see it
+                # as pending; withdrawn_at marks it -- nothing is deleted.
+                dec_cols = {r[1] for r in conn.execute(
+                    "PRAGMA table_info(owner_decisions)")}
+                if "source" not in dec_cols:
+                    conn.execute("ALTER TABLE owner_decisions ADD COLUMN"
+                                 " source TEXT NOT NULL DEFAULT 'manual'")
+                if "withdrawn_at" not in dec_cols:
+                    conn.execute("ALTER TABLE owner_decisions ADD COLUMN"
+                                 " withdrawn_at REAL")
+                if "fingerprint" not in dec_cols:
+                    conn.execute("ALTER TABLE owner_decisions ADD COLUMN"
+                                 " fingerprint TEXT")
+                    self._backfill_fingerprints(conn)
+                # Small key/value settings (auto_decision on/off). Absent
+                # key = default, so an old or new DB starts with auto ON.
+                conn.execute("""
+                CREATE TABLE IF NOT EXISTS muse_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    updated_by TEXT
+                )""")
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -687,10 +742,45 @@ class MuseTaskStore:
         out = dict(row)
         out["decided_at_ts"] = out.get("decided_at")
         out["acked_at_ts"] = out.get("acked_at")
+        out["withdrawn_at_ts"] = out.get("withdrawn_at")
         out["decided_at"] = _iso(out.get("decided_at"))
         out["acked_at"] = _iso(out.get("acked_at"))
+        out["withdrawn_at"] = _iso(out.get("withdrawn_at"))
+        out["source"] = out.get("source") or "manual"
+        out["auto"] = out["source"] == "auto"
+        out["withdrawn"] = out["withdrawn_at"] is not None
         out["pending"] = out["acked_at"] is None
         return out
+
+    @staticmethod
+    def _card_row(conn: sqlite3.Connection, card_kind: str,
+                  ref_id: str) -> sqlite3.Row | None:
+        table = "muse_tasks" if card_kind == "task" else "muse_lanes"
+        question = _card_question_column(card_kind)
+        return conn.execute(
+            f"SELECT status, title, {question} AS question FROM {table}"  # noqa: S608 -- fixed names
+            " WHERE id = ?", (ref_id,)).fetchone()
+
+    @classmethod
+    def _backfill_fingerprints(cls, conn: sqlite3.Connection) -> None:
+        """One-time, when the fingerprint column is added: a decision made
+        before auto-chốt is taken to be about the card's current question
+        (they are all recent). Without this, a manual chốt acked by Muse
+        on a card still waiting would be auto-chốt'd again -- and a manual
+        REJECT would be turned into an approve."""
+        rows = conn.execute(
+            "SELECT id, card_kind, ref_id FROM owner_decisions"
+            " WHERE fingerprint IS NULL").fetchall()
+        for row in rows:
+            if row["card_kind"] not in DECISION_KINDS:
+                continue
+            card = cls._card_row(conn, row["card_kind"], row["ref_id"])
+            if card is None:
+                continue
+            conn.execute(
+                "UPDATE owner_decisions SET fingerprint=? WHERE id=?",
+                (card_fingerprint(row["card_kind"], card["status"],
+                                  card["question"], card["title"]), row["id"]))
 
     def record_decision(self, card_kind: Any, ref_id: Any, decision: Any, *,
                         note: Any = None, decided_by: Any = None
@@ -715,7 +805,6 @@ class MuseTaskStore:
         note = _check_text("note", note, MAX_DECISION_NOTE_CHARS) or None
         decided_by = _check_text("decided_by", decided_by, 320)
         now = _now()
-        table = "muse_tasks" if card_kind == "task" else "muse_lanes"
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -725,9 +814,7 @@ class MuseTaskStore:
                 if existing is not None:
                     conn.execute("COMMIT")
                     return self._row_to_decision(existing), False
-                card = conn.execute(
-                    f"SELECT status, title FROM {table} WHERE id = ?",  # noqa: S608 -- fixed table
-                    (ref_id,)).fetchone()
+                card = self._card_row(conn, card_kind, ref_id)
                 if card is None:
                     raise MuseQueueError("CARD_NOT_FOUND", f"no {card_kind} {ref_id}")
                 if card["status"] not in DECIDABLE_STATUSES[card_kind]:
@@ -735,12 +822,17 @@ class MuseTaskStore:
                         "NOT_AWAITING_DECISION",
                         f"{card_kind} {ref_id} is {card['status']}; nothing to decide")
                 decision_id = "dec_" + uuid.uuid4().hex[:24]
+                # Manual decisions carry the fingerprint too, so auto-chốt
+                # never re-decides (or overturns) a question the owner
+                # already answered by hand.
                 conn.execute(
                     "INSERT INTO owner_decisions (id, card_kind, ref_id, decision, note,"
-                    " card_status, card_title, decided_by, decided_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    " card_status, card_title, decided_by, decided_at, source,"
+                    " fingerprint) VALUES (?,?,?,?,?,?,?,?,?,'manual',?)",
                     (decision_id, card_kind, ref_id, decision, note, card["status"],
-                     card["title"], decided_by, now))
+                     card["title"], decided_by, now,
+                     card_fingerprint(card_kind, card["status"], card["question"],
+                                      card["title"])))
                 row = conn.execute("SELECT * FROM owner_decisions WHERE id = ?",
                                    (decision_id,)).fetchone()
                 conn.execute("COMMIT")
@@ -798,6 +890,129 @@ class MuseTaskStore:
                 conn.execute("ROLLBACK")
                 raise
         return self._row_to_decision(row), cur.rowcount == 1
+
+    # -- auto-chốt ------------------------------------------------------------
+    @staticmethod
+    def _auto_setting(conn: sqlite3.Connection) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT value, updated_at, updated_by FROM muse_settings WHERE key = ?",
+            (AUTO_DECISION_SETTING,)).fetchone()
+        if row is None:
+            return {"enabled": True, "default": True, "updated_at": None,
+                    "updated_at_ts": None, "updated_by": None}
+        return {"enabled": row["value"] != "off", "default": False,
+                "updated_at": _iso(row["updated_at"]),
+                "updated_at_ts": row["updated_at"], "updated_by": row["updated_by"]}
+
+    def get_auto_decision(self) -> dict[str, Any]:
+        """{"enabled": bool, ...}; enabled unless explicitly switched off."""
+        with self._connect() as conn:
+            return self._auto_setting(conn)
+
+    @classmethod
+    def _auto_candidates(cls, conn: sqlite3.Connection) -> list[tuple[str, str, Any, str]]:
+        """(kind, ref_id, card row, fingerprint) for every card awaiting the
+        owner that has no pending decision and no non-withdrawn decision
+        (manual or auto, pending or acked) for the same fingerprint."""
+        out: list[tuple[str, str, Any, str]] = []
+        for kind in DECISION_KINDS:
+            table = "muse_tasks" if kind == "task" else "muse_lanes"
+            question = _card_question_column(kind)
+            statuses = DECIDABLE_STATUSES[kind]
+            marks = ",".join("?" for _ in statuses)
+            rows = conn.execute(
+                f"SELECT id, status, title, {question} AS question FROM {table}"  # noqa: S608
+                f" WHERE status IN ({marks}) ORDER BY created_at ASC, id ASC",
+                statuses).fetchall()
+            for card in rows:
+                fp = card_fingerprint(kind, card["status"], card["question"],
+                                      card["title"])
+                seen = conn.execute(
+                    "SELECT 1 FROM owner_decisions WHERE card_kind=? AND ref_id=?"
+                    " AND (acked_at IS NULL OR (fingerprint=? AND withdrawn_at IS NULL))"
+                    " LIMIT 1", (kind, card["id"], fp)).fetchone()
+                if seen is None:
+                    out.append((kind, card["id"], card, fp))
+        return out
+
+    def sweep_auto_decisions(self) -> list[dict[str, Any]]:
+        """Auto-approve every eligible card (auto ON only). Returns the
+        decisions created by THIS call. Idempotent and safe to run from
+        the board build, the CLI and several processes at once: a cheap
+        read finds candidates first; the writes happen under BEGIN
+        IMMEDIATE with the candidates re-checked, and the pending unique
+        index turns any remaining race into a skipped row."""
+        with self._connect() as conn:
+            if not self._auto_setting(conn)["enabled"] or not self._auto_candidates(conn):
+                return []
+        created: list[dict[str, Any]] = []
+        now = _now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._auto_setting(conn)["enabled"]:
+                    note = f"{AUTO_DECISION_NOTE} — lúc {_iso(now)}"
+                    for kind, ref_id, card, fp in self._auto_candidates(conn):
+                        decision_id = "dec_" + uuid.uuid4().hex[:24]
+                        try:
+                            conn.execute(
+                                "INSERT INTO owner_decisions (id, card_kind, ref_id,"
+                                " decision, note, card_status, card_title, decided_by,"
+                                " decided_at, source, fingerprint)"
+                                " VALUES (?,?,?,'approve',?,?,?,?,?,'auto',?)",
+                                (decision_id, kind, ref_id, note, card["status"],
+                                 card["title"], AUTO_DECIDED_BY, now, fp))
+                        except sqlite3.IntegrityError:
+                            continue  # someone recorded a pending one first
+                        row = conn.execute("SELECT * FROM owner_decisions WHERE id = ?",
+                                           (decision_id,)).fetchone()
+                        created.append(self._row_to_decision(row))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return created
+
+    def set_auto_decision(self, enabled: bool, *, updated_by: Any = None
+                          ) -> dict[str, Any]:
+        """Switch auto-chốt on/off (durable). OFF withdraws every pending
+        AUTO decision (marked withdrawn, history kept) so Muse does not act
+        on it and the manual buttons return; ON sweeps immediately -- a
+        card whose auto decision was withdrawn is auto-chốt'd again.
+        Returns {"auto_decision", "withdrawn", "created"}."""
+        if not isinstance(enabled, bool):
+            raise MuseQueueError("INVALID_ARGUMENT", "enabled must be true/false")
+        updated_by = _check_text("updated_by", updated_by, 320)
+        now = _now()
+        withdrawn: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO muse_settings (key, value, updated_at, updated_by)"
+                    " VALUES (?,?,?,?) ON CONFLICT(key) DO UPDATE SET"
+                    " value=excluded.value, updated_at=excluded.updated_at,"
+                    " updated_by=excluded.updated_by",
+                    (AUTO_DECISION_SETTING, "on" if enabled else "off", now, updated_by))
+                if not enabled:
+                    ids = [r["id"] for r in conn.execute(
+                        "SELECT id FROM owner_decisions WHERE source='auto'"
+                        " AND acked_at IS NULL ORDER BY decided_at, id").fetchall()]
+                    for decision_id in ids:
+                        conn.execute(
+                            "UPDATE owner_decisions SET withdrawn_at=?, acked_at=?,"
+                            " acked_by=?, ack_note=? WHERE id=? AND acked_at IS NULL",
+                            (now, now, AUTO_WITHDRAWN_BY, AUTO_WITHDRAWN_NOTE, decision_id))
+                        row = conn.execute("SELECT * FROM owner_decisions WHERE id = ?",
+                                           (decision_id,)).fetchone()
+                        withdrawn.append(self._row_to_decision(row))
+                setting = self._auto_setting(conn)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        created = self.sweep_auto_decisions() if enabled else []
+        return {"auto_decision": setting, "withdrawn": withdrawn, "created": created}
 
     def cancel(self, task_id: str) -> dict[str, Any]:
         """Cancel only a task that is not already terminal. A claimed/
