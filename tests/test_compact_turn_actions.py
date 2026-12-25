@@ -80,8 +80,9 @@ def test_the_action_vocabulary_covers_every_retired_tool():
                    "delete_session", "enqueue_task", "task_status",
                    "task_batch_status"):
         assert action in TURN_ACTIONS, action
+    from terminal_mcp.code_mode import CODE_MODE_ACTIONS
     assert set(TURN_ACTIONS) == (set(TURN_PANE_ACTIONS) | set(TURN_HANDLER_ACTIONS)
-                                 | set(HEADLESS_ACTIONS))
+                                 | set(HEADLESS_ACTIONS) | set(CODE_MODE_ACTIONS))
 
 
 def test_an_unknown_action_is_refused_and_names_what_is_allowed():

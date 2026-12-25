@@ -96,6 +96,8 @@ _DIRECT_ACTION_SCHEMA_HELP = (
     "list_sessions, list_nodes, node_ssh(node_id + args.operation=status|setup|verify|connect|revoke|exec), "
     "create_session, delete_session, task_status, task_batch_status, "
     "browser_verify, browser_screenshot, browser_status, browser_stop. "
+    "Code Mode: batch (args.ops: typed read ops, args.since: previous digests), describe (args.name), "
+    "workflow_save/workflow_run/workflow_list/workflow_delete (args.name). "
     "Tracked work: create_session (no initial_prompt) -> supervise(text, title, idempotency_key) "
     "-> supervise_status(task_id or idempotency_key). Retired queue actions return "
     "QUEUE_DISABLED_USE_DIRECT_SESSION and create no task, EXCEPT enqueue_task "
@@ -356,6 +358,8 @@ def build_mcp(service: TerminalService | None = None,
         except Exception:  # noqa: BLE001 -- other tools remain available
             _LOGGER.exception("durable run journal unavailable")
     compact_tools = CompactTerminalTools(terminal, controller, run_journal=run_journal)
+    from .code_mode import WorkflowStore
+    compact_tools.workflow_factory = WorkflowStore   # durable Code Mode workflows, built lazily
     # ChatGPT -> Muse bridge queue (docs/MUSE_BRIDGE.md). Same state dir
     # as audit.db & friends; honours TERMINAL_MCP_MUSE_DB / XDG_STATE_HOME.
     # Constructed LAZILY on first muse call: a corrupt/unwritable muse DB
@@ -985,6 +989,14 @@ Direct actions:
   session_lifecycle (read-only classification), session_reconcile (dry run by default)
   task_status/task, task_batch_status/tasks (read-only historical task state)
   browser_verify/browser_screenshot/browser_status/browser_stop
+  batch         CODE MODE: args.ops = up to 20 typed READ ops ({id?, action, target?,
+                targets?, task_id?, ...}) in one call, each run through this same tool's
+                checks; per op include/exclude (plain substrings) and max_chars filter
+                pane text; pass the answer's `digests` back as args.since and unchanged
+                ops return {unchanged: true}. describe (args.name) explains any action.
+  workflow_save/workflow_run/workflow_list/workflow_delete  a named batch stored
+                durably; workflow_run (args.name) returns only what changed since
+                that cursor's last run.
 
 TASK LABEL (shown as "Task hiện tại" on /dashboard/live and /app/live):
   When you ASSIGN or CHANGE a session's task, pass BOTH title="<short summary>"
