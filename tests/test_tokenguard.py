@@ -34,8 +34,10 @@ def test_every_tool_call_records_payload_sizes_but_never_the_payload(tmp_path):
     with sqlite3.connect(tmp_path / "m.db") as conn:
         row = conn.execute("SELECT tool, action, req_chars, resp_chars, resp_bytes FROM tool_calls").fetchone()
         dump = "\n".join(str(r) for r in conn.iterdump())
-    expected = json.dumps({"status": "OK", "tail": "Authorization: Bearer [REDACTED] ünïcode"},
-                          ensure_ascii=False, separators=(",", ":"))
+    import pydantic_core
+    # the response is sized as the text the client receives: the SDK's serializer
+    expected = pydantic_core.to_json({"status": "OK", "tail": "Authorization: Bearer [REDACTED] ünïcode"},
+                                     fallback=str, indent=2).decode()
     assert row == ("terminal_turn", "inspect", len('{"action":"inspect","target":"zgh-a"}'),
                    len(expected), len(expected.encode()))
     assert "Bearer" not in dump and "ünïcode" not in dump
@@ -223,9 +225,9 @@ def test_live_runner_makes_one_read_call_per_cycle_and_persists_numbers_only(fak
                         "--interval", "0", "--cycles", "3"])
     assert code == 0
     tool_actions = [c for c in calls if c not in ("initialize", "notifications/initialized", "tools/call")]
-    assert tool_actions == ["list_sessions", "batch", "batch", "batch"]
+    assert tool_actions == ["list_sessions"] + ["list_sessions", "inspect"] * 3
     summary = json.loads((tmp_path / "out" / "summary.json").read_text())
-    assert summary["cycles_ok"] == 3 and summary["gates"] == "PASS" and summary["live_calls"] == 4
+    assert summary["cycles_ok"] == 3 and summary["gates"] == "PASS" and summary["live_calls_per_cycle"] == 2
     persisted = (tmp_path / "out" / "cycles.jsonl").read_text() + (tmp_path / "out" / "summary.md").read_text()
     assert "s0" not in persisted.replace('"cycle"', "") and "base" not in persisted
     assert ((tmp_path / "out" / "cycles.jsonl").stat().st_mode & 0o777) == 0o600
@@ -239,19 +241,36 @@ def test_live_runner_refuses_a_high_frequency_interval(tmp_path):
 
 # --- review round 1 -------------------------------------------------------------
 
-def test_an_incomplete_live_batch_is_never_a_valid_snapshot():
-    from terminal_mcp.tokenguard_abc import IncompleteSnapshot, snapshot_from_batch
-    ok = {"status": "OK", "result": {"targets": []}}
-    for ops in ([],
-                [{"id": "panes", "status": "OK", "result_omitted": True, "error": "BATCH_RESPONSE_CAP"}],
-                [{"id": "panes", "status": "SKIPPED", "error": "BATCH_BUDGET_EXCEEDED"}],
-                [{"id": "panes", "status": "FAILED", "result": {"status": "FAILED", "error": "X"}}],
-                [{"id": "panes", "status": "OK", "unchanged": True}],
-                [{"id": "sessions", "status": "OK", "result": ok}, {"id": "panes", "status": "OK"}]):
+def test_incomplete_live_reads_are_never_a_valid_snapshot():
+    from terminal_mcp.tokenguard_abc import IncompleteSnapshot, snapshot_from_reads
+    ok_list = {"status": "OK", "result": {"sessions": []}}
+    ok_inspect = {"status": "OK", "result": {"targets": []}}
+    for listing, inspect, tasks in ((ok_list, {"status": "FAILED", "error": "X"}, {}),
+                                    ({"status": "FAILED"}, ok_inspect, {}),
+                                    (ok_list, ok_inspect, {"dt_a": {"status": "FAILED", "error": "UNKNOWN_TASK_ID"}}),
+                                    (ok_list, {"status": "OK"}, {})):
         with pytest.raises(IncompleteSnapshot):
-            snapshot_from_batch({"status": "OK", "ops": ops})
-    assert snapshot_from_batch({"status": "OK", "ops": [{"id": "panes", "status": "OK", "result": ok}]}
-                               )["sessions"] == {}
+            snapshot_from_reads(listing, inspect, tasks)
+
+
+def test_live_rows_keep_node_git_and_supervised_notes_in_the_replay():
+    from terminal_mcp.tokenguard_abc import snapshot_from_reads
+    row = {"target": "s0", "state": "IDLE", "tail": "t", "node": "node-b", "branch": "main", "dirty": True,
+           "supervised_task": {"task_id": "dt_a", "task_state": "WAITING_INPUT"}, "lifecycle": {"state": "x"}}
+    snap = snapshot_from_reads({"status": "OK", "result": {"sessions": []}},
+                               {"status": "OK", "result": {"targets": [row]}},
+                               {"dt_a": {"status": "OK", "result": {"status": "OK", "task": {"state": "RUNNING"}}}})
+    item = snap["sessions"]["s0"]
+    assert item["status"]["node_id"] == "node-b" and item["status"]["resource"]["git"] == {"branch": "main",
+                                                                                            "dirty": True}
+    assert item["supervised_task"]["task_state"] == "WAITING_INPUT" and snap["tasks"]["dt_a"]["state"] == "RUNNING"
+    engine = ABC(["s0"], ["dt_a"])
+    try:
+        out = engine.round(snap)
+        again = engine.round(snap)
+    finally:
+        engine.close()
+    assert all(out["gates"].values()) and all(again["gates"].values())
 
 
 def test_a_task_only_change_is_partial_not_idle():
@@ -282,3 +301,59 @@ def test_concurrent_migration_tolerates_a_column_added_by_the_other_server(tmp_p
         store._migrate(Conn())
         cols = {r[1] for r in conn.execute("PRAGMA table_info(tool_calls)")}
     assert {"action", "req_chars", "resp_chars", "resp_bytes"} <= cols
+
+
+# --- review round 2 -------------------------------------------------------------
+
+def test_a_blocker_inside_a_supervised_task_note_is_never_hidden():
+    row = {"target": "s0", "state": "IDLE", "supervised_task": {"task_id": "dt_a", "task_state": "STUCK_COMPOSER"}}
+    assert cm.is_blocker(row)
+    assert cm.is_blocker({"status": "OK", "result": {"targets": [{"state": "IDLE"}, row]}})
+    assert not cm.is_blocker({"target": "s0", "state": "IDLE",
+                              "supervised_task": {"task_id": "dt_a", "task_state": "RUNNING"}})
+
+
+def test_completeness_gate_fails_when_code_mode_fails(monkeypatch):
+    engine = ABC(NAMES, ["dt_a"])
+    try:
+        engine.round(_snap(0))
+        real = engine.tools.turn
+
+        def failing(**kw):
+            return {"status": "FAILED", "error": "X"} if kw.get("action") == "workflow_run" else real(**kw)
+        monkeypatch.setattr(engine.tools, "turn", failing)
+        result = engine.round(_snap(0))
+    finally:
+        engine.close()
+    assert result["gates"]["C_complete"] is False
+
+
+def test_report_buckets_are_whole_calendar_buckets_with_the_current_one_marked_partial(tmp_path):
+    now = datetime(2026, 12, 26, 12, tzinfo=timezone.utc)
+    _seed(tmp_path / "m.db", now)
+    one = tokenguard.report(db=tmp_path / "m.db", period="day", buckets=1, now=now)
+    assert [(b["bucket"], b["partial"]) for b in one["buckets"]] == [("2026-12-26", True)]
+    month = tokenguard.report(db=tmp_path / "m.db", period="month", buckets=1, now=now)
+    assert month["from"].startswith("2026-12-01T00:00:00")
+    week = tokenguard.report(db=tmp_path / "m.db", period="week", buckets=1, now=now)
+    assert week["from"].startswith("2026-12-21T00:00:00")                    # Monday
+    assert tokenguard._window_start(datetime(2026, 1, 15, tzinfo=timezone.utc), "month", 3).isoformat(
+        ).startswith("2025-11-01")
+
+
+def test_runner_reinitializes_once_after_a_controller_restart(fake_mcp, tmp_path, monkeypatch):
+    import urllib.error
+    from scripts.benchmark import tokenguard_live_runner as runner
+    url, calls, _ = fake_mcp
+    client = runner.McpClient(url)
+    real_post = client._post
+    state = {"failed": False}
+
+    def post(payload):
+        if payload.get("method") == "tools/call" and not state["failed"]:
+            state["failed"] = True
+            raise urllib.error.HTTPError(url, 404, "Session not found", {}, None)
+        return real_post(payload)
+    monkeypatch.setattr(client, "_post", post)
+    _, _, answer = client.tool("terminal_turn", {"action": "list_sessions"})
+    assert answer["status"] == "OK" and calls.count("initialize") == 2

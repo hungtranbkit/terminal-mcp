@@ -1,17 +1,19 @@
 """TokenGuard V1 24h production measurement runner (read-only, low overhead).
 
-Each cycle makes ONE read-only Terminal MCP call -- terminal_turn action=batch
-with list_sessions, inspect targets=[...] and task_batch_status -- to the
-controller's loopback endpoint, turns the answer into an in-memory snapshot
-and replays A (per-item), B (batched) and C (adaptive Code Mode) on that
-identical snapshot with terminal_mcp.tokenguard_abc, including the
-equivalence and blocker gates. It never sends input, creates or deletes
-anything, saves no workflow on the server, and calls no model or paid API.
+Each cycle takes one snapshot with plain read-only Terminal MCP calls to the
+controller's loopback endpoint -- terminal_turn list_sessions, ONE inspect
+targets=[...], and task_status per running task (separate calls, so no batch
+budget can cut the snapshot short) -- and replays A (per-item), B (batched)
+and C (adaptive Code Mode) on that identical in-memory snapshot with
+terminal_mcp.tokenguard_abc, including the equivalence, completeness and
+blocker gates. It never sends input, creates or deletes anything, saves no
+workflow on the server, and calls no model or paid API.
 
-Overhead: 1 call per cycle (default every 15 min -> 96 calls / 24h) plus one
-list_sessions call at start. Persisted: one JSON line of NUMBERS per cycle
-(no session names, no pane text, no task text), chmod 600, bounded by
-duration/interval; a summary JSON + Markdown at the end.
+Overhead: 2 + tasks (<= 5) read calls per cycle (default every 15 min, <= 8
+panes). Measured on the production controller: inspect of 3 remote panes
+took ~9 s, so keep --max-sessions small. Persisted: one JSON line of NUMBERS
+per cycle (no session names, no pane text, no task text), chmod 600, bounded
+by duration/interval; a summary JSON + Markdown at the end.
 
 Usage (on the controller host, with the release on PYTHONPATH):
   python -m scripts.benchmark.tokenguard_live_runner --out DIR [--base-url http://127.0.0.1:8766]
@@ -26,20 +28,26 @@ import signal
 import sqlite3
 import statistics
 import time
+import urllib.error
+from contextlib import closing
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-from terminal_mcp.tokenguard_abc import ABC, snapshot_from_batch, summarize
+from terminal_mcp.tokenguard_abc import ABC, snapshot_from_reads, summarize
 
 MAX_CYCLES = 2000
+MAX_TASKS = 5
 MIN_INTERVAL_SECONDS = 60.0
 
 
 class McpClient:
-    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 90.0) -> None:
         self.url = base_url.rstrip("/") + "/mcp"
         self.timeout = timeout
+        self._initialize()
+
+    def _initialize(self) -> None:
         self.headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
         _, _, headers = self._post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-03-26", "capabilities": {},
@@ -57,8 +65,17 @@ class McpClient:
         return (time.perf_counter() - started) * 1000.0, body, headers
 
     def tool(self, name: str, arguments: dict[str, Any]) -> tuple[float, int, dict[str, Any]]:
-        ms, body, _ = self._post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                  "params": {"name": name, "arguments": arguments}})
+        payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": name, "arguments": arguments}}
+        try:
+            ms, body, _ = self._post(payload)
+        except urllib.error.HTTPError as exc:
+            # The controller restarted (deploy) and forgot this MCP session:
+            # re-initialize once and retry this one read, then give up.
+            if exc.code not in (400, 404):
+                raise
+            self._initialize()
+            ms, body, _ = self._post(payload)
         return ms, len(body), _tool_result(body)
 
 
@@ -84,11 +101,11 @@ def _tool_result(body: bytes) -> dict[str, Any]:
 def running_task_ids(tasks_db: Path | None, sessions: list[str]) -> list[str]:
     if tasks_db is None or not tasks_db.exists():
         return []
-    with sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True, timeout=5) as conn:
+    with closing(sqlite3.connect(f"file:{tasks_db}?mode=ro", uri=True, timeout=5)) as conn:
         rows = conn.execute("SELECT task_id, target FROM direct_tasks WHERE state NOT IN "
                             "('DONE','CANCELLED','FAILED','BLOCKED','COMPLETED')").fetchall()
     wanted = set(sessions)
-    return [t for t, target in rows if target in wanted or str(target).split("/")[-1] in wanted][:100]
+    return [t for t, target in rows if target in wanted or str(target).split("/")[-1] in wanted][:MAX_TASKS]
 
 
 def _write_private(path: Path, text: str, mode: str = "w") -> None:
@@ -102,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base-url", default="http://127.0.0.1:8766")
     parser.add_argument("--prefix", default="zgh-")
-    parser.add_argument("--max-sessions", type=int, default=25)
+    parser.add_argument("--max-sessions", type=int, default=8)
     parser.add_argument("--interval", type=float, default=900.0)
     parser.add_argument("--duration", type=float, default=86400.0)
     parser.add_argument("--cycles", type=int, help="stop after N cycles (default: duration/interval)")
@@ -125,10 +142,6 @@ def main(argv: list[str] | None = None) -> int:
         _write_private(ns.out / "summary.json", json.dumps({"status": "NO_SESSIONS", "prefix": ns.prefix}))
         return 2
     task_ids = running_task_ids(ns.tasks_db, sessions)
-    ops = [{"id": "sessions", "action": "list_sessions"},
-           {"id": "panes", "action": "inspect", "targets": sessions}]
-    if task_ids:
-        ops.append({"id": "tasks", "action": "task_batch_status", "task_ids": task_ids})
     engine = ABC(sessions, task_ids)
     rounds, live_ms, live_bytes, errors = [], [], [], 0
     try:
@@ -137,15 +150,22 @@ def main(argv: list[str] | None = None) -> int:
                 break
             started = time.monotonic()
             try:
-                ms, size, answer = client.tool("terminal_turn", {"action": "batch", "args": {"ops": ops}})
-                if answer.get("status") != "OK":
-                    raise RuntimeError(str(answer.get("error")))
-                result = engine.round(snapshot_from_batch(answer))     # raises unless complete
+                ms, size, listing = client.tool("terminal_turn", {"action": "list_sessions"})
+                ms2, size2, inspect = client.tool("terminal_turn", {"action": "inspect", "targets": sessions})
+                ms += ms2
+                size += size2
+                answers = {}
+                for task_id in task_ids:
+                    ms3, size3, answers[task_id] = client.tool("terminal_turn",
+                                                              {"action": "task_status", "task_id": task_id})
+                    ms += ms3
+                    size += size3
+                result = engine.round(snapshot_from_reads(listing, inspect, answers))  # raises unless complete
                 live_ms.append(ms)
                 live_bytes.append(size)
                 rounds.append(result)
                 line = {"cycle": cycle, "ts": int(time.time()), "scenario": result["scenario"],
-                        "live_call_ms": round(ms, 1), "live_resp_bytes": size,
+                        "live_reads_ms": round(ms, 1), "live_reads_resp_bytes": size,
                         **{m: {"chars": result[m]["chars"], "calls": result[m]["calls"]}
                            for m in ("A_per_item", "B_batched", "C_code_mode")},
                         "gates": result["gates"]}
@@ -164,10 +184,10 @@ def main(argv: list[str] | None = None) -> int:
         engine.close()
     summary = {"status": "OK" if rounds else "NO_DATA", "sessions": len(sessions), "tasks": len(task_ids),
                "cycles_ok": len(rounds), "cycles_failed": errors,
-               "live_calls": 1 + len(rounds) + errors,
-               "live_call_ms": {"p50": round(statistics.median(live_ms), 1) if live_ms else None,
+               "live_calls_per_cycle": 2 + len(task_ids),
+               "live_reads_ms": {"p50": round(statistics.median(live_ms), 1) if live_ms else None,
                                 "max": round(max(live_ms), 1) if live_ms else None},
-               "live_resp_bytes_median": int(statistics.median(live_bytes)) if live_bytes else None,
+               "live_reads_resp_bytes_median": int(statistics.median(live_bytes)) if live_bytes else None,
                **(summarize(rounds) if rounds else {})}
     _write_private(ns.out / "summary.json", json.dumps(summary, indent=2))
     _write_private(ns.out / "summary.md", to_markdown(summary))
@@ -177,8 +197,9 @@ def main(argv: list[str] | None = None) -> int:
 def to_markdown(summary: dict[str, Any]) -> str:
     lines = ["# TokenGuard 24h A/B/C measurement", "",
              f"Cycles ok {summary.get('cycles_ok')}, failed {summary.get('cycles_failed')}; "
-             f"live read calls {summary.get('live_calls')}; gates {summary.get('gates')}.",
-             "Tokens: chars/4 estimate of request+response JSON; actual tokens unavailable on this path.", "",
+             f"live read calls per cycle {summary.get('live_calls_per_cycle')}; gates {summary.get('gates')}.",
+             "Tokens: chars/4 estimate of request args + client-visible response text; actual tokens "
+             "unavailable on this path.", "",
              "| scenario | rounds | A chars | B chars | C chars | C vs A | C vs B | cheapest |",
              "|---|---|---|---|---|---|---|---|"]
     for name, s in (summary.get("scenarios") or {}).items():

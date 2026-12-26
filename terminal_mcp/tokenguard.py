@@ -40,6 +40,17 @@ def _bucket(ts: datetime, period: str) -> str:
     return ts.strftime("%Y-%m")
 
 
+def _window_start(now: datetime, period: str, buckets: int) -> datetime:
+    """Start of the oldest of `buckets` whole calendar buckets (UTC)."""
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "day":
+        return day - timedelta(days=buckets - 1)
+    if period == "week":
+        return day - timedelta(days=day.weekday()) - timedelta(weeks=buckets - 1)
+    month_index = day.year * 12 + (day.month - 1) - (buckets - 1)
+    return day.replace(year=month_index // 12, month=month_index % 12 + 1, day=1)
+
+
 def _pct(values: list[float], q: float) -> float | None:
     if not values:
         return None
@@ -57,7 +68,8 @@ def report(*, db: Path | None = None, period: str = "day", buckets: int = 7,
         raise ValueError("period must be day, week or month")
     path = Path(db) if db else default_path()
     now = now or datetime.now(timezone.utc)
-    start = now - timedelta(days=_PERIOD_DAYS[period] * max(1, buckets))
+    start = _window_start(now, period, max(1, buckets))
+    current = _bucket(now, period)
     if not path.exists():
         return {"status": "NO_DATA", "db_exists": False}
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as conn:
@@ -97,7 +109,7 @@ def report(*, db: Path | None = None, period: str = "day", buckets: int = 7,
         code = sum(v["calls"] for k, v in b["by_kind"].items()
                    if k.split(":", 1)[-1] in CODE_MODE_ACTIONS)
         out.append({
-            "bucket": key, "calls": b["calls"], "errors": b["errors"],
+            "bucket": key, "partial": key == current, "calls": b["calls"], "errors": b["errors"],
             "latency_ms": {"p50": _pct(b["latency"], 0.5), "p95": _pct(b["latency"], 0.95),
                            "mean": round(statistics.fmean(b["latency"]), 1) if b["latency"] else None},
             "measured_calls": b["measured_calls"],
@@ -115,6 +127,8 @@ def report(*, db: Path | None = None, period: str = "day", buckets: int = 7,
             "actual_tokens_source": ACTUAL_TOKENS_SOURCE,
             "context_growth": "est_tokens_per_measured_call = what one call adds to the client's "
                               "context; per-conversation totals are not observable server-side",
+            "note": "all terminal_turn traffic, including any measurement runner's own reads "
+                    "(2-7 calls per 15-minute cycle while it runs)",
             "buckets": out}
 
 
@@ -126,7 +140,7 @@ def to_markdown(rep: dict[str, Any]) -> str:
              "| bucket | calls | errors | p50 ms | p95 ms | measured | est tokens | est tok/call | code mode |",
              "|---|---|---|---|---|---|---|---|---|"]
     for b in rep["buckets"]:
-        lines.append(f"| {b['bucket']} | {b['calls']} | {b['errors']} | {b['latency_ms']['p50']} | "
+        lines.append(f"| {b['bucket']}{' (partial)' if b['partial'] else ''} | {b['calls']} | {b['errors']} | {b['latency_ms']['p50']} | "
                      f"{b['latency_ms']['p95']} | {b['measured_calls']} | {b['est_tokens']} | "
                      f"{b['est_tokens_per_measured_call']} | {b['code_mode_calls']} |")
     return "\n".join(lines) + "\n"

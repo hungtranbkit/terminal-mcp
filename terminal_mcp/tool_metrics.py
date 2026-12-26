@@ -175,12 +175,26 @@ def retention_days() -> float:
     return min(max(days, 1.0), 3650.0)
 
 
-def payload_size(value: Any) -> tuple[int, int] | None:
-    """(chars, utf-8 bytes) of `value` as compact JSON; None if not measurable.
-    Only the numbers are kept -- the payload itself is never stored."""
+def client_text(value: Any) -> str:
+    """The text a client model actually receives for a tool result: the MCP
+    SDK sends non-string results as pydantic_core.to_json(result,
+    fallback=str, indent=2) (mcp/server/mcpserver/utilities/func_metadata.py)."""
+    if isinstance(value, str):
+        return value
     try:
-        text = value if isinstance(value, str) else json.dumps(
-            value, ensure_ascii=False, separators=(",", ":"), default=str)
+        import pydantic_core
+        return pydantic_core.to_json(value, fallback=str, indent=2).decode()
+    except Exception:
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+
+
+def payload_size(value: Any, *, response: bool = False) -> tuple[int, int] | None:
+    """(chars, utf-8 bytes); None if not measurable. A response is sized as
+    the client-visible text (client_text); a request as the compact JSON
+    arguments a client sends. Only numbers are kept, never the payload."""
+    try:
+        text = client_text(value) if response else (value if isinstance(value, str) else json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), default=str))
         return len(text), len(text.encode("utf-8", "replace"))
     except Exception:
         return None
@@ -236,7 +250,7 @@ def instrument(server: Any, store: ToolMetricsStore) -> None:
                     try:
                         latency = (time.perf_counter() - started) * 1000
                         req = payload_size(kwargs)
-                        resp = payload_size(result) if ok else None
+                        resp = payload_size(result, response=True) if ok else None
                         store.record(fn.__name__, _session_of(kwargs), ok, latency,
                                      _action_of(kwargs),
                                      req_chars=req[0] if req else None,

@@ -226,8 +226,12 @@ def is_blocker(value: Any) -> bool:
         return False
     if value.get("input_required") is True or "error" in value or "tail_error" in value:
         return True
-    for key in ("state", "status"):
+    for key in ("state", "status", "task_state"):
         if str(value.get(key) or "").upper() in BLOCKER_STATES:
+            return True
+    # An inspect row can be IDLE while its supervised task waits for a human.
+    for key in ("supervised_task", "lifecycle"):
+        if isinstance(value.get(key), dict) and is_blocker(value[key]):
             return True
     result = value.get("result")
     if isinstance(result, dict):

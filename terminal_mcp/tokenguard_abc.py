@@ -27,13 +27,20 @@ from typing import Any
 
 from .code_mode import WorkflowStore, digest, is_blocker
 from .compact_tools import CompactTerminalTools
+from .tool_metrics import client_text
 
 CHARS_PER_TOKEN = 4
 MODES = ("A_per_item", "B_batched", "C_code_mode")
 
 
 def _size(value: Any) -> int:
+    """Compact JSON chars: the size of request arguments a client sends."""
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str))
+
+
+def _response_size(value: Any) -> int:
+    """Chars of the text the client model receives (the SDK's serializer)."""
+    return len(client_text(value))
 
 
 class _Harness:
@@ -65,7 +72,19 @@ class _Harness:
 
     # direct task store
     def get(self, task_id: str, refresh: bool = False) -> dict[str, Any]:
-        return dict(self.snapshot["tasks"].get(task_id) or {"status": "FAILED", "error": "TASK_NOT_FOUND"})
+        """Same shape as DirectTaskSupervisor.get."""
+        task = self.snapshot["tasks"].get(task_id)
+        if task is None:
+            return {"status": "FAILED", "error": "UNKNOWN_TASK_ID"}
+        return {"status": "OK", "task": dict(task)}
+
+    def annotation(self, target: str) -> dict[str, Any] | None:
+        item = self.snapshot["sessions"].get(target) or {}
+        return item.get("supervised_task")
+
+    def lifecycle(self, target: str) -> Any:
+        item = self.snapshot["sessions"].get(target) or {}
+        return item.get("lifecycle")
 
 
 class ABC:
@@ -80,6 +99,7 @@ class ABC:
             "task_batch_status": lambda ids: {"tasks": [_projection(t, h.snapshot["tasks"].get(t)) for t in ids]},
         })
         self.tools.direct_tasks = h
+        self.tools.lifecycle_lookup = h.lifecycle
         self.ops = [{"id": "sessions", "action": "list_sessions"},
                     {"id": "panes", "action": "inspect", "targets": self.sessions}]
         if self.task_ids:
@@ -95,7 +115,7 @@ class ABC:
 
     def _call(self, **kwargs: Any) -> tuple[int, dict[str, Any]]:
         answer = self.tools.turn(**kwargs)
-        return _size(kwargs) + _size(answer), answer
+        return _size(kwargs) + _response_size(answer), answer
 
     def round(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         self.h.snapshot = snapshot
@@ -170,8 +190,11 @@ class ABC:
                 rows = ((op.get("result") or {}).get("result") or {}).get(key) or []
                 if op.get("unchanged") or i >= len(rows) or rows[i].get("unchanged"):
                     blockers_visible = False
+        expected = {op["id"] for op in self.ops}
+        complete = (c_answer.get("status") == "OK" and set(delivered) == expected
+                    and all(op.get("status") == "OK" and not op.get("result_omitted") for op in delivered.values()))
         return {"equivalent_A_B": equivalent_ab, "equivalent_B_C": equivalent_bc,
-                "blockers_visible_C": blockers_visible}
+                "blockers_visible_C": blockers_visible, "C_complete": complete}
 
     def _scenario(self, snapshot: dict[str, Any]) -> str:
         """idle: nothing the check reads changed; all_active: every pane
@@ -216,40 +239,54 @@ def summarize(rounds: list[dict[str, Any]]) -> dict[str, Any]:
         s["C_saving_vs_B_pct"] = round(100 * (1 - c / b), 1) if b else None
         s["cheapest"] = min(MODES, key=lambda m: s[m]["chars"])
     total_failures = sum(s["gate_failures"] for s in by.values())
-    return {"token_estimate": "chars/4 of request+response JSON (estimate, not provider-measured)",
+    return {"token_estimate": "chars/4 of request args (compact JSON) + the response text the client "
+                              "receives (SDK serializer); estimate, not provider-measured",
             "actual_tokens": None, "scenarios": by, "gate_failures": total_failures,
             "gates": "PASS" if total_failures == 0 else "FAIL"}
 
 
 class IncompleteSnapshot(ValueError):
-    """The live batch did not deliver every op in full; the cycle must not count."""
+    """A live read did not answer OK and in full; the cycle must not count."""
 
 
-def snapshot_from_batch(answer: dict[str, Any]) -> dict[str, Any]:
-    """Build a harness snapshot from ONE live read-only batch answer
-    (ops: sessions=list_sessions, panes=inspect targets, tasks=task_batch_status).
-    Raises IncompleteSnapshot unless every op arrived OK and in full."""
-    delivered = answer.get("ops") if isinstance(answer, dict) else None
-    if not isinstance(delivered, list) or not delivered:
-        raise IncompleteSnapshot("no ops")
-    for op in delivered:
-        result = op.get("result") if isinstance(op, dict) else None
-        if (not isinstance(result, dict) or op.get("status") != "OK" or op.get("unchanged")
-                or op.get("route") or "error" in op or result.get("status") != "OK"):
-            raise IncompleteSnapshot(str(op.get("id") if isinstance(op, dict) else "?"))
-    ops = {op.get("id"): (op.get("result") or {}).get("result") or {} for op in delivered}
-    sessions = {}
-    for row in ops.get("panes", {}).get("targets", []) or []:
+#: Inspect-row fields that are not part of the session status payload.
+_ROW_ONLY = frozenset({"target", "tail", "tail_truncated", "tail_error", "node", "branch", "dirty",
+                       "supervised_task", "lifecycle", "target_type", "session", "error"})
+
+
+def snapshot_from_reads(listing: dict[str, Any], inspect: dict[str, Any],
+                        task_answers: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Build a harness snapshot from plain live reads: terminal_turn
+    list_sessions, ONE inspect targets=[...], and task_status per task id.
+    Raises IncompleteSnapshot unless every read answered OK and in full."""
+    for name, answer in (("sessions", listing), ("panes", inspect)):
+        if not isinstance(answer, dict) or answer.get("status") != "OK" or not isinstance(answer.get("result"), dict):
+            raise IncompleteSnapshot(name)
+    sessions: dict[str, Any] = {}
+    for row in inspect["result"].get("targets") or []:
         if not isinstance(row, dict) or "target" not in row:
             continue
-        status = {k: v for k, v in row.items() if k not in ("target", "tail", "tail_truncated", "error")}
         if "error" in row:
-            status = {"error": row["error"]}
-        sessions[row["target"]] = {"status": status, "tail": row.get("tail") or ""}
-    tasks = {t.get("task_id"): {"state": t.get("state"), "target": t.get("session")}
-             for t in ops.get("tasks", {}).get("tasks", []) or [] if isinstance(t, dict)}
+            sessions[row["target"]] = {"status": {"error": row["error"]}, "tail": ""}
+            continue
+        status = {k: v for k, v in row.items() if k not in _ROW_ONLY}
+        if row.get("node") is not None:
+            status["node_id"] = row["node"]
+        if "branch" in row or "dirty" in row:
+            resource = dict(status.get("resource") or {})
+            resource.setdefault("git", {"branch": row.get("branch"), "dirty": row.get("dirty")})
+            status["resource"] = resource
+        sessions[row["target"]] = {"status": status, "tail": row.get("tail") or "",
+                                   "supervised_task": row.get("supervised_task"),
+                                   "lifecycle": row.get("lifecycle")}
+    tasks: dict[str, Any] = {}
+    for task_id, answer in task_answers.items():
+        task = ((answer or {}).get("result") or {}).get("task") if isinstance(answer, dict) else None
+        if not isinstance(task, dict):
+            raise IncompleteSnapshot("tasks")
+        tasks[task_id] = task
     return {"sessions": sessions, "tasks": tasks,
-            "session_list": list(ops.get("sessions", {}).get("sessions", []) or [])}
+            "session_list": list(listing["result"].get("sessions") or [])}
 
 
 def run_rounds(snapshots: list[dict[str, Any]], sessions: list[str], task_ids: list[str]) -> dict[str, Any]:
@@ -261,4 +298,4 @@ def run_rounds(snapshots: list[dict[str, Any]], sessions: list[str], task_ids: l
     return {"rounds": len(rounds), **summarize(rounds)}
 
 
-__all__ = ["ABC", "run_rounds", "snapshot_from_batch", "summarize", "Path"]
+__all__ = ["ABC", "IncompleteSnapshot", "run_rounds", "snapshot_from_reads", "summarize", "Path"]
