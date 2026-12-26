@@ -1556,6 +1556,37 @@ def test_withdrawn_decision_does_not_block_a_manual_chot(store):
     assert created is True and d["id"] != auto["id"]
 
 
+def test_newest_withdrawn_over_older_acked_same_question_accepts_manual_chot(
+        store, monkeypatch):
+    # Board and record_decision must agree: the board looks at the NEWEST
+    # decision only, so an older acked decision for the same fingerprint must
+    # not swallow the owner's click when the newest one was withdrawn.
+    clock = iter(range(1, 100))
+    monkeypatch.setattr(muse_queue, "_now", lambda: NOW - 1000 + next(clock))
+    store.set_auto_decision(False)
+    store.upsert_lane("lane-loop", title="L", status="blocked", blocker="chờ deploy")
+    manual, _ = store.record_decision("lane", "lane-loop", "approve")   # fp1
+    store.ack_decision(manual["id"])
+    store.upsert_lane("lane-loop", status="blocked", blocker="chờ rollout")  # fp2
+    store.set_auto_decision(True)           # sweeps -> pending auto on fp2
+    auto = next(x for x in store.list_decisions() if x["ref_id"] == "lane-loop")
+    assert auto["auto"] is True
+    store.set_auto_decision(False)          # withdraws it
+    store.upsert_lane("lane-loop", status="blocked", blocker="chờ deploy")   # back to fp1
+    card = _assert_awaiting(_board(store), "lane-loop")
+    assert card["decision"]["id"] == auto["id"] and card["decision"]["withdrawn"] is True
+    rows = len(store.list_decisions(pending_only=False))
+    d, created = store.record_decision("lane", "lane-loop", "reject")
+    assert created is True and d["id"] not in (manual["id"], auto["id"])
+    assert len(store.list_decisions(pending_only=False)) == rows + 1
+    _assert_decided(_board(store), "lane-loop")
+    # Newest acked on the same question still blocks a second chốt.
+    store.ack_decision(d["id"])
+    again, created = store.record_decision("lane", "lane-loop", "approve")
+    assert created is False and again["id"] == d["id"] and again["decision"] == "reject"
+    assert len(store.list_decisions(pending_only=False)) == rows + 1
+
+
 def test_long_title_and_blocker_still_match_after_clip(store):
     long_title = "T" * 290                  # store max 300; card clips to 160
     long_blocker = "chờ deploy " + "B" * 600
@@ -1598,5 +1629,9 @@ def test_null_fingerprint_legacy_decision_matches_on_status_and_title(store):
 def test_html_decided_text_and_local_hide_after_post():
     assert "Thẻ đã chốt chuyển sang Đang chờ kèm lý do" in ACTIVITY_HTML
     assert "var pendingLocal = !!decided[key];" in ACTIVITY_HTML
+    # Local decision is dropped only once the server payload is no longer
+    # decidable (a stale payload with the same decision keeps buttons hidden).
+    assert ("c.decision.id === decided[key].id && !c.decidable) delete decided[key];"
+            in ACTIVITY_HTML)
     assert "unlocks the card" not in ACTIVITY_HTML
     assert "innerHTML" not in ACTIVITY_HTML

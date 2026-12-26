@@ -1116,7 +1116,10 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff;background:#33394a}
     // (pending, or acked with the same fingerprint) comes back in "Đang
     // chờ" with decidable=false; only a NEW question (fingerprint changed,
     // or the auto decision was withdrawn) brings the buttons back.
-    if (decided[key] && c.decision && c.decision.id === decided[key].id) delete decided[key];
+    // Drop the local decision only once the server payload reflects it
+    // (decidable falsy). A stale payload (tab opened before deploy/ack)
+    // may carry the same decision yet decidable=true -- keep hiding then.
+    if (decided[key] && c.decision && c.decision.id === decided[key].id && !c.decidable) delete decided[key];
     var d = decided[key] || c.decision;
     // Until the next poll, a decision this tab just got back (new, or the
     // existing one returned with created=false) hides the buttons.

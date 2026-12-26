@@ -817,14 +817,15 @@ class MuseTaskStore:
         a pending (un-acked) decision, that one is returned unchanged with
         ``created=False`` -- never overwritten, never a second row, even if
         the new request asks for the opposite decision. Same for a card
-        whose question was already answered: an acked, non-withdrawn
-        decision with the card's CURRENT fingerprint is returned as-is
+        whose question was already answered: if the card's NEWEST decision
+        is acked, non-withdrawn and has the card's CURRENT fingerprint, it
+        is returned as-is
         (owner rule 2026-12-26: a decided card is never decided twice -- a
         stale tab clicking again must not add or overturn a decision). A
         new decision is accepted only for a card currently awaiting the
         owner (task waiting_approval; lane waiting_approval/blocked) on a
-        question with no live decision (new fingerprint, or the old one
-        was withdrawn)."""
+        question whose newest decision does not answer it (new fingerprint,
+        or the newest one was withdrawn)."""
         if card_kind not in DECISION_KINDS:
             raise MuseQueueError("INVALID_ARGUMENT",
                                  f"kind must be one of {DECISION_KINDS}")
@@ -855,14 +856,25 @@ class MuseTaskStore:
                         f"{card_kind} {ref_id} is {card['status']}; nothing to decide")
                 fp = card_fingerprint(card_kind, card["status"], card["question"],
                                       card["title"])
-                answered = next((r for r in conn.execute(
+                # Only the card's NEWEST decision can block a manual chốt --
+                # the same rule as activity_board.decision_is_current (pending
+                # already handled above). If the board shows the buttons
+                # (newest withdrawn, or a different question), the owner's
+                # click must take; otherwise the stale-tab loop "click does
+                # nothing, buttons come back" would appear. Auto sweep keeps
+                # scanning ANY live decision for the fingerprint on purpose:
+                # the machine never overturns an earlier answer (even a manual
+                # reject), whereas here the owner clicks by hand on a page that
+                # is inviting the click.
+                latest = conn.execute(
                     "SELECT * FROM owner_decisions WHERE card_kind=? AND ref_id=?"
-                    " AND withdrawn_at IS NULL AND (fingerprint=? OR fingerprint IS NULL)"
-                    " ORDER BY decided_at DESC, id DESC", (card_kind, ref_id, fp))
-                    if decision_answers_card(r, fp, card["status"], card["title"])), None)
-                if answered is not None:
+                    " ORDER BY decided_at DESC, id DESC LIMIT 1",
+                    (card_kind, ref_id)).fetchone()
+                if (latest is not None and latest["withdrawn_at"] is None
+                        and decision_answers_card(latest, fp, card["status"],
+                                                  card["title"])):
                     conn.execute("COMMIT")
-                    return self._row_to_decision(answered), False
+                    return self._row_to_decision(latest), False
                 decision_id = "dec_" + uuid.uuid4().hex[:24]
                 # Manual decisions carry the fingerprint too, so auto-chốt
                 # never re-decides (or overturns) a question the owner
