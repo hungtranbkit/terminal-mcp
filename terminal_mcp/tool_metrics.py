@@ -16,6 +16,7 @@ Nguyen tac: KHONG BAO GIO lam hong mot loi goi tool. Moi loi ghi deu nuot.
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import os
 import sqlite3
@@ -200,6 +201,20 @@ def payload_size(value: Any, *, response: bool = False) -> tuple[int, int] | Non
         return None
 
 
+def sent_arguments(kwargs: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+    """The arguments a client actually sent: the MCP SDK calls a tool with
+    every parameter filled in, so drop the ones still at their default."""
+    sent = {}
+    for name, value in kwargs.items():
+        try:
+            if name in defaults and value == defaults[name]:
+                continue
+        except Exception:  # noqa: BLE001 -- uncomparable: count it
+            pass
+        sent[name] = value
+    return sent
+
+
 def _action_of(kwargs: dict[str, Any]) -> str | None:
     """Hanh vi cu the ben trong mot tool da nang."""
     for key in _ACTION_KEYS:
@@ -232,6 +247,12 @@ def instrument(server: Any, store: ToolMetricsStore) -> None:
         decorate = original(*t_args, **t_kwargs)
 
         def wrap(fn: Callable) -> Callable:
+            try:
+                defaults = {name: p.default for name, p in inspect.signature(fn).parameters.items()
+                            if p.default is not inspect.Parameter.empty}
+            except (TypeError, ValueError):
+                defaults = {}
+
             @functools.wraps(fn)
             def inner(*args: Any, **kwargs: Any) -> Any:
                 started = time.perf_counter()
@@ -249,7 +270,7 @@ def instrument(server: Any, store: ToolMetricsStore) -> None:
                     # lam hong mot loi goi tool that.
                     try:
                         latency = (time.perf_counter() - started) * 1000
-                        req = payload_size(kwargs)
+                        req = payload_size(sent_arguments(kwargs, defaults))
                         resp = payload_size(result, response=True) if ok else None
                         store.record(fn.__name__, _session_of(kwargs), ok, latency,
                                      _action_of(kwargs),

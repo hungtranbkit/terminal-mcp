@@ -229,8 +229,9 @@ def is_blocker(value: Any) -> bool:
     for key in ("state", "status", "task_state"):
         if str(value.get(key) or "").upper() in BLOCKER_STATES:
             return True
-    # An inspect row can be IDLE while its supervised task waits for a human.
-    for key in ("supervised_task", "lifecycle"):
+    # An inspect row can be IDLE while its supervised task waits for a human;
+    # a task_status answer carries the task record under `task`.
+    for key in ("supervised_task", "lifecycle", "task"):
         if isinstance(value.get(key), dict) and is_blocker(value[key]):
             return True
     result = value.get("result")

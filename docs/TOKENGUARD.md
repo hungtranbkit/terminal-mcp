@@ -4,7 +4,7 @@
 
 | Quantity | Where | Label |
 |---|---|---|
-| Request / response payload chars and bytes, per tool call | `tool_metrics` (`tool_calls.db`, new columns `req_chars`, `resp_chars`, `resp_bytes`) | measured |
+| Request / response payload chars and bytes, per tool call | `tool_metrics` (`tool_calls.db`, new columns `req_chars`, `resp_chars`, `resp_bytes`): request = arguments the client sent (compact JSON, parameters left at their default not counted); response = the text the client model receives (the MCP SDK's `to_json(indent=2)`) | measured |
 | Tool calls, errors, latency (p50/p95/mean) | `tool_metrics` (existing) | measured |
 | Tokens | `chars / 4` of request + response JSON | **estimated** — never called "actual" |
 | Actual tokens | only where a provider reports usage; the MCP tool path has none | `actual_tokens: null` + reason |
@@ -59,15 +59,20 @@ partial / all-active plan).
      python -m scripts.benchmark.tokenguard_live_runner --out <private dir> \
        --prefix zgh- --interval 900 --duration 86400 --tasks-db <direct_tasks.db>
    ```
-   * one read-only `terminal_turn batch` call per 15 min (96 / 24 h) + one
-     `list_sessions` at start; no input, no session/task/workflow writes, no
-     model or paid API calls; ≤ 25 sessions;
+   * per 15-minute cycle, plain read-only `terminal_turn` calls: `list_sessions`,
+     ONE `inspect targets=[...]` (default ≤ 8 panes, `--max-sessions`, hard cap
+     25) and `task_status` per running task (≤ 5) — 2–7 calls per cycle,
+     ~190–670 per 24 h, plus one `list_sessions` at start. Separate calls, so no
+     batch budget can cut a snapshot short (measured on the production
+     controller: inspect of 3 remote panes ~6–9 s). No input, no
+     session/task/workflow writes, no model or paid API calls;
    * persists numbers only (chmod 600): `cycles.jsonl`, `summary.json`, `summary.md`.
 3. **Abort** (SIGTERM; the runner writes its summary and exits) if a cycle
    call exceeds 10 s p50, any ZGH lane reports interference, or the host is
    under pressure. Nothing to roll back: the runner holds no state on the server.
 4. **Report** after 24 h: runner `summary.md` (A/B/C by observed scenario, gates)
-   plus `python -m terminal_mcp.tokenguard report --period day --buckets 1`
-   (real client traffic sizes/latency).
+   plus `python -m terminal_mcp.tokenguard report --period day --buckets 2`
+   (both UTC days the run spans; all terminal_turn traffic including the
+   runner's own reads, which its summary counts).
 5. **Rollback of the change itself:** redeploy the previous release. The new
    telemetry columns are additive and ignored by older code.

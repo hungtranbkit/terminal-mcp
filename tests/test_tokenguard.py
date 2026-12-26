@@ -357,3 +357,35 @@ def test_runner_reinitializes_once_after_a_controller_restart(fake_mcp, tmp_path
     monkeypatch.setattr(client, "_post", post)
     _, _, answer = client.tool("terminal_turn", {"action": "list_sessions"})
     assert answer["status"] == "OK" and calls.count("initialize") == 2
+
+
+# --- review round 3 -------------------------------------------------------------
+
+@pytest.mark.parametrize("state", ["WAITING_INPUT", "BLOCKED", "FAILED", "STUCK_COMPOSER", "DISPATCH_UNCERTAIN"])
+def test_a_blocked_task_status_op_is_never_unchanged(state, tmp_path):
+    from tests.test_compact_tools import service
+    compact, _, _ = service(tmp_path / "j.db")
+
+    class Tasks:
+        def get(self, task_id, refresh=True):
+            return {"status": "OK", "task": {"task_id": task_id, "state": state}}
+    compact.direct_tasks = Tasks()
+    ops = [{"id": "t", "action": "task_status", "task_id": "dt_1"}]
+    first = compact.turn(action="batch", args={"ops": ops, "since_etag": None})
+    again = compact.turn(action="batch", args={"ops": ops, "since_etag": first["etag"]})
+    assert "unchanged" not in again["ops"][0] and state in json.dumps(again["ops"][0]["result"])
+
+
+def test_request_size_counts_only_arguments_the_client_sent(tmp_path):
+    store = tool_metrics.ToolMetricsStore(tmp_path / "m.db")
+    server = _Server()
+    tool_metrics.instrument(server, store)
+
+    @server.tool()
+    def terminal_turn(action, target=None, tail_lines=20, compact=True, args=None):
+        return {"status": "OK"}
+    # the SDK fills every parameter in
+    terminal_turn(action="inspect", target="s", tail_lines=20, compact=True, args=None)
+    with sqlite3.connect(tmp_path / "m.db") as conn:
+        req = conn.execute("SELECT req_chars FROM tool_calls").fetchone()[0]
+    assert req == len('{"action":"inspect","target":"s"}')
