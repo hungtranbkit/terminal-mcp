@@ -191,7 +191,30 @@ decided_by, the card's status/title at decision time.
 At most one **pending** decision per card: a double click or a resend --
 even one asking the opposite -- returns the first decision unchanged. The
 card then shows "Anh đã chốt: làm/không làm lúc HH:MM" and the buttons go
-away until Muse acks it.
+away.
+
+**A decided card is never shown as undecided** (owner 2026-12-26: "đã chốt
+thì ẩn nút, hiện trạng thái đang chờ gì"). A task/lane still in a
+decidable status whose current question already has a decision moves from
+"Cần anh chốt" to **"Đang chờ"**, without buttons, showing when and how it
+was decided ("Anh đã chốt: … lúc HH:MM" / "Đã auto chốt lúc HH:MM theo ủy
+quyền của anh", "· Muse đã xử lý" once acked) and a `wait_reason`:
+
+| State | wait_reason |
+|---|---|
+| decision pending (Muse not acked yet) | "Đã chốt — đang chờ Muse xử lý" (+ " · bước tiếp: <next_step>" for operator tier) |
+| acked; blocker/next_step/stage mentions bundle / cổng quyền | "Đã chốt — đang chờ xác nhận bundle trong Muse" |
+| acked; mentions bằng chứng / report / báo cáo / verify / nghiệm thu | "Đã chốt — đang chờ bằng chứng/báo cáo" |
+| acked; mentions chốt riêng / ngoài trang | "Đã chốt — đang chờ chốt riêng trong Muse" |
+| acked; otherwise | "Đã chốt — đang chờ: <next_step>", else "Đã chốt — đang chờ xử lý: <blocker/approval_note>", else "Đã chốt — đang chờ Muse cập nhật trạng thái" |
+
+Below operator tier the acked reason is always the generic last one (no
+blocker/next_step text). "Current question" = a pending decision (any
+fingerprint), or an acked, non-withdrawn one whose fingerprint (see Auto
+chốt below; computed from the raw row, not the clipped card text) equals
+the card's now; a legacy row with no fingerprint matches on the
+status + title it recorded. Failed tasks and sessions waiting for input
+stay in "Cần anh chốt" as before.
 
 **Muse sync loop** (on each poll, alongside `count-queued`):
 
@@ -214,8 +237,13 @@ ssh <hp> 'terminal-mcp-muse-queue decisions-ack --id dec_... --note "đã merge 
   `decisions-ack`. Ack is idempotent (`already_acked: true` on repeat) and
   keeps the first ack's time/note. `decisions-list --all` includes acked
   decisions for history.
-- Once acked, if the same task/lane comes back to "Cần anh chốt" for a new
-  question, the buttons return and a new decision may be recorded.
+- Once acked, the card stays in "Đang chờ" while it waits on the same
+  question; `POST .../decision` for it (e.g. from a stale tab) returns the
+  existing decision with `created: false` and writes nothing -- a decision
+  is never duplicated or reversed this way. Only a **new question** (the
+  fingerprint changed: status, blocker/approval_note or title), or a
+  withdrawn auto decision, puts the card back in "Cần anh chốt" with the
+  buttons (and, with auto chốt on, it is auto-chốt'd again at once).
 
 ## Auto chốt (owner delegation 2026-12-25)
 
@@ -242,7 +270,7 @@ What it does:
   stores a fingerprint of the card: kind + status + blocker (lane) /
   approval_note (task) + title -- not stage/next_step/heartbeat. After
   Muse acks, a card still waiting on the same fingerprint is not auto-chốt'd
-  again (the manual buttons return for an override). A real change of
+  again and stays in "Đang chờ" without buttons. A real change of
   blocker/approval_note (or title/status) is a new question and is
   auto-chốt'd again. Decisions recorded before this feature were given the
   fingerprint of their card's state at migration time.

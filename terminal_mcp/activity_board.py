@@ -51,6 +51,7 @@ import uuid
 from typing import Any, Iterable
 from urllib.parse import quote
 
+from .muse_queue import card_fingerprint, decision_answers_card
 from .terminal_wall import _epoch
 
 COLUMNS = ("needs_owner", "running", "waiting", "done")
@@ -181,6 +182,24 @@ def _card(*, kind: str, source_label: str, title: str, status: str,
 
 # -- Muse tasks ---------------------------------------------------------------
 
+# Internal, never in the payload (popped by _attach_decisions): the RAW
+# values a decision is matched against. Card title/blocker are clipped for
+# display (160/300 chars), so the fingerprint must come from the row itself
+# -- the same muse_queue.card_fingerprint the store writes -- or a long
+# title would look like a "new question" and bring the buttons back.
+_BASIS_KEY = "_decision_basis"
+
+
+def _decision_basis(kind: str, row: dict[str, Any], question_col: str) -> dict[str, Any]:
+    status = row.get("status")
+    return {_BASIS_KEY: {
+        "fingerprint": card_fingerprint(kind, status, row.get(question_col), row.get("title")),
+        "status": status, "title": row.get("title"),
+        # wait_reason keyword source (raw, never shown as-is).
+        "question": row.get(question_col), "next_step": row.get("next_step"),
+        "stage": row.get("stage")}}
+
+
 def _muse_task_cards(tasks: list[dict[str, Any]], now: float,
                      include_previews: bool) -> list[tuple[str, dict[str, Any]]]:
     out: list[tuple[str, dict[str, Any]]] = []
@@ -233,7 +252,8 @@ def _muse_task_cards(tasks: list[dict[str, Any]], now: float,
             badges=badges, blocker=blocker, progress_latest=progress, ref_id=task_id,
             include_previews=include_previews,
             wait_reason="Chờ Muse nhận" if status == "queued" else None,
-            waiting_since=updated)))
+            waiting_since=updated,
+            **_decision_basis("task", task, "approval_note"))))
     return out
 
 
@@ -304,7 +324,8 @@ def _lane_cards(lanes: list[dict[str, Any]], now: float,
             waiting_since=updated,
             # Only "hatch://chat" / "hatch://thread/<uuid>" -- see
             # lane_chat_url; the JS re-checks the prefix before linking.
-            chat_url=lane_chat_url(lane.get("chat_id")))))
+            chat_url=lane_chat_url(lane.get("chat_id")),
+            **_decision_basis("lane", lane, "blocker"))))
     return out
 
 
@@ -609,24 +630,100 @@ def public_decision(d: dict[str, Any], include_previews: bool) -> dict[str, Any]
     }
 
 
+def decision_is_current(found: dict[str, Any] | None, basis: dict[str, Any]) -> bool:
+    """Has the card's CURRENT question already been decided?
+
+    * pending (not acked; a withdrawn one is never pending): yes, whatever
+      the fingerprint -- the pending unique index blocks a second one and
+      the owner must not be asked again;
+    * acked, not withdrawn, same question (fingerprint; NULL-fingerprint
+      legacy rows: status + title, see muse_queue.decision_answers_card):
+      yes;
+    * withdrawn (auto switched off before Muse acked), a changed question,
+      or no decision at all: no -- the card awaits the owner."""
+    if not found:
+        return False
+    if found.get("pending"):
+        return True
+    if found.get("withdrawn"):
+        return False
+    return decision_answers_card(found, basis["fingerprint"], basis["status"],
+                                 basis["title"])
+
+
+_WAIT_BUNDLE = re.compile(r"bundle|cổng quyền|cong quyen", re.I)
+_WAIT_EVIDENCE = re.compile(
+    r"bằng chứng|bang chung|evidence|report|báo cáo|bao cao|verify|nghiệm thu|nghiem thu",
+    re.I)
+_WAIT_PRIVATE = re.compile(r"chốt riêng|chot rieng|ngoài trang|ngoai trang", re.I)
+
+
+def decided_wait_reason(found: dict[str, Any], basis: dict[str, Any],
+                        include_previews: bool) -> str:
+    """Plain-Vietnamese "đang chờ gì" for a card whose question is decided.
+    Below operator tier no blocker / next_step text (nor anything derived
+    from it) is used -- the same tier as a task card's blocker."""
+    if found.get("pending"):
+        reason = "Đã chốt — đang chờ Muse xử lý"
+        step = _clip(basis.get("next_step"), 160) if include_previews else None
+        return f"{reason} · bước tiếp: {step}" if step else reason
+    if not include_previews:
+        return "Đã chốt — đang chờ Muse cập nhật trạng thái"
+    text = " ".join(str(basis.get(k) or "") for k in ("question", "next_step", "stage"))
+    if _WAIT_BUNDLE.search(text):
+        return "Đã chốt — đang chờ xác nhận bundle trong Muse"
+    if _WAIT_EVIDENCE.search(text):
+        return "Đã chốt — đang chờ bằng chứng/báo cáo"
+    if _WAIT_PRIVATE.search(text):
+        return "Đã chốt — đang chờ chốt riêng trong Muse"
+    step = _clip(basis.get("next_step"), 160)
+    if step:
+        return f"Đã chốt — đang chờ: {step}"
+    blocker = _clip(basis.get("question"), 160)
+    if blocker:
+        return f"Đã chốt — đang chờ xử lý: {blocker}"
+    return "Đã chốt — đang chờ Muse cập nhật trạng thái"
+
+
 def _attach_decisions(placed: list[tuple[str, dict[str, Any]]],
                       decisions: dict[tuple[str, str], dict[str, Any]],
-                      include_previews: bool) -> None:
+                      include_previews: bool) -> list[tuple[str, dict[str, Any]]]:
     """Every Muse task/lane card gets ``decision`` (its newest owner
-    decision or None) and ``decision_kind``; a needs_owner card still
-    awaiting the owner, with no pending decision, gets ``decidable=True``
-    -- only for operator-tier readers, the only ones the POST accepts."""
+    decision or None) and ``decision_kind``. Returns the new placement.
+
+    A card in a decidable status (task waiting_approval; lane
+    waiting_approval/blocked) whose current question is already decided
+    (decision_is_current) leaves "Cần anh chốt" for "Đang chờ", with no
+    buttons and a ``wait_reason`` saying what it now waits for (owner
+    2026-12-26: "đã chốt thì ẩn nút, hiện trạng thái đang chờ gì"). A card
+    still awaiting the owner gets ``decidable=True`` -- only for
+    operator-tier readers, the only ones the POST accepts."""
+    out: list[tuple[str, dict[str, Any]]] = []
     for column, card in placed:
         kind = _DECISION_CARD_KINDS.get(card.get("kind"))
         if kind is None:
+            out.append((column, card))
             continue
+        basis = card.pop(_BASIS_KEY, None) or {}
         found = decisions.get((kind, str(card.get("ref_id"))))
         card["decision_kind"] = kind
         card["decision"] = public_decision(found, include_previews) if found else None
-        card["decidable"] = bool(
-            include_previews and column == "needs_owner"
-            and card.get("status") in _DECIDABLE[kind]
-            and not (found and found.get("pending")))
+        awaiting = column == "needs_owner" and card.get("status") in _DECIDABLE[kind]
+        if awaiting and basis and decision_is_current(found, basis):
+            column = "waiting"
+            awaiting = False
+            card["status_label"] = "Đã chốt, đang chờ"
+            card["wait_reason"] = decided_wait_reason(found, basis, include_previews)
+            if not include_previews and kind == "task":
+                card["blocker"] = None  # was the "Chờ anh duyệt" placeholder
+        card["decidable"] = bool(include_previews and awaiting)
+        out.append((column, card))
+    return out
+
+
+def _drop_internal(placed: list[tuple[str, dict[str, Any]]]) -> None:
+    for _column, card in placed:
+        card.pop(_BASIS_KEY, None)
 
 
 # Needs-owner cards auto-chốt never touches, and why (shown on the card).
@@ -713,9 +810,11 @@ def build_activity_payload(*, muse_store: Any, live_snapshot: dict[str, Any] | N
         latest_decisions = getattr(muse_store, "latest_decisions", None)
         if callable(latest_decisions):
             try:
-                _attach_decisions(placed, latest_decisions() or {}, include_previews)
+                placed = _attach_decisions(placed, latest_decisions() or {},
+                                           include_previews)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"owner_decisions: không đọc được ({_err_text(exc)})")
+        _drop_internal(placed)
 
     seen_task_ids: set[str] = set()
     hidden: dict[tuple[str, str], int] = {}
@@ -982,8 +1081,8 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff;background:#33394a}
       box.appendChild(b);
     }
     box.appendChild(el("span", "act-auto-help", on
-      ? "Thẻ Muse chờ duyệt (task chờ duyệt, lane bị chặn/chờ duyệt) tự chốt làm theo ủy quyền của anh 25/12/2026. Task lỗi và session chờ nhập vẫn cần anh. Tắt: quyết định auto Muse chưa xử lý sẽ được rút lại, nút bấm tay hiện lại."
-      : "Đang tắt: thẻ Cần anh chốt chờ anh bấm tay. Bật lại: các thẻ đủ điều kiện được auto chốt ngay."));
+      ? "Thẻ Muse chờ duyệt (task chờ duyệt, lane bị chặn/chờ duyệt) tự chốt làm theo ủy quyền của anh 25/12/2026. Thẻ đã chốt chuyển sang Đang chờ kèm lý do; chỉ việc chưa chốt mới ở Cần anh chốt. Task lỗi và session chờ nhập vẫn cần anh. Tắt: quyết định auto Muse chưa xử lý sẽ được rút lại, nút bấm tay hiện lại."
+      : "Đang tắt: thẻ chưa chốt ở Cần anh chốt chờ anh bấm tay; thẻ đã chốt ở Đang chờ kèm lý do. Bật lại: các thẻ đủ điều kiện được auto chốt ngay."));
     if (autoErr) box.appendChild(el("span", "act-dec-err", autoErr));
   }
   function setAuto(enabled){
@@ -1012,11 +1111,19 @@ font:600 14px system-ui,sans-serif;cursor:pointer;color:#fff;background:#33394a}
   }
   function renderDecision(card, c){
     var key = c.decision_kind + ":" + c.ref_id;
-    // Server caught up with what this tab POSTed: trust the server again
-    // (so an acked decision unlocks the card if it needs a new chốt).
-    if (decided[key] && c.decision && c.decision.id === decided[key].id) delete decided[key];
+    // Server caught up with what this tab POSTed: trust the server again.
+    // The server decides placement: a card whose question is decided
+    // (pending, or acked with the same fingerprint) comes back in "Đang
+    // chờ" with decidable=false; only a NEW question (fingerprint changed,
+    // or the auto decision was withdrawn) brings the buttons back.
+    // Drop the local decision only once the server payload reflects it
+    // (decidable falsy). A stale payload (tab opened before deploy/ack)
+    // may carry the same decision yet decidable=true -- keep hiding then.
+    if (decided[key] && c.decision && c.decision.id === decided[key].id && !c.decidable) delete decided[key];
     var d = decided[key] || c.decision;
-    var pendingLocal = decided[key] && decided[key].pending;
+    // Until the next poll, a decision this tab just got back (new, or the
+    // existing one returned with created=false) hides the buttons.
+    var pendingLocal = !!decided[key];
     var box = el("div", "act-dec");
     if (d){
       var shown = el("div", "act-dec-done " + decisionClass(d),
