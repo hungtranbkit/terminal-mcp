@@ -418,3 +418,81 @@ def test_a_task_that_disappears_mid_run_does_not_void_the_cycle():
     assert snap["tasks"] == {} and snap["tasks_unreadable"] == 1
     out = run_rounds([_snap(0), {**_snap(0), "tasks": {}}], NAMES, ["dt_a"])
     assert out["gates"] == "PASS"                                  # the vanished task is shown in full
+
+
+# --- review round 6 -------------------------------------------------------------
+
+@pytest.mark.parametrize("answer", [
+    {"status": "OK", "result": {"task": {"state": "DONE", "attention_state": "POST_COMPLETION_ADVISORY"}}},
+    {"status": "OK", "result": [{"node_id": "n", "status": "degraded"}]},
+    {"status": "OK", "result": [{"node_id": "n", "status": "online", "health_state": "AUTH_EXPIRED"}]},
+])
+def test_attention_and_health_signals_are_blockers_for_router_and_gate(answer):
+    from terminal_mcp.tokenguard_abc import looks_blocked
+    assert cm.is_blocker(answer) and looks_blocked(answer)
+
+
+@pytest.mark.parametrize("answer", [
+    {"status": "OK", "result": {"task": {"state": "DONE", "attention_state": "NONE"}}},
+    {"status": "OK", "result": [{"node_id": "n", "status": "online", "health_state": "EXECUTION_OK"}]},
+])
+def test_healthy_attention_and_health_are_not_blockers(answer):
+    from terminal_mcp.tokenguard_abc import looks_blocked
+    assert not cm.is_blocker(answer) and not looks_blocked(answer)
+
+
+def test_a_transient_task_read_error_voids_the_cycle():
+    from terminal_mcp.tokenguard_abc import IncompleteSnapshot, snapshot_from_reads
+    ok = ({"status": "OK", "result": {"sessions": []}}, {"status": "OK", "result": {"targets": []}})
+    with pytest.raises(IncompleteSnapshot):
+        snapshot_from_reads(*ok, {"dt_a": {"status": "FAILED", "error": "UNPARSEABLE_TOOL_RESULT"}})
+    nested = snapshot_from_reads(*ok, {"dt_a": {"status": "OK", "result": {"status": "FAILED",
+                                                                           "error": "UNKNOWN_TASK_ID"}}})
+    assert nested["tasks_unreadable"] == 1
+
+
+def test_tail_error_survives_the_replay():
+    from terminal_mcp.tokenguard_abc import snapshot_from_reads
+    snap = snapshot_from_reads({"status": "OK", "result": {"sessions": []}},
+                               {"status": "OK", "result": {"targets": [
+                                   {"target": "s0", "state": "IDLE", "tail": "", "tail_error": "CAPTURE_FAILED"}]}},
+                               {})
+    engine = ABC(["s0"], [])
+    try:
+        engine.round(snap)
+        assert "CAPTURE_FAILED" in json.dumps(engine.view.get("panes"))
+    finally:
+        engine.close()
+
+
+def test_the_a_b_gate_compares_task_fields():
+    engine = ABC(NAMES, ["dt_a"])
+    try:
+        snap = _snap(0)
+        snap["tasks"] = {"dt_a": {"state": "RUNNING", "target": "s0"}}
+        r = engine.round(snap)
+        assert r["gates"]["equivalent_A_B"]
+        engine.h.snapshot["tasks"]["dt_a"]["state"] = "FAILED"   # B/C now differ from what A read
+        a_tasks = {"dt_a": {"state": "RUNNING", "target": "s0"}}
+        b = engine._call(action="task_batch_status", task_ids=["dt_a"])[1]
+        panes = engine._call(action="inspect", targets=NAMES)[1]
+        a_rows = {r["target"]: r for r in panes["result"]["targets"]}
+        same = {"dt_a": {"state": "FAILED", "target": "s0"}}
+        bundle = {"sessions": None, "panes": panes, "tasks": b}
+        assert engine._gates(a_rows, same, bundle, {"ops": []})["equivalent_A_B"]
+        assert not engine._gates(a_rows, a_tasks, bundle, {"ops": []})["equivalent_A_B"]
+    finally:
+        engine.close()
+
+
+def test_delta_cache_bounds_total_digests_and_sweeps_expired():
+    now = [0.0]
+    cache = cm.DeltaCache(max_entries=100, ttl_seconds=10, clock=lambda: now[0], max_digests=50)
+    big = cache.put({f"k{i}": "d" for i in range(60)})
+    assert cache.get(big) == {}                                     # oversize: never stored
+    tags = [cache.put({f"r{n}k{i}": "d" for i in range(20)}) for n in range(3)]
+    assert cache.get(tags[0]) == {} and cache.get(tags[2])          # oldest evicted at 60 > 50
+    assert cache._held <= 50
+    now[0] = 100.0
+    cache.put({"x": "y"})
+    assert cache._held == 1                                         # expired entries swept on put

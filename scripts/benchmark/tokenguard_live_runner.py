@@ -143,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     task_ids = running_task_ids(ns.tasks_db, sessions)
     engine = ABC(sessions, task_ids)
-    rounds, live_ms, live_bytes, errors = [], [], [], 0
+    rounds, live_ms, live_bytes, errors, unreadable = [], [], [], 0, 0
     try:
         for cycle in range(cycles):
             if stop["now"]:
@@ -160,12 +160,15 @@ def main(argv: list[str] | None = None) -> int:
                                                               {"action": "task_status", "task_id": task_id})
                     ms += ms3
                     size += size3
-                result = engine.round(snapshot_from_reads(listing, inspect, answers))  # raises unless complete
+                snapshot = snapshot_from_reads(listing, inspect, answers)  # raises unless complete
+                result = engine.round(snapshot)
+                unreadable += snapshot["tasks_unreadable"]
                 live_ms.append(ms)
                 live_bytes.append(size)
                 rounds.append(result)
                 line = {"cycle": cycle, "ts": int(time.time()), "scenario": result["scenario"],
                         "live_reads_ms": round(ms, 1), "live_reads_resp_bytes": size,
+                        "tasks_unreadable": snapshot["tasks_unreadable"],
                         **{m: {"chars": result[m]["chars"], "calls": result[m]["calls"]}
                            for m in ("A_per_item", "B_batched", "C_code_mode")},
                         "gates": result["gates"]}
@@ -183,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         engine.close()
     summary = {"status": "OK" if rounds else "NO_DATA", "sessions": len(sessions), "tasks": len(task_ids),
-               "cycles_ok": len(rounds), "cycles_failed": errors,
+               "cycles_ok": len(rounds), "cycles_failed": errors, "task_reads_unknown": unreadable,
                "live_calls_per_cycle": 2 + len(task_ids),
                "live_reads_ms": {"p50": round(statistics.median(live_ms), 1) if live_ms else None,
                                 "max": round(max(live_ms), 1) if live_ms else None},

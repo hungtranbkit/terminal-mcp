@@ -37,10 +37,13 @@ Blockers are **always** returned in full. The check scans the whole op answer
 (pane text excluded): a blocker state (`WAITING_INPUT`, `WAITING_APPROVAL`,
 `BLOCKED`, `STUCK_COMPOSER`, `DISPATCH_UNCERTAIN`, `FAILED`, `ERROR`, `NEEDS_*`,
 `RECOVERY_REQUIRED`, `OFFLINE`, `UNREACHABLE`, and the queue's `PAUSED` /
-`WAITING_SESSION` / `DELIVERY_UNKNOWN`) under `state` / `status` / `task_state` / `lifecycle_state`,
-`input_required: true`, `requires_user_action: true`, or a non-empty
+`WAITING_SESSION` / `DELIVERY_UNKNOWN`, `DEGRADED`, `POST_COMPLETION_ADVISORY`) under `state` / `status` / `task_state` / `lifecycle_state`,
+`input_required: true`, `requires_user_action: true`, an `attention_state` other
+than `NONE`, a `health_state` other than `EXECUTION_OK`, or a non-empty
 `error` / `tail_error` / `last_error` / `dispatch_blocker` anywhere in it. It is
-deliberately broad: a false positive only sends that op in full.
+deliberately broad: a false positive only sends that op in full. A pane whose
+state is only `UNKNOWN` (for example a dead pane) is not a blocker by itself:
+it is still re-sent whenever it changes.
 
 **Compact form** — `args.since_etag` (null on the first call) replaces the digest
 map in both directions with one short etag and enables row-level delta. The
@@ -56,7 +59,10 @@ real `turn()` on one in-memory snapshot per round — A per-item calls, B the be
 existing batched calls, C one `workflow_run` with `since_etag` — and gates each
 round: A rows == B rows, C reconstructed == B, C complete (status OK, every op
 delivered), and every blocker visible in C — judged by the gate's own text scan
-of B's answer, independent of the router's classifier.
+of B's answer, independent of the router's classifier. A reads full task records
+(`task_status`); B and C read the production 5-field projection
+(`task_batch_status`): the A/B gate compares A projected to those fields, and the
+C-vs-A figure therefore includes fields C does not return.
 Offline: `python -m scripts.benchmark.tokenguard_abc_bench FIXTURE` (idle /
 partial / all-active plan).
 

@@ -994,7 +994,7 @@ Direct actions:
                 checks; per op include/exclude (plain substrings) and max_chars filter
                 pane text; pass the answer's `digests` back as args.since (or use
                 args.since_etag, null first, for one short etag) and unchanged ops return
-                {unchanged: true}; multi-target ops return only changed rows; blockers are
+                {unchanged: true}; with since_etag multi-target ops return only changed rows; blockers are
                 always shown in full. describe (args.name) explains any action.
   workflow_save/workflow_run/workflow_list/workflow_delete  a named batch stored
                 durably for any client; workflow_run (args.name, args.since_etag) runs

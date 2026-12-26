@@ -218,7 +218,10 @@ BLOCKER_STATES = frozenset({"WAITING_INPUT", "WAITING_APPROVAL", "BLOCKED", "STU
                             "DISPATCH_UNCERTAIN", "FAILED", "ERROR", "NEEDS_INPUT", "NEEDS_HUMAN",
                             "NEEDS_REWORK", "NEEDS_DECISION", "RECOVERY_REQUIRED", "OFFLINE", "UNREACHABLE",
                             # queue statuses the queue service itself flags for attention
-                            "PAUSED", "WAITING_SESSION", "DELIVERY_UNKNOWN"})
+                            "PAUSED", "WAITING_SESSION", "DELIVERY_UNKNOWN",
+                            "DEGRADED", "POST_COMPLETION_ADVISORY"})
+#: Fields whose every value except the healthy one needs attention.
+_HEALTHY = {"attention_state": "NONE", "health_state": "EXECUTION_OK"}
 _STATE_KEYS = ("state", "status", "task_state", "lifecycle_state")
 _PROBLEM_KEYS = ("error", "tail_error", "last_error", "dispatch_blocker")
 #: Pane text is untrusted program output: never interpreted as a state.
@@ -245,6 +248,9 @@ def is_blocker(value: Any, _depth: int = 0) -> bool:
             return True
     for key in _STATE_KEYS:
         if str(value.get(key) or "").upper() in BLOCKER_STATES:
+            return True
+    for key, healthy in _HEALTHY.items():
+        if value.get(key) and str(value[key]).upper() != healthy:
             return True
     return any(is_blocker(v, _depth + 1) for k, v in value.items()
                if k not in _SKIP_KEYS and isinstance(v, (dict, list)))
@@ -364,27 +370,42 @@ class DeltaCache:
     in memory; an unknown or evicted etag simply means full answers."""
 
     def __init__(self, max_entries: int = 1024, ttl_seconds: float = 86400.0,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, max_digests: int = 100_000) -> None:
         self.max_entries, self.ttl, self.clock = max_entries, ttl_seconds, clock
+        self.max_digests = max_digests          # total digests held (bounds memory, ~10 MiB)
         self._lock = threading.Lock()
         self._items: dict[str, tuple[float, dict[str, str]]] = {}
+        self._held = 0
+
+    def _drop(self, etag: str) -> None:
+        item = self._items.pop(etag, None)
+        if item is not None:
+            self._held -= len(item[1])
 
     def put(self, digests: dict[str, str]) -> str:
         etag = hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()[:20]
+        if len(digests) > self.max_digests:
+            return etag                         # not kept: the next call is simply answered in full
         with self._lock:
-            self._items.pop(etag, None)
-            self._items[etag] = (self.clock(), dict(digests))
-            while len(self._items) > self.max_entries:
-                self._items.pop(next(iter(self._items)))
+            now = self.clock()
+            for old in [e for e, (t, _) in self._items.items() if now - t > self.ttl]:
+                self._drop(old)
+            self._drop(etag)
+            self._items[etag] = (now, dict(digests))
+            self._held += len(digests)
+            while self._items and (len(self._items) > self.max_entries or self._held > self.max_digests):
+                self._drop(next(iter(self._items)))
         return etag
 
     def get(self, etag: Any) -> dict[str, str]:
         if not isinstance(etag, str) or not etag:
             return {}
         with self._lock:
-            item = self._items.pop(etag, None)
+            item = self._items.get(etag)
             if item is None or self.clock() - item[0] > self.ttl:
+                self._drop(etag)
                 return {}
+            self._items.pop(etag)
             self._items[etag] = item            # most recently used last
             return dict(item[1])
 

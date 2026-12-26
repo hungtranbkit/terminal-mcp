@@ -64,6 +64,8 @@ class _Harness:
         item = self.snapshot["sessions"].get(session)
         if item is None:
             return {"error": "SESSION_NOT_FOUND", "session": session}
+        if item.get("tail_error"):
+            return {"error": item["tail_error"], "session": session}
         text = "\n".join(str(item.get("tail") or "").splitlines()[-lines:])
         return {"session": session, "output": text, "lines_requested": lines, "truncated": False}
 
@@ -128,8 +130,10 @@ class ABC:
         for name in self.sessions:
             c, ans = self._call(action="inspect", target=name); chars += c; calls += 1
             a_rows[name] = (ans.get("result") or {}).get("targets", [None])[0]
+        a_tasks = {}
         for task_id in self.task_ids:
-            c, _ = self._call(action="task_status", task_id=task_id); chars += c; calls += 1
+            c, ans = self._call(action="task_status", task_id=task_id); chars += c; calls += 1
+            a_tasks[task_id] = ((ans.get("result") or {}).get("task") if isinstance(ans, dict) else None)
         out["A_per_item"] = {"chars": chars, "calls": calls, "ms": (time.perf_counter() - t0) * 1000}
         # B
         t0 = time.perf_counter()
@@ -154,7 +158,7 @@ class ABC:
                               "routes": answer.get("routes")}
         self.etag = answer.get("etag")
         self._carry(answer)
-        out["gates"] = self._gates(a_rows, {"sessions": b_sessions, "panes": b_inspect, "tasks": b_tasks}, answer)
+        out["gates"] = self._gates(a_rows, a_tasks, {"sessions": b_sessions, "panes": b_inspect, "tasks": b_tasks}, answer)
         self.previous = snapshot
         return out
 
@@ -174,9 +178,16 @@ class ABC:
                 result = {**result, "result": {**result["result"], key: merged}}
             self.view[op["id"]] = result
 
-    def _gates(self, a_rows: dict[str, Any], b: dict[str, Any], c_answer: dict[str, Any]) -> dict[str, bool]:
+    def _gates(self, a_rows: dict[str, Any], a_tasks: dict[str, Any], b: dict[str, Any],
+               c_answer: dict[str, Any]) -> dict[str, bool]:
         b_rows = {r.get("target"): r for r in (b["panes"].get("result") or {}).get("targets", [])}
         equivalent_ab = all(digest(a_rows.get(n)) == digest(b_rows.get(n)) for n in self.sessions)
+        # A's full task records, projected to B/C's 5 fields, must agree with B
+        # (B and C return that projection: the A-vs-C figure includes it).
+        b_tasks = {r.get("task_id"): r for r in ((b.get("tasks") or {}).get("result") or {}).get("tasks", [])}
+        equivalent_ab = equivalent_ab and all(
+            a_tasks.get(t) is None or digest(_projection(t, a_tasks[t])) == digest(b_tasks.get(t))
+            for t in self.task_ids)
         equivalent_bc = all(digest(self.view.get(op_id)) == digest(b[op_id])
                             for op_id in ("sessions", "panes", "tasks") if b.get(op_id) is not None)
         delivered = {op["id"]: op for op in c_answer.get("ops", [])}
@@ -218,8 +229,9 @@ class ABC:
 _GATE_TEXT_KEYS = frozenset({"tail", "output", "last_output", "reason", "next_action", "detail"})
 _GATE_PATTERNS = re.compile(
     r'"(waiting_input|waiting_approval|blocked|stuck_composer|dispatch_uncertain|failed|error|'
-    r'needs_[a-z_]+|recovery_required|offline|unreachable|paused|waiting_session|delivery_unknown)"'
-    r'|"(input_required|requires_user_action)": true|"(error|tail_error|last_error)": "[^"]|"dispatch_blocker": \{', re.IGNORECASE)
+    r'needs_[a-z_]+|recovery_required|offline|unreachable|paused|waiting_session|delivery_unknown|degraded|post_completion_advisory)"'
+    r'|"(input_required|requires_user_action)": true|"(error|tail_error|last_error)": "[^"]|"dispatch_blocker": \{'
+    r'|"attention_state": "(?!none")[^"]|"health_state": "(?!execution_ok")[^"]', re.IGNORECASE)
 
 
 def _without_text(value: Any) -> Any:
@@ -267,6 +279,8 @@ def summarize(rounds: list[dict[str, Any]]) -> dict[str, Any]:
     total_failures = sum(s["gate_failures"] for s in by.values())
     return {"token_estimate": "chars/4 of request args (compact JSON) + the response text the client "
                               "receives (SDK serializer); estimate, not provider-measured",
+            "content_note": "A reads full task records (task_status); B and C read the production "
+                            "5-field task projection (task_batch_status). Pane rows are identical.",
             "actual_tokens": None, "scenarios": by, "gate_failures": total_failures,
             "gates": "PASS" if total_failures == 0 else "FAIL"}
 
@@ -278,6 +292,18 @@ class IncompleteSnapshot(ValueError):
 #: Inspect-row fields that are not part of the session status payload.
 _ROW_ONLY = frozenset({"target", "tail", "tail_truncated", "tail_error", "node", "branch", "dirty",
                        "supervised_task", "lifecycle", "target_type", "session", "error"})
+
+
+_GONE = frozenset({"UNKNOWN_TASK_ID", "TASK_NOT_FOUND"})
+
+
+def _errors_of(answer: Any) -> set[str]:
+    found: set[str] = set()
+    while isinstance(answer, dict):
+        if isinstance(answer.get("error"), str):
+            found.add(answer["error"])
+        answer = answer.get("result")
+    return found
 
 
 def snapshot_from_reads(listing: dict[str, Any], inspect: dict[str, Any],
@@ -303,6 +329,7 @@ def snapshot_from_reads(listing: dict[str, Any], inspect: dict[str, Any],
             resource.setdefault("git", {"branch": row.get("branch"), "dirty": row.get("dirty")})
             status["resource"] = resource
         sessions[row["target"]] = {"status": status, "tail": row.get("tail") or "",
+                                   "tail_error": row.get("tail_error"),
                                    "supervised_task": row.get("supervised_task"),
                                    "lifecycle": row.get("lifecycle")}
     tasks: dict[str, Any] = {}
@@ -311,10 +338,12 @@ def snapshot_from_reads(listing: dict[str, Any], inspect: dict[str, Any],
         task = ((answer or {}).get("result") or {}).get("task") if isinstance(answer, dict) else None
         if isinstance(task, dict):
             tasks[task_id] = task
-        else:
-            # Gone (purged/finished) or unreadable: the replay serves the same
-            # UNKNOWN_TASK_ID to A, B and C, so the round stays comparable.
+        elif _GONE.intersection(_errors_of(answer)):
+            # Purged/unknown: the replay serves the same UNKNOWN_TASK_ID to
+            # A, B and C, so the round stays comparable.
             unreadable += 1
+        else:
+            raise IncompleteSnapshot("tasks")       # transient: the cycle must not count
     return {"sessions": sessions, "tasks": tasks, "tasks_unreadable": unreadable,
             "session_list": list(listing["result"].get("sessions") or [])}
 
