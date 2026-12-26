@@ -62,7 +62,9 @@ delivered), and every blocker visible in C — judged by the gate's own text sca
 of B's answer, independent of the router's classifier. A reads full task records
 (`task_status`); B and C read the production 5-field projection
 (`task_batch_status`): the A/B gate compares A projected to those fields, and the
-C-vs-A figure therefore includes fields C does not return.
+C-vs-A figure therefore includes fields C does not return. The live runner also counts, per
+cycle, replayed B reads that differ from the live answers (`replay_mismatch`);
+a non-zero count means the replay is not faithful for that cycle.
 Offline: `python -m scripts.benchmark.tokenguard_abc_bench FIXTURE` (idle /
 partial / all-active plan).
 

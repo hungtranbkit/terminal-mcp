@@ -519,3 +519,26 @@ def test_replay_keeps_unreachable_nodes_and_unknown_task_errors():
         assert "UNKNOWN_TASK_ID" in json.dumps(engine.view["tasks"])
     finally:
         engine.close()
+
+
+# --- review round 8 -------------------------------------------------------------
+
+def test_replay_keeps_lifecycle_blockers_in_the_listing_and_is_faithful():
+    from terminal_mcp.tokenguard_abc import replay_mismatches, snapshot_from_reads
+    engine = ABC(NAMES, [])
+    try:
+        rows = [{"name": n, "attached": False, "activity": 0} for n in NAMES]
+        rows[1]["lifecycle_state"] = "RECOVERY_REQUIRED"
+        listing = {"status": "OK", "action": "list_sessions", "result": {"sessions": rows}}
+        inspect = {"status": "OK", "result": {"targets": [{"target": n, "state": "IDLE", "tail": "x",
+                                                            "tail_truncated": True} for n in NAMES]}}
+        snap = snapshot_from_reads(listing, inspect, {})
+        engine.round(snap)
+        idle = engine.round(snap)
+        assert idle["C_code_mode"]["routes"] == {"unchanged": 1, "rows": 0, "full": 1, "fallback": 0}
+        assert "RECOVERY_REQUIRED" in json.dumps(engine.last_b["sessions"])
+        assert replay_mismatches(engine, engine.last_b["sessions"], engine.last_b["panes"]) == 0
+        assert all(r["tail_truncated"] for r in engine.last_b["panes"]["result"]["targets"])
+        assert replay_mismatches(engine, {"result": {"sessions": []}}, engine.last_b["panes"]) == 1
+    finally:
+        engine.close()

@@ -67,7 +67,8 @@ class _Harness:
         if item.get("tail_error"):
             return {"error": item["tail_error"], "session": session}
         text = "\n".join(str(item.get("tail") or "").splitlines()[-lines:])
-        return {"session": session, "output": text, "lines_requested": lines, "truncated": False}
+        return {"session": session, "output": text, "lines_requested": lines,
+                "truncated": bool(item.get("tail_truncated"))}
 
     # terminal
     def terminal_get_binding(self, binding: str) -> dict[str, Any]:
@@ -163,6 +164,7 @@ class ABC:
                               "routes": answer.get("routes")}
         self.etag = answer.get("etag")
         self._carry(answer)
+        self.last_b = {"sessions": b_sessions, "panes": b_inspect}
         out["gates"] = self._gates(a_rows, a_tasks, {"sessions": b_sessions, "panes": b_inspect, "tasks": b_tasks}, answer)
         self.previous = snapshot
         return out
@@ -303,6 +305,22 @@ _ROW_ONLY = frozenset({"target", "tail", "tail_truncated", "tail_error", "node",
 _GONE = frozenset({"UNKNOWN_TASK_ID", "TASK_NOT_FOUND"})
 
 
+def _unproject(row: Any) -> Any:
+    if isinstance(row, dict) and "lifecycle_state" in row and "lifecycle" not in row:
+        state = row["lifecycle_state"]
+        row = {k: v for k, v in row.items() if k != "lifecycle_state"}
+        row["lifecycle"] = {"state": state}
+    return row
+
+
+def replay_mismatches(engine: "ABC", listing: dict[str, Any], inspect: dict[str, Any]) -> int:
+    """Fidelity check for the live runner: how many of the replayed B reads
+    (list_sessions, inspect) differ from the live answers (clock fields ignored)."""
+    replayed = getattr(engine, "last_b", None) or {}
+    return sum(digest((replayed.get(key) or {}).get("result")) != digest(live.get("result"))
+               for key, live in (("sessions", listing), ("panes", inspect)))
+
+
 def _errors_of(answer: Any) -> set[str]:
     found: set[str] = set()
     while isinstance(answer, dict):
@@ -336,6 +354,7 @@ def snapshot_from_reads(listing: dict[str, Any], inspect: dict[str, Any],
             status["resource"] = resource
         sessions[row["target"]] = {"status": status, "tail": row.get("tail") or "",
                                    "tail_error": row.get("tail_error"),
+                                   "tail_truncated": row.get("tail_truncated"),
                                    "supervised_task": row.get("supervised_task"),
                                    "lifecycle": row.get("lifecycle")}
     tasks: dict[str, Any] = {}
@@ -351,7 +370,9 @@ def snapshot_from_reads(listing: dict[str, Any], inspect: dict[str, Any],
         else:
             raise IncompleteSnapshot("tasks")       # transient: the cycle must not count
     return {"sessions": sessions, "tasks": tasks, "tasks_unreadable": unreadable,
-            "session_list": list(listing["result"].get("sessions") or []),
+            # The listing is already projected; replaying it projects again,
+            # so put lifecycle_state back where the projection reads it.
+            "session_list": [_unproject(r) for r in listing["result"].get("sessions") or []],
             "listing_extra": {k: v for k, v in listing["result"].items() if k != "sessions"}}
 
 

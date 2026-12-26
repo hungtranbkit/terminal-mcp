@@ -34,7 +34,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from terminal_mcp.tokenguard_abc import ABC, snapshot_from_reads, summarize
+from terminal_mcp.tokenguard_abc import ABC, replay_mismatches, snapshot_from_reads, summarize
 
 MAX_CYCLES = 2000
 MAX_TASKS = 5
@@ -143,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     task_ids = running_task_ids(ns.tasks_db, sessions)
     engine = ABC(sessions, task_ids)
-    rounds, live_ms, live_bytes, errors, unreadable = [], [], [], 0, 0
+    rounds, live_ms, live_bytes, errors, unreadable, mismatches = [], [], [], 0, 0, 0
     try:
         for cycle in range(cycles):
             if stop["now"]:
@@ -163,12 +163,14 @@ def main(argv: list[str] | None = None) -> int:
                 snapshot = snapshot_from_reads(listing, inspect, answers)  # raises unless complete
                 result = engine.round(snapshot)
                 unreadable += snapshot["tasks_unreadable"]
+                mismatch = replay_mismatches(engine, listing, inspect)
+                mismatches += mismatch
                 live_ms.append(ms)
                 live_bytes.append(size)
                 rounds.append(result)
                 line = {"cycle": cycle, "ts": int(time.time()), "scenario": result["scenario"],
                         "live_reads_ms": round(ms, 1), "live_reads_resp_bytes": size,
-                        "tasks_unreadable": snapshot["tasks_unreadable"],
+                        "tasks_unreadable": snapshot["tasks_unreadable"], "replay_mismatch": mismatch,
                         **{m: {"chars": result[m]["chars"], "calls": result[m]["calls"]}
                            for m in ("A_per_item", "B_batched", "C_code_mode")},
                         "gates": result["gates"]}
@@ -187,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         engine.close()
     summary = {"status": "OK" if rounds else "NO_DATA", "sessions": len(sessions), "tasks": len(task_ids),
                "cycles_ok": len(rounds), "cycles_failed": errors, "task_reads_unknown": unreadable,
+               "replay_mismatches": mismatches,
                "live_calls_per_cycle": 2 + len(task_ids),
                "live_reads_ms": {"p50": round(statistics.median(live_ms), 1) if live_ms else None,
                                 "max": round(max(live_ms), 1) if live_ms else None},
