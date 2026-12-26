@@ -114,6 +114,16 @@ class ABC:
         if self.task_ids:
             self.ops.append({"id": "tasks", "action": "task_batch_status", "task_ids": self.task_ids})
         self.tools.workflows = WorkflowStore(Path(self._tmp.name) / "wf.db")
+        # Simulated clock for C: each replayed op advances it by that read's
+        # live latency, so Code Mode's real batch budget skips what production would.
+        self._clock, self._latency = 0.0, {}
+        plain_turn = self.tools.turn
+
+        def timed_turn(**kwargs: Any) -> dict[str, Any]:
+            answer = plain_turn(**kwargs)
+            self._clock += self._latency.get(kwargs.get("action"), 0.0)
+            return answer
+        self.tools.turn = timed_turn
         self.etag: str | None = None
         self.setup_chars: int | None = None
         self.view: dict[str, Any] = {}       # C's reconstructed op results
@@ -126,7 +136,9 @@ class ABC:
         answer = self.tools.turn(**kwargs)
         return _size(kwargs) + _response_size(answer), answer
 
-    def round(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+    def round(self, snapshot: dict[str, Any], latency: dict[str, float] | None = None) -> dict[str, Any]:
+        """latency: live seconds per action (list_sessions, inspect,
+        task_batch_status) -- replays Code Mode's batch budget; None = instant."""
         self.h.snapshot = snapshot
         out: dict[str, Any] = {"scenario": self._scenario(snapshot)}
         # A
@@ -159,11 +171,32 @@ class ABC:
             calls += 1
         else:
             c = 0
-        cc, answer = self._call(action="workflow_run", args={"name": "check", "since_etag": self.etag})
-        out["C_code_mode"] = {"chars": c + cc, "calls": calls, "ms": (time.perf_counter() - t0) * 1000,
-                              "routes": answer.get("routes")}
+        real_clock, self.tools.monotonic = self.tools.monotonic, (lambda: self._clock)
+        self._latency = dict(latency or {})
+        try:
+            cc, answer = self._call(action="workflow_run", args={"name": "check", "since_etag": self.etag})
+        finally:
+            self.tools.monotonic, self._latency = real_clock, {}
+        c += cc
         self.etag = answer.get("etag")
         self._carry(answer)
+        # An op the budget skipped costs the client a follow-up plain read.
+        spec = {op["id"]: op for op in self.ops}
+        cut = [op for op in answer.get("ops", []) if op.get("error") == "BATCH_BUDGET_EXCEEDED"]
+        for op in cut:
+            op_id = op["id"]
+            cf, follow = self._call(**{k: v for k, v in spec[op_id].items() if k != "id"})
+            c += cf
+            calls += 1
+            self.view[op_id] = follow
+            # what the client now holds for this op: the follow-up's full answer
+            op.clear()
+            op.update(id=op_id, action=spec[op_id]["action"],
+                      status="FAILED" if follow.get("status") == "FAILED" else "OK", result=follow)
+        out["C_code_mode"] = {"chars": c, "calls": calls, "ms": (time.perf_counter() - t0) * 1000,
+                              "routes": answer.get("routes"), "budget_cut": len(cut)}
+        if cut and all(op.get("status") == "OK" for op in answer.get("ops", [])):
+            answer = {**answer, "status": "OK"}          # complete after the follow-up reads
         self.last_b = {"sessions": b_sessions, "panes": b_inspect}
         out["gates"] = self._gates(a_rows, a_tasks, {"sessions": b_sessions, "panes": b_inspect, "tasks": b_tasks}, answer)
         self.previous = snapshot

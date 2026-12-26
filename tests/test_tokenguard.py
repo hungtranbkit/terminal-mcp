@@ -542,3 +542,24 @@ def test_replay_keeps_lifecycle_blockers_in_the_listing_and_is_faithful():
         assert replay_mismatches(engine, {"result": {"sessions": []}}, engine.last_b["panes"]) == 1
     finally:
         engine.close()
+
+
+# --- review round 9 -------------------------------------------------------------
+
+def test_slow_live_reads_replay_the_batch_budget_and_charge_a_follow_up():
+    engine = ABC(NAMES, ["dt_a"])
+    try:
+        snap = _snap(0)
+        snap["tasks"] = {"dt_a": {"state": "RUNNING", "target": "s0"}}
+        fast = engine.round(snap)
+        assert fast["C_code_mode"]["budget_cut"] == 0
+        slow = engine.round(snap, {"list_sessions": 1.5, "inspect": 9.0, "task_batch_status": 0.05})
+        assert slow["C_code_mode"]["budget_cut"] == 1                 # tasks skipped, as production would
+        assert slow["C_code_mode"]["calls"] == 2 and all(slow["gates"].values())
+        assert "dt_a" in json.dumps(engine.view["tasks"])
+        again = engine.round(snap, {"list_sessions": 1.5, "inspect": 9.0, "task_batch_status": 0.05})
+        assert again["C_code_mode"]["budget_cut"] == 1 and all(again["gates"].values())
+        import time as _time
+        assert abs(engine.tools.monotonic() - _time.monotonic()) < 5   # real clock restored after C
+    finally:
+        engine.close()

@@ -64,7 +64,10 @@ of B's answer, independent of the router's classifier. A reads full task records
 (`task_batch_status`): the A/B gate compares A projected to those fields, and the
 C-vs-A figure therefore includes fields C does not return. The live runner also counts, per
 cycle, replayed B reads that differ from the live answers (`replay_mismatch`);
-a non-zero count means the replay is not faithful for that cycle.
+a non-zero count means the replay is not faithful for that cycle. C is replayed on a
+simulated clock advanced by each read's live latency, so Code Mode's 12 s batch
+budget skips exactly what production would; a skipped op is charged as a
+follow-up plain read (one more call and its chars; `c_budget_cut`).
 Offline: `python -m scripts.benchmark.tokenguard_abc_bench FIXTURE` (idle /
 partial / all-active plan).
 

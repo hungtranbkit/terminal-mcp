@@ -143,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     task_ids = running_task_ids(ns.tasks_db, sessions)
     engine = ABC(sessions, task_ids)
-    rounds, live_ms, live_bytes, errors, unreadable, mismatches = [], [], [], 0, 0, 0
+    rounds, live_ms, live_bytes, errors, unreadable, mismatches, budget_cuts = [], [], [], 0, 0, 0, 0
     try:
         for cycle in range(cycles):
             if stop["now"]:
@@ -152,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 ms, size, listing = client.tool("terminal_turn", {"action": "list_sessions"})
                 ms2, size2, inspect = client.tool("terminal_turn", {"action": "inspect", "targets": sessions})
+                latency = {"list_sessions": ms / 1000, "inspect": ms2 / 1000, "task_batch_status": 0.0}
                 ms += ms2
                 size += size2
                 answers = {}
@@ -160,8 +161,10 @@ def main(argv: list[str] | None = None) -> int:
                                                               {"action": "task_status", "task_id": task_id})
                     ms += ms3
                     size += size3
+                    latency["task_batch_status"] += ms3 / 1000      # approximation: one batch ~ sum
                 snapshot = snapshot_from_reads(listing, inspect, answers)  # raises unless complete
-                result = engine.round(snapshot)
+                result = engine.round(snapshot, latency)   # replays Code Mode's batch budget
+                budget_cuts += result["C_code_mode"]["budget_cut"]
                 unreadable += snapshot["tasks_unreadable"]
                 mismatch = replay_mismatches(engine, listing, inspect)
                 mismatches += mismatch
@@ -171,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
                 line = {"cycle": cycle, "ts": int(time.time()), "scenario": result["scenario"],
                         "live_reads_ms": round(ms, 1), "live_reads_resp_bytes": size,
                         "tasks_unreadable": snapshot["tasks_unreadable"], "replay_mismatch": mismatch,
+                        "c_budget_cut": result["C_code_mode"]["budget_cut"],
                         **{m: {"chars": result[m]["chars"], "calls": result[m]["calls"]}
                            for m in ("A_per_item", "B_batched", "C_code_mode")},
                         "gates": result["gates"]}
@@ -189,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         engine.close()
     summary = {"status": "OK" if rounds else "NO_DATA", "sessions": len(sessions), "tasks": len(task_ids),
                "cycles_ok": len(rounds), "cycles_failed": errors, "task_reads_unknown": unreadable,
-               "replay_mismatches": mismatches,
+               "replay_mismatches": mismatches, "c_budget_cut_ops": budget_cuts,
                "live_calls_per_cycle": 2 + len(task_ids),
                "live_reads_ms": {"p50": round(statistics.median(live_ms), 1) if live_ms else None,
                                 "max": round(max(live_ms), 1) if live_ms else None},
