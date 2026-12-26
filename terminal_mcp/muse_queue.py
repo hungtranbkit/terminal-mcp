@@ -110,6 +110,32 @@ def card_fingerprint(card_kind: str, status: Any, question: Any, title: Any) -> 
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+def _norm_text(v: Any) -> str:
+    return " ".join(str(v).split()) if v is not None else ""
+
+
+def decision_answers_card(decision: Any, fingerprint: str, status: Any,
+                          title: Any) -> bool:
+    """True when ``decision`` (a row/dict of owner_decisions) was about the
+    card's CURRENT question, given the card's raw ``fingerprint`` /
+    ``status`` / ``title``. Used by record_decision (no second chốt) and
+    the activity board (decided card -> Đang chờ, no buttons) so both
+    agree. A NULL fingerprint only exists on a legacy / hand-edited row
+    (real writes always store one and old DBs were backfilled): fall back
+    to the status + title recorded at decision time -- if those still
+    match, the card has not visibly moved on, so it must not reappear as
+    undecided; if they differ, it is a new question."""
+    keys = set(decision.keys())
+
+    def get(key: str) -> Any:
+        return decision[key] if key in keys else None
+
+    if get("fingerprint"):
+        return get("fingerprint") == fingerprint
+    return (_norm_text(get("card_status")) == _norm_text(status)
+            and _norm_text(get("card_title")) == _norm_text(title))
+
+
 def _card_question_column(card_kind: str) -> str:
     return "approval_note" if card_kind == "task" else "blocker"
 
@@ -790,9 +816,15 @@ class MuseTaskStore:
         Returns ``(decision, created)``. Idempotent: if the card already has
         a pending (un-acked) decision, that one is returned unchanged with
         ``created=False`` -- never overwritten, never a second row, even if
-        the new request asks for the opposite decision. A new decision is
-        accepted only for a card currently awaiting the owner (task
-        waiting_approval; lane waiting_approval/blocked)."""
+        the new request asks for the opposite decision. Same for a card
+        whose question was already answered: an acked, non-withdrawn
+        decision with the card's CURRENT fingerprint is returned as-is
+        (owner rule 2026-12-26: a decided card is never decided twice -- a
+        stale tab clicking again must not add or overturn a decision). A
+        new decision is accepted only for a card currently awaiting the
+        owner (task waiting_approval; lane waiting_approval/blocked) on a
+        question with no live decision (new fingerprint, or the old one
+        was withdrawn)."""
         if card_kind not in DECISION_KINDS:
             raise MuseQueueError("INVALID_ARGUMENT",
                                  f"kind must be one of {DECISION_KINDS}")
@@ -821,6 +853,16 @@ class MuseTaskStore:
                     raise MuseQueueError(
                         "NOT_AWAITING_DECISION",
                         f"{card_kind} {ref_id} is {card['status']}; nothing to decide")
+                fp = card_fingerprint(card_kind, card["status"], card["question"],
+                                      card["title"])
+                answered = next((r for r in conn.execute(
+                    "SELECT * FROM owner_decisions WHERE card_kind=? AND ref_id=?"
+                    " AND withdrawn_at IS NULL AND (fingerprint=? OR fingerprint IS NULL)"
+                    " ORDER BY decided_at DESC, id DESC", (card_kind, ref_id, fp))
+                    if decision_answers_card(r, fp, card["status"], card["title"])), None)
+                if answered is not None:
+                    conn.execute("COMMIT")
+                    return self._row_to_decision(answered), False
                 decision_id = "dec_" + uuid.uuid4().hex[:24]
                 # Manual decisions carry the fingerprint too, so auto-chốt
                 # never re-decides (or overturns) a question the owner
@@ -830,9 +872,7 @@ class MuseTaskStore:
                     " card_status, card_title, decided_by, decided_at, source,"
                     " fingerprint) VALUES (?,?,?,?,?,?,?,?,?,'manual',?)",
                     (decision_id, card_kind, ref_id, decision, note, card["status"],
-                     card["title"], decided_by, now,
-                     card_fingerprint(card_kind, card["status"], card["question"],
-                                      card["title"])))
+                     card["title"], decided_by, now, fp))
                 row = conn.execute("SELECT * FROM owner_decisions WHERE id = ?",
                                    (decision_id,)).fetchone()
                 conn.execute("COMMIT")

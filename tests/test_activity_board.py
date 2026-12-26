@@ -738,7 +738,11 @@ def test_ack_then_new_decision_allowed(store):
     with pytest.raises(MuseQueueError) as exc:
         store.ack_decision("dec_missing")
     assert exc.value.code == "DECISION_NOT_FOUND"
+    # Same question, already answered and acked: no second chốt.
+    same, created = store.record_decision("task", task_id, "approve")
+    assert created is False and same["id"] == d["id"] and same["decision"] == "reject"
     # The card went back to waiting_approval for a new question: a new chốt.
+    _reask(store, task_id, "cần anh duyệt bước 2")
     d2, created = store.record_decision("task", task_id, "approve")
     assert created and d2["id"] != d["id"]
     assert store.latest_decisions()[("task", task_id)]["id"] == d2["id"]
@@ -791,6 +795,8 @@ def test_payload_carries_decision_and_decidable(store, monkeypatch):
     assert cards["lane-run"]["decidable"] is False
     dec = cards[decided_id]
     assert dec["decidable"] is False
+    assert decided_id in _ids(p, "waiting") and decided_id not in _ids(p, "needs_owner")
+    assert dec["wait_reason"] == "Đã chốt — đang chờ Muse xử lý"
     assert dec["decision"]["decision"] == "reject" and dec["decision"]["pending"] is True
     assert dec["decision"]["note"] == "NOTE-SECRET không làm"
     assert dec["decision"]["decided_at"] == NOW - 60
@@ -803,11 +809,13 @@ def test_payload_carries_decision_and_decidable(store, monkeypatch):
     assert all(c.get("decidable") in (None, False) for c in _all_cards(low))
     blob = json.dumps(low, ensure_ascii=False)
     assert "NOTE-SECRET" not in blob and "owner@example.com" not in blob
-    # Acked -> shows as handled; card still waiting -> may be decided again.
+    # Acked, same question -> still decided: Đang chờ, no buttons.
     store.ack_decision(d["id"])
     p2 = build_activity_payload(muse_store=store, live_snapshot=_snapshot(), now=NOW)
     c2 = next(c for c in _all_cards(p2) if c["ref_id"] == decided_id)
-    assert c2["decision"]["pending"] is False and c2["decidable"] is True
+    assert c2["decision"]["pending"] is False and c2["decidable"] is False
+    assert decided_id in _ids(p2, "waiting")
+    assert c2["wait_reason"].startswith("Đã chốt — đang chờ")
 
 
 def test_decision_read_failure_is_a_source_error():
@@ -891,8 +899,18 @@ def test_decision_route_records_idempotently_and_shows_on_board(tmp_path, monkey
     rows = _decision_rows(tmp_path)
     assert len(rows) == 1 and rows[0]["decided_by"] == "dashboard:unverified"
     board = client.get("/dashboard/api/activity").json()
-    card = next(c for c in board["columns"]["needs_owner"] if c["ref_id"] == task_id)
+    card = next(c for c in board["columns"]["waiting"] if c["ref_id"] == task_id)
     assert card["decision"]["decision"] == "approve" and card["decidable"] is False
+    assert all(c["ref_id"] != task_id for c in board["columns"]["needs_owner"])
+    # Muse acks; a stale tab clicks again (even the opposite): nothing new.
+    store.ack_decision(body["decision"]["id"])
+    for decision in ("approve", "reject"):
+        late = client.post(DECISION_URL, headers=ORIGIN,
+                           json={"kind": "task", "id": task_id, "decision": decision})
+        assert late.status_code == 200 and late.json()["created"] is False
+        assert late.json()["decision"]["id"] == body["decision"]["id"]
+        assert late.json()["decision"]["decision"] == "approve"
+    assert len(_decision_rows(tmp_path)) == 1
 
 
 def test_decision_route_validation_and_note_limit(tmp_path, monkeypatch):
@@ -1169,10 +1187,12 @@ def test_payload_auto_state_cards_and_non_auto_needs_owner(store, monkeypatch):
     p = build_activity_payload(muse_store=store, live_snapshot=snap, now=NOW)
     assert p["auto_decision"]["enabled"] is True and p["auto_decision"]["available"] is True
     cards = {c["ref_id"]: c for c in p["columns"]["needs_owner"]}
-    w = cards[waiting]
+    assert waiting not in cards             # auto-chốt'd -> Đang chờ
+    w = next(c for c in p["columns"]["waiting"] if c["ref_id"] == waiting)
     assert w["decision"]["auto"] is True and w["decision"]["source"] == "auto"
     assert w["decision"]["pending"] is True and w["decidable"] is False
     assert w["decision"]["decided_at"] == NOW - 60
+    assert w["wait_reason"] == "Đã chốt — đang chờ Muse xử lý"
     f = cards[failed]
     assert f["decision"] is None and f["decidable"] is False
     from terminal_mcp.activity_board import AUTO_NOTE_FAILED, AUTO_NOTE_SESSION_WAITING
@@ -1256,7 +1276,7 @@ def test_auto_route_toggles_and_board_follows(tmp_path, monkeypatch):
     client = TestClient(server.streamable_http_app(), base_url="https://testserver")
     board = client.get("/dashboard/api/activity").json()          # GET sweeps
     assert board["auto_decision"]["enabled"] is True
-    card = next(c for c in board["columns"]["needs_owner"] if c["ref_id"] == task_id)
+    card = next(c for c in board["columns"]["waiting"] if c["ref_id"] == task_id)
     assert card["decision"]["auto"] is True and card["decidable"] is False
     auto_id = card["decision"]["id"]
     r = client.post(AUTO_URL, headers=ORIGIN, json={"enabled": False})
@@ -1310,3 +1330,273 @@ def test_auto_route_refused_when_mutations_disabled(tmp_path, monkeypatch):
     r = client.post(AUTO_URL, headers=ORIGIN, json={"enabled": False})
     assert r.status_code == 403 and r.json()["error"] == "DASHBOARD_MUTATIONS_DISABLED"
     assert MuseTaskStore(tmp_path / "muse_tasks.db").get_auto_decision()["enabled"] is True
+
+
+# -- decided cards leave "Cần anh chốt" (owner 2026-12-26) ---------------------
+# "đã chốt thì ẩn nút, hiện trạng thái đang chờ gì" / "đã auto chốt rồi sao
+# còn hiện task đó lên làm hiểu nhầm".
+
+def _board(store, include_previews=True, snapshot=None):
+    return build_activity_payload(muse_store=store, live_snapshot=snapshot or _snapshot(),
+                                  now=NOW, include_previews=include_previews)
+
+
+def _find(payload, ref_id):
+    for col in COLUMNS:
+        for c in payload["columns"][col]:
+            if c["ref_id"] == ref_id:
+                return col, c
+    raise AssertionError(f"{ref_id} not on the board")
+
+
+def _assert_decided(payload, ref_id):
+    col, card = _find(payload, ref_id)
+    assert col == "waiting", (col, card)
+    assert ref_id not in _ids(payload, "needs_owner")
+    assert card["decidable"] is False and card["decision"] is not None
+    assert card["wait_reason"].startswith("Đã chốt — đang chờ")
+    return card
+
+
+def _assert_awaiting(payload, ref_id):
+    col, card = _find(payload, ref_id)
+    assert col == "needs_owner", (col, card)
+    assert card["decidable"] is True
+    return card
+
+
+def test_acked_manual_same_question_is_waiting_without_buttons(store):
+    store.set_auto_decision(False)
+    task_id = _waiting_task(store)
+    store.upsert_lane("lane-blk", title="L", status="blocked", blocker="chờ deploy")
+    d, _ = store.record_decision("task", task_id, "reject", decided_by="owner@x")
+    dl, _ = store.record_decision("lane", "lane-blk", "approve", decided_by="owner@x")
+    store.ack_decision(d["id"])
+    store.ack_decision(dl["id"])
+    p = _board(store)
+    card = _assert_decided(p, task_id)
+    assert card["decision"]["id"] == d["id"] and card["decision"]["decision"] == "reject"
+    assert card["decision"]["pending"] is False and card["decision"]["auto"] is False
+    assert card["status_label"] == "Đã chốt, đang chờ"
+    lane = _assert_decided(p, "lane-blk")
+    assert lane["decision"]["id"] == dl["id"]
+    assert p["counts"]["needs_owner"] == 0 and p["counts"]["waiting"] == 2
+    # Stage / next_step churn is not a new question.
+    store.upsert_lane("lane-blk", status="blocked", stage="s2", next_step="n2")
+    _assert_decided(_board(store), "lane-blk")
+    # Internal raw basis never reaches the payload.
+    assert "_decision_basis" not in json.dumps(p, ensure_ascii=False)
+
+
+def test_acked_auto_same_question_is_waiting_and_never_reswept(store):
+    task_id = _waiting_task(store)
+    store.upsert_lane("lane-blk", title="L", status="blocked", blocker="chờ deploy")
+    made = store.sweep_auto_decisions()
+    assert len(made) == 2
+    for d in made:
+        store.ack_decision(d["id"], note="đã làm")
+    p = _board(store)                       # the board build sweeps again
+    for ref in (task_id, "lane-blk"):
+        card = _assert_decided(p, ref)
+        assert card["decision"]["auto"] is True and card["decision"]["pending"] is False
+    assert store.sweep_auto_decisions() == []
+    assert len(store.list_decisions(pending_only=False)) == 2
+
+
+def test_pending_manual_and_auto_are_waiting_for_muse(store):
+    store.set_auto_decision(False)
+    manual = _waiting_task(store)
+    store.record_decision("task", manual, "approve")
+    store.set_auto_decision(True)           # sweeps the lane
+    store.upsert_lane("lane-blk", title="L", status="blocked", blocker="chờ deploy",
+                      next_step="chạy deploy HP")
+    store.sweep_auto_decisions()
+    p = _board(store)
+    m = _assert_decided(p, manual)
+    assert m["decision"]["pending"] is True and m["decision"]["auto"] is False
+    assert m["wait_reason"] == "Đã chốt — đang chờ Muse xử lý"
+    lane = _assert_decided(p, "lane-blk")
+    assert lane["decision"]["auto"] is True and lane["decision"]["pending"] is True
+    assert lane["wait_reason"] == "Đã chốt — đang chờ Muse xử lý · bước tiếp: chạy deploy HP"
+    low = _board(store, include_previews=False)
+    _, ll = _find(low, "lane-blk")
+    assert ll["wait_reason"] == "Đã chốt — đang chờ Muse xử lý"
+
+
+def test_new_question_after_ack_returns_to_needs_owner(store):
+    store.set_auto_decision(False)          # see the manual buttons
+    t_note = _waiting_task(store)
+    t_title = _waiting_task(store)
+    store.upsert_lane("lane-blk", title="L", status="blocked", blocker="chờ deploy")
+    store.upsert_lane("lane-ttl", title="L2", status="waiting_approval", blocker="x")
+    for kind, ref in (("task", t_note), ("task", t_title), ("lane", "lane-blk"),
+                      ("lane", "lane-ttl")):
+        d, _ = store.record_decision(kind, ref, "approve")
+        store.ack_decision(d["id"])
+    p = _board(store)
+    for ref in (t_note, t_title, "lane-blk", "lane-ttl"):
+        _assert_decided(p, ref)
+    _reask(store, t_note, "cần anh duyệt bước 2")               # approval_note
+    import sqlite3
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE muse_tasks SET title='Merge PR 301?' WHERE id=?", (t_title,))
+    conn.commit()
+    conn.close()
+    store.upsert_lane("lane-blk", status="blocked", blocker="chờ duyệt rollout")  # blocker
+    store.upsert_lane("lane-ttl", title="L2 mới", status="waiting_approval")    # title
+    p = _board(store)
+    for ref in (t_note, t_title, "lane-blk", "lane-ttl"):
+        card = _assert_awaiting(p, ref)
+        assert card["decision"]["pending"] is False  # old one still shown as history
+    # A new question can be decided by hand again.
+    d2, created = store.record_decision("task", t_note, "approve")
+    assert created and d2["fingerprint"]
+    # Auto on: the new questions are auto-chốt'd and move to Đang chờ (pending).
+    store.set_auto_decision(True)
+    p = _board(store)
+    for ref in (t_title, "lane-blk", "lane-ttl"):
+        card = _assert_decided(p, ref)
+        assert card["decision"]["auto"] is True and card["decision"]["pending"] is True
+
+
+def test_withdrawn_auto_and_undecided_stay_in_needs_owner(store, monkeypatch):
+    monkeypatch.setattr(muse_queue, "_now", lambda: NOW - 60)
+    task_id = _waiting_task(store)
+    store.sweep_auto_decisions()
+    _assert_decided(_board(store), task_id)
+    store.set_auto_decision(False)          # withdraws the pending auto decision
+    never = _waiting_task(store)
+    failed = _failed_task(store)
+    snap = _snapshot(_session("needs-input", "WAITING", last_activity=NOW - 30))
+    p = _board(store, snapshot=snap)
+    card = _assert_awaiting(p, task_id)
+    assert card["decision"]["withdrawn"] is True
+    card = _assert_awaiting(p, never)
+    assert card["decision"] is None
+    # Unchanged: failed task and a session waiting for input.
+    from terminal_mcp.activity_board import AUTO_NOTE_FAILED, AUTO_NOTE_SESSION_WAITING
+    col, f = _find(p, failed)
+    assert col == "needs_owner" and f["decidable"] is False and f["auto_note"] == AUTO_NOTE_FAILED
+    col, s = _find(p, "dell/needs-input")
+    assert col == "needs_owner" and s["auto_note"] == AUTO_NOTE_SESSION_WAITING
+
+
+@pytest.mark.parametrize("blocker,next_step,stage,expected", [
+    ("chờ xác nhận bundle", None, None, "Đã chốt — đang chờ xác nhận bundle trong Muse"),
+    ("x", "xác nhận cổng quyền", None, "Đã chốt — đang chờ xác nhận bundle trong Muse"),
+    ("chờ bằng chứng CI", None, None, "Đã chốt — đang chờ bằng chứng/báo cáo"),
+    ("x", None, "nghiệm thu", "Đã chốt — đang chờ bằng chứng/báo cáo"),
+    ("x", "gửi report", None, "Đã chốt — đang chờ bằng chứng/báo cáo"),
+    ("chờ anh chốt riêng ngoài trang", None, None, "Đã chốt — đang chờ chốt riêng trong Muse"),
+    ("BLK-TEXT chờ deploy", "NEXT-TEXT chạy deploy", None,
+     "Đã chốt — đang chờ: NEXT-TEXT chạy deploy"),
+    ("BLK-TEXT chờ deploy", None, None, "Đã chốt — đang chờ xử lý: BLK-TEXT chờ deploy"),
+    (None, None, None, "Đã chốt — đang chờ Muse cập nhật trạng thái"),
+])
+def test_decided_wait_reason_mapping(store, blocker, next_step, stage, expected):
+    store.upsert_lane("lane-x", title="L", status="blocked", blocker=blocker,
+                      next_step=next_step, stage=stage)
+    d, = store.sweep_auto_decisions()
+    store.ack_decision(d["id"])
+    card = _assert_decided(_board(store), "lane-x")
+    assert card["wait_reason"] == expected
+    low = _board(store, include_previews=False)
+    col, lc = _find(low, "lane-x")
+    assert col == "waiting" and lc["decidable"] is False
+    assert lc["wait_reason"] == "Đã chốt — đang chờ Muse cập nhật trạng thái"
+    assert "TEXT" not in lc["wait_reason"]
+
+
+def test_task_wait_reason_and_low_tier_hide_approval_note(store):
+    task_id = _waiting_task(store)          # approval_note "cần anh duyệt merge"
+    d, = store.sweep_auto_decisions()
+    store.ack_decision(d["id"])
+    card = _assert_decided(_board(store), task_id)
+    assert card["wait_reason"] == "Đã chốt — đang chờ xử lý: cần anh duyệt merge"
+    low = _board(store, include_previews=False)
+    _, lc = _find(low, task_id)
+    assert lc["wait_reason"] == "Đã chốt — đang chờ Muse cập nhật trạng thái"
+    assert lc["blocker"] is None
+    assert "cần anh duyệt merge" not in json.dumps(low, ensure_ascii=False)
+
+
+def test_record_decision_never_twice_for_an_answered_question(store):
+    store.set_auto_decision(False)
+    task_id = _waiting_task(store)
+    store.upsert_lane("lane-blk", title="L", status="blocked", blocker="chờ deploy")
+    d, _ = store.record_decision("task", task_id, "approve", note="làm")
+    dl, _ = store.record_decision("lane", "lane-blk", "reject")
+    store.ack_decision(d["id"])
+    store.ack_decision(dl["id"])
+    for kind, ref, first in (("task", task_id, d), ("lane", "lane-blk", dl)):
+        for choice in ("approve", "reject"):
+            again, created = store.record_decision(kind, ref, choice, note="tab cũ")
+            assert created is False and again["id"] == first["id"]
+            assert again["decision"] == first["decision"] and again["note"] == first["note"]
+    assert len(store.list_decisions(pending_only=False)) == 2
+    # An acked AUTO decision counts the same.
+    store.upsert_lane("lane-auto", title="A", status="blocked", blocker="b")
+    store.set_auto_decision(True)
+    auto = next(x for x in store.list_decisions() if x["ref_id"] == "lane-auto")
+    store.ack_decision(auto["id"])
+    again, created = store.record_decision("lane", "lane-auto", "reject")
+    assert created is False and again["id"] == auto["id"] and again["decision"] == "approve"
+    # New question: a new decision is accepted.
+    store.set_auto_decision(False)
+    store.upsert_lane("lane-blk", status="blocked", blocker="chờ rollout")
+    d3, created = store.record_decision("lane", "lane-blk", "approve")
+    assert created is True and d3["id"] != dl["id"]
+
+
+def test_withdrawn_decision_does_not_block_a_manual_chot(store):
+    task_id = _waiting_task(store)
+    auto, = store.sweep_auto_decisions()
+    store.set_auto_decision(False)
+    d, created = store.record_decision("task", task_id, "reject")
+    assert created is True and d["id"] != auto["id"]
+
+
+def test_long_title_and_blocker_still_match_after_clip(store):
+    long_title = "T" * 290                  # store max 300; card clips to 160
+    long_blocker = "chờ deploy " + "B" * 600
+    store.upsert_lane("lane-long", title=long_title, status="blocked", blocker=long_blocker)
+    task = store.submit("p", title=long_title)
+    store.claim_next()
+    store.set_status(task["id"], "waiting_approval", approval_note="N" * 900)
+    for d in store.sweep_auto_decisions():
+        store.ack_decision(d["id"])
+    p = _board(store)
+    for ref in ("lane-long", task["id"]):
+        card = _assert_decided(p, ref)
+        assert len(card["title"]) <= 160
+    assert store.sweep_auto_decisions() == []
+
+
+def test_null_fingerprint_legacy_decision_matches_on_status_and_title(store):
+    import sqlite3
+    store.set_auto_decision(False)
+    same = _waiting_task(store)
+    moved = _waiting_task(store)
+    for ref in (same, moved):
+        d, _ = store.record_decision("task", ref, "approve")
+        store.ack_decision(d["id"])
+    db = store.path
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE owner_decisions SET fingerprint=NULL")
+    conn.execute("UPDATE owner_decisions SET card_title='Tiêu đề cũ' WHERE ref_id=?", (moved,))
+    conn.commit()
+    conn.close()
+    p = _board(store)
+    _assert_decided(p, same)
+    _assert_awaiting(p, moved)
+    again, created = store.record_decision("task", same, "reject")
+    assert created is False and again["decision"] == "approve"
+    _, created = store.record_decision("task", moved, "approve")
+    assert created is True
+
+
+def test_html_decided_text_and_local_hide_after_post():
+    assert "Thẻ đã chốt chuyển sang Đang chờ kèm lý do" in ACTIVITY_HTML
+    assert "var pendingLocal = !!decided[key];" in ACTIVITY_HTML
+    assert "unlocks the card" not in ACTIVITY_HTML
+    assert "innerHTML" not in ACTIVITY_HTML
