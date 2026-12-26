@@ -992,11 +992,13 @@ Direct actions:
   batch         CODE MODE: args.ops = up to 20 typed READ ops ({id?, action, target?,
                 targets?, task_id?, ...}) in one call, each run through this same tool's
                 checks; per op include/exclude (plain substrings) and max_chars filter
-                pane text; pass the answer's `digests` back as args.since and unchanged
-                ops return {unchanged: true}. describe (args.name) explains any action.
+                pane text; pass the answer's `digests` back as args.since (or use
+                args.since_etag, null first, for one short etag) and unchanged ops return
+                {unchanged: true}; multi-target ops return only changed rows; blockers are
+                always shown in full. describe (args.name) explains any action.
   workflow_save/workflow_run/workflow_list/workflow_delete  a named batch stored
-                durably for any client; workflow_run (args.name, args.since) runs it
-                like batch.
+                durably for any client; workflow_run (args.name, args.since_etag) runs
+                it like batch -- the cheapest form for a repeated check.
 
 TASK LABEL (shown as "Task hiện tại" on /dashboard/live and /app/live):
   When you ASSIGN or CHANGE a session's task, pass BOTH title="<short summary>"

@@ -1,0 +1,73 @@
+# TokenGuard V1 — measuring and cutting what MCP calls cost a client model
+
+## What is measured
+
+| Quantity | Where | Label |
+|---|---|---|
+| Request / response payload chars and bytes, per tool call | `tool_metrics` (`tool_calls.db`, new columns `req_chars`, `resp_chars`, `resp_bytes`) | measured |
+| Tool calls, errors, latency (p50/p95/mean) | `tool_metrics` (existing) | measured |
+| Tokens | `chars / 4` of request + response JSON | **estimated** — never called "actual" |
+| Actual tokens | only where a provider reports usage; the MCP tool path has none | `actual_tokens: null` + reason |
+| Context growth | estimated tokens one call adds to the client context; per-conversation totals are not observable server-side | estimated |
+
+Privacy: only numbers are stored — never payload text, pane output, prompts or
+secrets. Reports aggregate by day / ISO week / month and leave session names out.
+Retention: raw rows older than `TERMINAL_MCP_TOOL_METRICS_RETENTION_DAYS`
+(default 400, clamped 1–3650) are deleted, at most once an hour, inside the
+normal `record()` path (no timer).
+
+```
+python -m terminal_mcp.tokenguard report --period day   --buckets 7  [--markdown]
+python -m terminal_mcp.tokenguard report --period week  --buckets 4
+python -m terminal_mcp.tokenguard report --period month --buckets 12
+```
+
+## Adaptive routing (Code Mode `batch` / `workflow_run`)
+
+Per operation, the server picks the cheapest safe form; it never makes an extra call:
+
+* **unchanged** — the op equals the client's previous digest → `{unchanged: true}`;
+* **rows** — a multi-row `inspect` / `task_batch_status` op where only some rows
+  changed → only those rows (others `{target|task_id, unchanged: true}`);
+* **full** — first sight, every row changed, or any doubt;
+* **fallback** — any routing error → the full answer.
+
+Blockers (`WAITING_INPUT`, `BLOCKED`, `STUCK_COMPOSER`, `DISPATCH_UNCERTAIN`,
+`FAILED`, `ERROR`, `NEEDS_*`, `input_required`, any `error`) are **always**
+returned in full. `args.since_etag` (null on the first call) replaces the
+digest map in both directions with one short etag; the etag names an immutable,
+content-addressed map in a bounded in-memory cache (1024 entries, 24 h), so a
+lost answer cannot hide a change and an unknown etag simply means full answers.
+
+## A/B/C on identical snapshots
+
+`terminal_mcp/tokenguard_abc.py` replays the same check three ways through the
+real `turn()` on one in-memory snapshot per round — A per-item calls, B the best
+existing batched calls, C one `workflow_run` with `since_etag` — and gates each
+round: A rows == B rows, C reconstructed == B, every blocker visible in C.
+Offline: `python -m scripts.benchmark.tokenguard_abc_bench FIXTURE` (idle /
+partial / all-active plan).
+
+## 24 h production measurement plan (release owner runs it)
+
+1. **Prerequisite:** this change deployed by the release owner (the telemetry
+   columns fill from then on; nothing is backfilled).
+2. **Run** on the controller host, from the deployed release, as the service
+   user, capped and niced:
+   ```
+   systemd-run --user --scope -p MemoryMax=256M -p CPUQuota=20% nice -n 10 \
+     python -m scripts.benchmark.tokenguard_live_runner --out <private dir> \
+       --prefix zgh- --interval 900 --duration 86400 --tasks-db <direct_tasks.db>
+   ```
+   * one read-only `terminal_turn batch` call per 15 min (96 / 24 h) + one
+     `list_sessions` at start; no input, no session/task/workflow writes, no
+     model or paid API calls; ≤ 25 sessions;
+   * persists numbers only (chmod 600): `cycles.jsonl`, `summary.json`, `summary.md`.
+3. **Abort** (SIGTERM; the runner writes its summary and exits) if a cycle
+   call exceeds 10 s p50, any ZGH lane reports interference, or the host is
+   under pressure. Nothing to roll back: the runner holds no state on the server.
+4. **Report** after 24 h: runner `summary.md` (A/B/C by observed scenario, gates)
+   plus `python -m terminal_mcp.tokenguard report --period day --buckets 1`
+   (real client traffic sizes/latency).
+5. **Rollback of the change itself:** redeploy the previous release. The new
+   telemetry columns are additive and ignored by older code.

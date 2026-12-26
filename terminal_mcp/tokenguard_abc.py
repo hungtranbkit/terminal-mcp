@@ -1,0 +1,246 @@
+"""TokenGuard V1 A/B/C engine: the same read-only check, three ways, on identical snapshots.
+
+A  per-item : list_sessions, one inspect per session, one task_status per task
+B  batched  : list_sessions, ONE inspect targets=[...], ONE task_batch_status
+C  code mode: ONE workflow_run call (same three reads, saved once -- the
+              save is charged to the first round) with the previous answer's
+              etag -- adaptive routing (unchanged / changed rows / full)
+
+Every mode runs through the real ``CompactTerminalTools.turn`` against an
+in-memory harness that serves one snapshot per round, so all three see the
+same data. Per round it measures request+response chars (compact JSON), tool
+calls and in-process latency, and checks gates:
+
+* equivalence : A's per-session rows == B's rows; C, reconstructed by carrying
+                unchanged ops/rows forward, == B (all under the delta digest)
+* blockers    : every session/task B shows as a blocker is present in full in C
+
+Nothing here sends input or touches tmux. Snapshots live in memory only.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from .code_mode import WorkflowStore, digest, is_blocker
+from .compact_tools import CompactTerminalTools
+
+CHARS_PER_TOKEN = 4
+MODES = ("A_per_item", "B_batched", "C_code_mode")
+
+
+def _size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str))
+
+
+class _Harness:
+    """Fake controller/terminal/task store serving the current snapshot."""
+
+    def __init__(self) -> None:
+        self.snapshot: dict[str, Any] = {"sessions": {}, "tasks": {}, "session_list": []}
+
+    # controller
+    def terminal_status(self, session: str) -> dict[str, Any]:
+        item = self.snapshot["sessions"].get(session)
+        if item is None:
+            return {"error": "SESSION_NOT_FOUND", "session": session}
+        return {"session": session, "exists": True, **item["status"]}
+
+    def terminal_status_bounded(self, session: str, timeout_seconds: float) -> dict[str, Any]:
+        return self.terminal_status(session)
+
+    def terminal_tail(self, session: str, lines: int) -> dict[str, Any]:
+        item = self.snapshot["sessions"].get(session)
+        if item is None:
+            return {"error": "SESSION_NOT_FOUND", "session": session}
+        text = "\n".join(str(item.get("tail") or "").splitlines()[-lines:])
+        return {"session": session, "output": text, "lines_requested": lines, "truncated": False}
+
+    # terminal
+    def terminal_get_binding(self, binding: str) -> dict[str, Any]:
+        return {"error": "BINDING_NOT_FOUND", "binding": binding}
+
+    # direct task store
+    def get(self, task_id: str, refresh: bool = False) -> dict[str, Any]:
+        return dict(self.snapshot["tasks"].get(task_id) or {"status": "FAILED", "error": "TASK_NOT_FOUND"})
+
+
+class ABC:
+    def __init__(self, sessions: list[str], task_ids: list[str]) -> None:
+        self.sessions = list(sessions)
+        self.task_ids = list(task_ids)
+        self.h = _Harness()
+        self._tmp = tempfile.TemporaryDirectory()
+        h = self.h
+        self.tools = CompactTerminalTools(h, h, run_journal=None, handlers={
+            "list_sessions": lambda **_: {"sessions": list(h.snapshot["session_list"])},
+            "task_batch_status": lambda ids: {"tasks": [_projection(t, h.snapshot["tasks"].get(t)) for t in ids]},
+        })
+        self.tools.direct_tasks = h
+        self.ops = [{"id": "sessions", "action": "list_sessions"},
+                    {"id": "panes", "action": "inspect", "targets": self.sessions}]
+        if self.task_ids:
+            self.ops.append({"id": "tasks", "action": "task_batch_status", "task_ids": self.task_ids})
+        self.tools.workflows = WorkflowStore(Path(self._tmp.name) / "wf.db")
+        self.etag: str | None = None
+        self.setup_chars: int | None = None
+        self.view: dict[str, Any] = {}       # C's reconstructed op results
+        self.previous: dict[str, Any] | None = None
+
+    def close(self) -> None:
+        self._tmp.cleanup()
+
+    def _call(self, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+        answer = self.tools.turn(**kwargs)
+        return _size(kwargs) + _size(answer), answer
+
+    def round(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        self.h.snapshot = snapshot
+        out: dict[str, Any] = {"scenario": self._scenario(snapshot)}
+        # A
+        t0 = time.perf_counter()
+        chars, calls, a_rows = 0, 0, {}
+        c, _ = self._call(action="list_sessions"); chars += c; calls += 1
+        for name in self.sessions:
+            c, ans = self._call(action="inspect", target=name); chars += c; calls += 1
+            a_rows[name] = (ans.get("result") or {}).get("targets", [None])[0]
+        for task_id in self.task_ids:
+            c, _ = self._call(action="task_status", task_id=task_id); chars += c; calls += 1
+        out["A_per_item"] = {"chars": chars, "calls": calls, "ms": (time.perf_counter() - t0) * 1000}
+        # B
+        t0 = time.perf_counter()
+        chars, calls = 0, 0
+        c, b_sessions = self._call(action="list_sessions"); chars += c; calls += 1
+        c, b_inspect = self._call(action="inspect", targets=self.sessions); chars += c; calls += 1
+        b_tasks = None
+        if self.task_ids:
+            c, b_tasks = self._call(action="task_batch_status", task_ids=self.task_ids); chars += c; calls += 1
+        out["B_batched"] = {"chars": chars, "calls": calls, "ms": (time.perf_counter() - t0) * 1000}
+        # C
+        t0 = time.perf_counter()
+        calls = 1
+        if self.setup_chars is None:
+            self.setup_chars, saved = self._call(action="workflow_save", args={"name": "check", "ops": self.ops})
+            c = self.setup_chars
+            calls += 1
+        else:
+            c = 0
+        cc, answer = self._call(action="workflow_run", args={"name": "check", "since_etag": self.etag})
+        out["C_code_mode"] = {"chars": c + cc, "calls": calls, "ms": (time.perf_counter() - t0) * 1000,
+                              "routes": answer.get("routes")}
+        self.etag = answer.get("etag")
+        self._carry(answer)
+        out["gates"] = self._gates(a_rows, {"sessions": b_sessions, "panes": b_inspect, "tasks": b_tasks}, answer)
+        self.previous = snapshot
+        return out
+
+    def _carry(self, answer: dict[str, Any]) -> None:
+        for op in answer.get("ops", []):
+            if op.get("unchanged"):
+                continue
+            result = op.get("result")
+            if result is None:
+                self.view.pop(op["id"], None)
+                continue
+            if op.get("route") == "rows":
+                key = "targets" if op["action"] == "inspect" else "tasks"
+                old = ((self.view.get(op["id"]) or {}).get("result") or {}).get(key) or []
+                rows = result["result"][key]
+                merged = [old[i] if r.get("unchanged") and i < len(old) else r for i, r in enumerate(rows)]
+                result = {**result, "result": {**result["result"], key: merged}}
+            self.view[op["id"]] = result
+
+    def _gates(self, a_rows: dict[str, Any], b: dict[str, Any], c_answer: dict[str, Any]) -> dict[str, bool]:
+        b_rows = {r.get("target"): r for r in (b["panes"].get("result") or {}).get("targets", [])}
+        equivalent_ab = all(digest(a_rows.get(n)) == digest(b_rows.get(n)) for n in self.sessions)
+        equivalent_bc = all(digest(self.view.get(op_id)) == digest(b[op_id])
+                            for op_id in ("sessions", "panes", "tasks") if b.get(op_id) is not None)
+        delivered = {op["id"]: op for op in c_answer.get("ops", [])}
+        blockers_visible = True
+        for op_id, key, id_key in (("panes", "targets", "target"), ("tasks", "tasks", "task_id")):
+            if b.get(op_id) is None:
+                continue
+            for i, row in enumerate((b[op_id].get("result") or {}).get(key, [])):
+                if not is_blocker(row):
+                    continue
+                op = delivered.get(op_id) or {}
+                rows = ((op.get("result") or {}).get("result") or {}).get(key) or []
+                if op.get("unchanged") or i >= len(rows) or rows[i].get("unchanged"):
+                    blockers_visible = False
+        return {"equivalent_A_B": equivalent_ab, "equivalent_B_C": equivalent_bc,
+                "blockers_visible_C": blockers_visible}
+
+    def _scenario(self, snapshot: dict[str, Any]) -> str:
+        if self.previous is None:
+            return "first"
+        changed = sum(digest(snapshot["sessions"].get(n)) != digest(self.previous["sessions"].get(n))
+                      for n in self.sessions)
+        if changed == 0:
+            return "idle"
+        return "all_active" if changed == len(self.sessions) else "partial"
+
+
+def _projection(task_id: str, task: dict[str, Any] | None) -> dict[str, Any]:
+    """The production terminal_task_batch_status 5-field projection."""
+    task = task or {}
+    state = task.get("state", task.get("status"))
+    return {"task_id": task_id, "state": state, "status": state,
+            "session": task.get("target", task.get("session")), "queue_position": None}
+
+
+def summarize(rounds: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per scenario; the first round (no history) is its own scenario."""
+    by: dict[str, dict[str, Any]] = {}
+    for r in rounds:
+        s = by.setdefault(r["scenario"], {"rounds": 0, **{m: {"chars": 0, "calls": 0, "ms": 0.0} for m in MODES},
+                                          "gate_failures": 0})
+        s["rounds"] += 1
+        for m in MODES:
+            for k in ("chars", "calls", "ms"):
+                s[m][k] += r[m][k]
+        s["gate_failures"] += sum(1 for ok in r["gates"].values() if not ok)
+    for s in by.values():
+        for m in MODES:
+            s[m]["est_tokens"] = s[m]["chars"] // CHARS_PER_TOKEN
+            s[m]["ms"] = round(s[m]["ms"], 2)
+        a, b, c = (s[m]["chars"] for m in MODES)
+        s["C_saving_vs_A_pct"] = round(100 * (1 - c / a), 1) if a else None
+        s["C_saving_vs_B_pct"] = round(100 * (1 - c / b), 1) if b else None
+        s["cheapest"] = min(MODES, key=lambda m: s[m]["chars"])
+    total_failures = sum(s["gate_failures"] for s in by.values())
+    return {"token_estimate": "chars/4 of request+response JSON (estimate, not provider-measured)",
+            "actual_tokens": None, "scenarios": by, "gate_failures": total_failures,
+            "gates": "PASS" if total_failures == 0 else "FAIL"}
+
+
+def snapshot_from_batch(answer: dict[str, Any]) -> dict[str, Any]:
+    """Build a harness snapshot from ONE live read-only batch answer
+    (ops: sessions=list_sessions, panes=inspect targets, tasks=task_batch_status)."""
+    ops = {op.get("id"): (op.get("result") or {}).get("result") or {} for op in answer.get("ops", [])}
+    sessions = {}
+    for row in ops.get("panes", {}).get("targets", []) or []:
+        if not isinstance(row, dict) or "target" not in row:
+            continue
+        status = {k: v for k, v in row.items() if k not in ("target", "tail", "tail_truncated", "error")}
+        if "error" in row:
+            status = {"error": row["error"]}
+        sessions[row["target"]] = {"status": status, "tail": row.get("tail") or ""}
+    tasks = {t.get("task_id"): {"state": t.get("state"), "target": t.get("session")}
+             for t in ops.get("tasks", {}).get("tasks", []) or [] if isinstance(t, dict)}
+    return {"sessions": sessions, "tasks": tasks,
+            "session_list": list(ops.get("sessions", {}).get("sessions", []) or [])}
+
+
+def run_rounds(snapshots: list[dict[str, Any]], sessions: list[str], task_ids: list[str]) -> dict[str, Any]:
+    engine = ABC(sessions, task_ids)
+    try:
+        rounds = [engine.round(s) for s in snapshots]
+    finally:
+        engine.close()
+    return {"rounds": len(rounds), **summarize(rounds)}
+
+
+__all__ = ["ABC", "run_rounds", "snapshot_from_batch", "summarize", "Path"]

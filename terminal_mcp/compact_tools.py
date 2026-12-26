@@ -524,6 +524,9 @@ class CompactTerminalTools:
         # Both None disables workflow_* (batch/describe need no store).
         self.workflows: Any = None
         self.workflow_factory: Callable[[], Any] | None = None
+        # TokenGuard compact delta (args.since_etag): bounded, in memory.
+        from .code_mode import DeltaCache
+        self.delta_cache: Any = DeltaCache()
         # spec_steward.SpecSteward, injected by mcp_app when enabled. Records
         # each delegated intent (advisory only, never refuses); None = off.
         self.spec_steward: Any = None
@@ -2787,19 +2790,24 @@ class CompactTerminalTools:
             aliases = {k: v for k, v in TURN_ACTION_ALIASES.items() if v not in QUEUE_SUBMISSION_ACTIONS}
             return code_mode.describe(args.get("name"), public, aliases)
         if action == "batch":
-            ops, err = code_mode.validate_ops(args.get("ops"))
-            if err:
-                return {**err, "action": action}
-            since = args.get("since")
-            if since is not None and not isinstance(since, dict):
-                return {"status": "FAILED", "error": "INVALID_SINCE", "action": action,
-                        "detail": "args.since is the `digests` object of a previous answer"}
-            return code_mode.run_batch(self.turn, ops, since=since, monotonic=self.monotonic)
+            def run(a: dict) -> dict[str, Any]:
+                ops, err = code_mode.validate_ops(a.get("ops"))
+                if err:
+                    return {**err, "action": action}
+                since = a.get("since")
+                if since is not None and not isinstance(since, dict):
+                    return {"status": "FAILED", "error": "INVALID_SINCE", "action": action,
+                            "detail": "args.since is the `digests` object of a previous answer"}
+                return code_mode.run_batch(self.turn, ops, since=since, monotonic=self.monotonic)
+            return code_mode.with_etag(args, self.delta_cache, run)
         if self.workflows is None and self.workflow_factory is not None:
             try:
                 self.workflows = self.workflow_factory()
             except Exception:  # noqa: BLE001 -- additive feature, fail soft
                 logging.getLogger(__name__).exception("code mode workflow store unavailable")
+        if action == "workflow_run":
+            return code_mode.with_etag(args, self.delta_cache, lambda a: code_mode.workflow_turn(
+                self.workflows, action, a, self.turn, monotonic=self.monotonic))
         return code_mode.workflow_turn(self.workflows, action, args, self.turn, monotonic=self.monotonic)
 
     def _handler_turn(self, action: str, *, target: str | None, text: str | None,
