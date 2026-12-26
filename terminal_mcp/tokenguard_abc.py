@@ -218,8 +218,8 @@ class ABC:
 _GATE_TEXT_KEYS = frozenset({"tail", "output", "last_output", "reason", "next_action", "detail"})
 _GATE_PATTERNS = re.compile(
     r'"(waiting_input|waiting_approval|blocked|stuck_composer|dispatch_uncertain|failed|error|'
-    r'needs_[a-z_]+|recovery_required|offline|unreachable)"'
-    r'|"input_required": true|"(error|tail_error|last_error)": "[^"]|"dispatch_blocker": \{', re.IGNORECASE)
+    r'needs_[a-z_]+|recovery_required|offline|unreachable|paused|waiting_session|delivery_unknown)"'
+    r'|"(input_required|requires_user_action)": true|"(error|tail_error|last_error)": "[^"]|"dispatch_blocker": \{', re.IGNORECASE)
 
 
 def _without_text(value: Any) -> Any:
@@ -306,12 +306,16 @@ def snapshot_from_reads(listing: dict[str, Any], inspect: dict[str, Any],
                                    "supervised_task": row.get("supervised_task"),
                                    "lifecycle": row.get("lifecycle")}
     tasks: dict[str, Any] = {}
+    unreadable = 0
     for task_id, answer in task_answers.items():
         task = ((answer or {}).get("result") or {}).get("task") if isinstance(answer, dict) else None
-        if not isinstance(task, dict):
-            raise IncompleteSnapshot("tasks")
-        tasks[task_id] = task
-    return {"sessions": sessions, "tasks": tasks,
+        if isinstance(task, dict):
+            tasks[task_id] = task
+        else:
+            # Gone (purged/finished) or unreadable: the replay serves the same
+            # UNKNOWN_TASK_ID to A, B and C, so the round stays comparable.
+            unreadable += 1
+    return {"sessions": sessions, "tasks": tasks, "tasks_unreadable": unreadable,
             "session_list": list(listing["result"].get("sessions") or [])}
 
 

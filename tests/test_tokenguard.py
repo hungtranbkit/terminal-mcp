@@ -247,7 +247,6 @@ def test_incomplete_live_reads_are_never_a_valid_snapshot():
     ok_inspect = {"status": "OK", "result": {"targets": []}}
     for listing, inspect, tasks in ((ok_list, {"status": "FAILED", "error": "X"}, {}),
                                     ({"status": "FAILED"}, ok_inspect, {}),
-                                    (ok_list, ok_inspect, {"dt_a": {"status": "FAILED", "error": "UNKNOWN_TASK_ID"}}),
                                     (ok_list, {"status": "OK"}, {})):
         with pytest.raises(IncompleteSnapshot):
             snapshot_from_reads(listing, inspect, tasks)
@@ -398,3 +397,24 @@ def test_the_gate_is_independent_of_the_router_classifier(monkeypatch):
     snap["tasks"] = {"dt_a": {"state": "STUCK_COMPOSER", "target": "s0"}}
     out = run_rounds([snap, snap], NAMES, ["dt_a"])
     assert out["gates"] == "FAIL"
+
+
+# --- review round 5 -------------------------------------------------------------
+
+@pytest.mark.parametrize("state", ["PAUSED", "WAITING_SESSION", "DELIVERY_UNKNOWN"])
+def test_queue_attention_states_are_blockers_for_router_and_gate(state):
+    from terminal_mcp.tokenguard_abc import looks_blocked
+    answer = {"status": "OK", "result": {"task": {"status": state}}}
+    assert cm.is_blocker(answer) and looks_blocked(answer)
+    flagged = {"status": "OK", "result": {"task": {"status": "QUEUED", "requires_user_action": True}}}
+    assert cm.is_blocker(flagged) and looks_blocked(flagged)
+
+
+def test_a_task_that_disappears_mid_run_does_not_void_the_cycle():
+    from terminal_mcp.tokenguard_abc import snapshot_from_reads
+    snap = snapshot_from_reads({"status": "OK", "result": {"sessions": []}},
+                               {"status": "OK", "result": {"targets": []}},
+                               {"dt_gone": {"status": "FAILED", "error": "UNKNOWN_TASK_ID"}})
+    assert snap["tasks"] == {} and snap["tasks_unreadable"] == 1
+    out = run_rounds([_snap(0), {**_snap(0), "tasks": {}}], NAMES, ["dt_a"])
+    assert out["gates"] == "PASS"                                  # the vanished task is shown in full

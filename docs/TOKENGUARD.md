@@ -36,8 +36,9 @@ Per operation, the server picks the cheapest safe form; it never makes an extra 
 Blockers are **always** returned in full. The check scans the whole op answer
 (pane text excluded): a blocker state (`WAITING_INPUT`, `WAITING_APPROVAL`,
 `BLOCKED`, `STUCK_COMPOSER`, `DISPATCH_UNCERTAIN`, `FAILED`, `ERROR`, `NEEDS_*`,
-`RECOVERY_REQUIRED`, `OFFLINE`, `UNREACHABLE`) under `state` / `status` /
-`task_state` / `lifecycle_state`, `input_required: true`, or a non-empty
+`RECOVERY_REQUIRED`, `OFFLINE`, `UNREACHABLE`, and the queue's `PAUSED` /
+`WAITING_SESSION` / `DELIVERY_UNKNOWN`) under `state` / `status` / `task_state` / `lifecycle_state`,
+`input_required: true`, `requires_user_action: true`, or a non-empty
 `error` / `tail_error` / `last_error` / `dispatch_blocker` anywhere in it. It is
 deliberately broad: a false positive only sends that op in full.
 

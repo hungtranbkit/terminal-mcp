@@ -216,7 +216,9 @@ def digest(value: Any) -> str:
 #: blocker: it is ALWAYS returned in full, never as "unchanged".
 BLOCKER_STATES = frozenset({"WAITING_INPUT", "WAITING_APPROVAL", "BLOCKED", "STUCK_COMPOSER",
                             "DISPATCH_UNCERTAIN", "FAILED", "ERROR", "NEEDS_INPUT", "NEEDS_HUMAN",
-                            "NEEDS_REWORK", "RECOVERY_REQUIRED", "OFFLINE", "UNREACHABLE"})
+                            "NEEDS_REWORK", "NEEDS_DECISION", "RECOVERY_REQUIRED", "OFFLINE", "UNREACHABLE",
+                            # queue statuses the queue service itself flags for attention
+                            "PAUSED", "WAITING_SESSION", "DELIVERY_UNKNOWN"})
 _STATE_KEYS = ("state", "status", "task_state", "lifecycle_state")
 _PROBLEM_KEYS = ("error", "tail_error", "last_error", "dispatch_blocker")
 #: Pane text is untrusted program output: never interpreted as a state.
@@ -236,7 +238,7 @@ def is_blocker(value: Any, _depth: int = 0) -> bool:
         return any(is_blocker(v, _depth + 1) for v in value)
     if not isinstance(value, dict):
         return False
-    if value.get("input_required") is True:
+    if value.get("input_required") is True or value.get("requires_user_action") is True:
         return True
     for key in _PROBLEM_KEYS:
         if value.get(key):
