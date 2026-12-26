@@ -212,9 +212,91 @@ def digest(value: Any) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
+#: A row or op in one of these states (or with input_required / an error) is a
+#: blocker: it is ALWAYS returned in full, never as "unchanged".
+BLOCKER_STATES = frozenset({"WAITING_INPUT", "WAITING_APPROVAL", "BLOCKED", "STUCK_COMPOSER",
+                            "DISPATCH_UNCERTAIN", "FAILED", "ERROR", "NEEDS_INPUT", "NEEDS_HUMAN",
+                            "NEEDS_REWORK", "NEEDS_DECISION", "RECOVERY_REQUIRED", "OFFLINE", "UNREACHABLE",
+                            # queue statuses the queue service itself flags for attention
+                            "PAUSED", "WAITING_SESSION", "DELIVERY_UNKNOWN",
+                            "DEGRADED", "POST_COMPLETION_ADVISORY"})
+#: Fields whose every value except the healthy one needs attention.
+_HEALTHY = {"attention_state": "NONE", "health_state": "EXECUTION_OK"}
+_STATE_KEYS = ("state", "status", "task_state", "lifecycle_state")
+_PROBLEM_KEYS = ("error", "tail_error", "last_error", "dispatch_blocker")
+#: Pane text is untrusted program output: never interpreted as a state.
+_SKIP_KEYS = _TEXT_FIELDS | {"reason", "next_action", "detail"}
+#: Multi-row results that get row-level delta: (action, list key, row id key).
+_ROW_LISTS = {"inspect": ("targets", "target"), "task_batch_status": ("tasks", "task_id")}
+
+
+def is_blocker(value: Any, _depth: int = 0) -> bool:
+    """True if ANYWHERE in a row/op answer (bounded depth) something reports a
+    state a human or the caller must act on: a blocker state under a state
+    key, input_required, or a non-empty error / dispatch_blocker. Deliberately
+    broad -- a false positive only costs sending that op/row in full."""
+    if _depth > 8:
+        return False
+    if isinstance(value, list):
+        return any(is_blocker(v, _depth + 1) for v in value)
+    if not isinstance(value, dict):
+        return False
+    if value.get("input_required") is True or value.get("requires_user_action") is True:
+        return True
+    for key in _PROBLEM_KEYS:
+        if value.get(key):
+            return True
+    for key in _STATE_KEYS:
+        if str(value.get(key) or "").upper() in BLOCKER_STATES:
+            return True
+    for key, healthy in _HEALTHY.items():
+        if value.get(key) and str(value[key]).upper() != healthy:
+            return True
+    return any(is_blocker(v, _depth + 1) for k, v in value.items()
+               if k not in _SKIP_KEYS and isinstance(v, (dict, list)))
+
+
+def _rows_of(action: str, answer: Any) -> tuple[list[Any], str] | None:
+    spec = _ROW_LISTS.get(action)
+    if spec is None or not isinstance(answer, dict) or not isinstance(answer.get("result"), dict):
+        return None
+    rows = answer["result"].get(spec[0])
+    return (rows, spec[1]) if isinstance(rows, list) and len(rows) > 1 else None
+
+
+def _route(op: dict[str, Any], answer: Any, since: dict[str, str],
+           digests: dict[str, str], row_delta: bool = False) -> tuple[str, Any]:
+    """Adaptive routing for one op answer -> (route, payload).
+
+    unchanged : the whole op equals the client's previous digest (and no blocker)
+    rows      : a multi-row op where only some rows changed -> only those rows
+                (unchanged rows become {<id key>: ..., "unchanged": true})
+    full      : everything else -- first sight, most rows changed, any doubt.
+    Row digests are always recorded so the next call can use them."""
+    op_id = op["id"]
+    current = digests[op_id]
+    listed = _rows_of(op["action"], answer) if row_delta else None
+    if listed is not None:              # recorded even when the op is unchanged
+        rows, key = listed
+        row_digests = [digest(r) for r in rows]
+        for i, d in enumerate(row_digests):
+            digests[f"{op_id}#{i}"] = d
+    if since.get(op_id) == current and not is_blocker(answer):
+        return "unchanged", None
+    if listed is None:
+        return "full", answer
+    same = [since.get(f"{op_id}#{i}") == d and not is_blocker(rows[i]) for i, d in enumerate(row_digests)]
+    if not any(same):
+        return "full", answer
+    rendered = [{key: r.get(key) if isinstance(r, dict) else None, "unchanged": True} if same[i] else r
+                for i, r in enumerate(rows)]
+    spec = _ROW_LISTS[op["action"]][0]
+    return "rows", {**answer, "result": {**answer["result"], spec: rendered}}
+
+
 def run_batch(turn: Callable[..., dict[str, Any]], ops: list[dict[str, Any]], *,
               since: dict[str, str] | None = None, monotonic: Callable[[], float] = time.monotonic,
-              budget_seconds: float = BATCH_BUDGET_SECONDS) -> dict[str, Any]:
+              budget_seconds: float = BATCH_BUDGET_SECONDS, row_delta: bool = False) -> dict[str, Any]:
     """Run validated ops in order through `turn`; never raises."""
     since = since if isinstance(since, dict) else {}
     started = monotonic()
@@ -223,6 +305,7 @@ def run_batch(turn: Callable[..., dict[str, Any]], ops: list[dict[str, Any]], *,
     digests: dict[str, str] = {}
     used = 0
     counts = {"ok": 0, "failed": 0, "unchanged": 0, "skipped": 0}
+    routes = {"unchanged": 0, "rows": 0, "full": 0, "fallback": 0}
     for op in ops:
         row: dict[str, Any] = {"id": op["id"], "action": op["action"]}
         if monotonic() - started + slowest > budget_seconds:
@@ -239,28 +322,113 @@ def run_batch(turn: Callable[..., dict[str, Any]], ops: list[dict[str, Any]], *,
             answer = _error("OP_EXCEPTION", detail=type(exc).__name__)
         slowest = max(slowest, monotonic() - op_started)
         answer = apply_filters(answer, op)
-        # The digest is returned once, in the top-level `digests` map.
-        digests[op["id"]] = current = digest(answer)
+        # Digests are returned once, in the top-level `digests` map.
+        digests[op["id"]] = digest(answer)
         failed = isinstance(answer, dict) and answer.get("status") == "FAILED"
         row["status"] = "FAILED" if failed else "OK"
-        if since.get(op["id"]) == current:
+        try:
+            route, payload = _route(op, answer, since, digests, row_delta)
+        except Exception:  # noqa: BLE001 -- safe fallback: the full answer, never a hidden one
+            route, payload = "fallback", answer
+        routes[route] += 1
+        if route == "unchanged":
             row["unchanged"] = True
             counts["unchanged"] += 1
         else:
+            if route == "rows":
+                row["route"] = "rows"
+            answer = payload
             size = len(json.dumps(answer, ensure_ascii=False, default=str))
             if used + size > MAX_BATCH_RESPONSE_CHARS:
                 row.update(result_omitted=True, error="BATCH_RESPONSE_CAP",
                            detail=f"response cap {MAX_BATCH_RESPONSE_CHARS} chars reached; run this op alone")
-                digests.pop(op["id"], None)    # not delivered: never report it as seen
+                for key in [k for k in digests if k == op["id"] or k.startswith(op["id"] + "#")]:
+                    digests.pop(key)           # not delivered: never report it as seen
             else:
                 used += size
                 row["result"] = answer
             counts["failed" if failed else "ok"] += 1
         results.append(row)
     return {"status": "OK", "action": "batch", "ops": results, "digests": digests, "counts": counts,
+            "routes": routes,
             "untrusted_output": True, "untrusted_fields": ["ops[].result"],
             "limits": {"max_ops": MAX_OPS, "response_chars": MAX_BATCH_RESPONSE_CHARS,
                        "budget_seconds": budget_seconds}}
+
+
+#: Internal: set only by with_etag -- row-level delta is part of the compact
+#: (etag) form, so existing args.since clients see no change in shape.
+ROW_DELTA_FLAG = "_row_delta"
+
+
+class DeltaCache:
+    """Content-addressed digest maps for the compact delta form (TokenGuard V1).
+
+    `put(digests)` returns etag = hash(digests); `get(etag)` returns that exact
+    map. Entries are immutable, so a lost answer cannot hide a change: the
+    client's previous etag still names what it actually received. Bounded LRU
+    in memory; an unknown or evicted etag simply means full answers."""
+
+    def __init__(self, max_entries: int = 1024, ttl_seconds: float = 86400.0,
+                 clock: Callable[[], float] = time.monotonic, max_digests: int = 100_000) -> None:
+        self.max_entries, self.ttl, self.clock = max_entries, ttl_seconds, clock
+        self.max_digests = max_digests          # total digests held (bounds memory, ~10 MiB)
+        self._lock = threading.Lock()
+        self._items: dict[str, tuple[float, dict[str, str]]] = {}
+        self._held = 0
+
+    def _drop(self, etag: str) -> None:
+        item = self._items.pop(etag, None)
+        if item is not None:
+            self._held -= len(item[1])
+
+    def put(self, digests: dict[str, str]) -> str:
+        etag = hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()[:20]
+        if len(digests) > self.max_digests:
+            return etag                         # not kept: the next call is simply answered in full
+        with self._lock:
+            now = self.clock()
+            for old in [e for e, (t, _) in self._items.items() if now - t > self.ttl]:
+                self._drop(old)
+            self._drop(etag)
+            self._items[etag] = (now, dict(digests))
+            self._held += len(digests)
+            while self._items and (len(self._items) > self.max_entries or self._held > self.max_digests):
+                self._drop(next(iter(self._items)))
+        return etag
+
+    def get(self, etag: Any) -> dict[str, str]:
+        if not isinstance(etag, str) or not etag:
+            return {}
+        with self._lock:
+            item = self._items.get(etag)
+            if item is None or self.clock() - item[0] > self.ttl:
+                self._drop(etag)
+                return {}
+            self._items.pop(etag)
+            self._items[etag] = item            # most recently used last
+            return dict(item[1])
+
+
+def with_etag(args: dict[str, Any], cache: DeltaCache | None,
+              run: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    """`args.since_etag` (null on the first call) selects the compact delta
+    form: the client echoes one etag instead of the digest map, and the answer
+    carries `etag` instead of `digests`. Without it nothing changes."""
+    args = {k: v for k, v in args.items() if k != ROW_DELTA_FLAG}
+    if "since_etag" not in args or cache is None:
+        return run(args)
+    if args.get("since") is not None:
+        return _error("INVALID_SINCE", action=args.get("action"),
+                      detail="pass args.since or args.since_etag, not both")
+    known = cache.get(args.get("since_etag"))
+    result = run({**{k: v for k, v in args.items() if k != "since_etag"}, "since": known, ROW_DELTA_FLAG: True})
+    if isinstance(result, dict) and isinstance(result.get("digests"), dict):
+        result = dict(result)
+        digests = result.pop("digests")
+        result["etag"] = cache.put(digests)
+        result["delta_base"] = "known" if known else "none"
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -282,10 +450,12 @@ DESCRIBE: dict[str, str] = {
     "task_batch_status": "task_ids. Read-only.",
     "batch": f"args.ops: 1..{MAX_OPS} of {{id?, action in {list(BATCH_READ_ACTIONS)}, target?, targets?, "
              "task_id?, task_ids?, idempotency_key?, tail_lines?, include?[str], exclude?[str], max_chars?}; "
-             "args.since: {op id: digest} from a previous answer -> unchanged ops return {unchanged: true}.",
+             "args.since: {op id: digest} from a previous answer -> unchanged ops return {unchanged: true}; "
+             "or args.since_etag (null first) -> a short `etag` instead of `digests`. "
+             "With since_etag multi-row ops return only changed rows; blockers always shown.",
     "describe": "args.name: one action -> its arguments; no name -> the action list.",
     "workflow_save": "args.name, args.ops (as batch). Stores a named read-only batch durably.",
-    "workflow_run": "args.name, args.since (digests from a previous answer, as for batch).",
+    "workflow_run": "args.name, args.since or args.since_etag (as for batch).",
     "workflow_list": "no args.",
     "workflow_delete": "args.name.",
 }
@@ -403,4 +573,5 @@ def workflow_turn(store: WorkflowStore | None, action: str, args: dict[str, Any]
     ops, err = validate_ops(stored)
     if err:
         return {**err, "action": action, "name": name}
-    return {**run_batch(turn, ops, since=since, monotonic=monotonic), "action": action, "name": name}
+    return {**run_batch(turn, ops, since=since, monotonic=monotonic, row_delta=args.get(ROW_DELTA_FLAG) is True),
+            "action": action, "name": name}
