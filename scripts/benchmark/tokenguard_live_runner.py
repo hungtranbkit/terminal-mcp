@@ -140,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
                 ms, size, answer = client.tool("terminal_turn", {"action": "batch", "args": {"ops": ops}})
                 if answer.get("status") != "OK":
                     raise RuntimeError(str(answer.get("error")))
-                result = engine.round(snapshot_from_batch(answer))
+                result = engine.round(snapshot_from_batch(answer))     # raises unless complete
                 live_ms.append(ms)
                 live_bytes.append(size)
                 rounds.append(result)

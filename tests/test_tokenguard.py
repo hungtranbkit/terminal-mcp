@@ -235,3 +235,50 @@ def test_live_runner_refuses_a_high_frequency_interval(tmp_path):
     from scripts.benchmark import tokenguard_live_runner as runner
     with pytest.raises(SystemExit):
         runner.main(["--out", str(tmp_path), "--interval", "5"])
+
+
+# --- review round 1 -------------------------------------------------------------
+
+def test_an_incomplete_live_batch_is_never_a_valid_snapshot():
+    from terminal_mcp.tokenguard_abc import IncompleteSnapshot, snapshot_from_batch
+    ok = {"status": "OK", "result": {"targets": []}}
+    for ops in ([],
+                [{"id": "panes", "status": "OK", "result_omitted": True, "error": "BATCH_RESPONSE_CAP"}],
+                [{"id": "panes", "status": "SKIPPED", "error": "BATCH_BUDGET_EXCEEDED"}],
+                [{"id": "panes", "status": "FAILED", "result": {"status": "FAILED", "error": "X"}}],
+                [{"id": "panes", "status": "OK", "unchanged": True}],
+                [{"id": "sessions", "status": "OK", "result": ok}, {"id": "panes", "status": "OK"}]):
+        with pytest.raises(IncompleteSnapshot):
+            snapshot_from_batch({"status": "OK", "ops": ops})
+    assert snapshot_from_batch({"status": "OK", "ops": [{"id": "panes", "status": "OK", "result": ok}]}
+                               )["sessions"] == {}
+
+
+def test_a_task_only_change_is_partial_not_idle():
+    first = _snap(0)
+    task_moved = _snap(0)
+    task_moved["tasks"] = {"dt_a": {"state": "WAITING_INPUT", "target": "s0"}}
+    out = run_rounds([first, task_moved], NAMES, ["dt_a"])
+    assert set(out["scenarios"]) == {"first", "partial"} and out["gates"] == "PASS"
+
+
+def test_concurrent_migration_tolerates_a_column_added_by_the_other_server(tmp_path):
+    path = tmp_path / "race.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE tool_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,"
+                     " tool TEXT NOT NULL, session TEXT, ok INTEGER NOT NULL, latency_ms REAL)")
+    store = tool_metrics.ToolMetricsStore.__new__(tool_metrics.ToolMetricsStore)
+    store.path = path
+    with sqlite3.connect(path) as conn:
+        stale = {r[1] for r in conn.execute("PRAGMA table_info(tool_calls)")}
+        conn.execute("ALTER TABLE tool_calls ADD COLUMN req_chars INTEGER")      # the other server won
+        real_execute = conn.execute
+
+        class Conn:
+            def execute(self, sql, *a):
+                if sql.startswith("PRAGMA table_info"):
+                    return [(0, c) for c in stale]
+                return real_execute(sql, *a)
+        store._migrate(Conn())
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(tool_calls)")}
+    assert {"action", "req_chars", "resp_chars", "resp_bytes"} <= cols

@@ -174,13 +174,18 @@ class ABC:
                 "blockers_visible_C": blockers_visible}
 
     def _scenario(self, snapshot: dict[str, Any]) -> str:
+        """idle: nothing the check reads changed; all_active: every pane
+        changed; partial: anything in between (a pane, a task or the session
+        list -- digests ignore clock-only fields)."""
         if self.previous is None:
             return "first"
         changed = sum(digest(snapshot["sessions"].get(n)) != digest(self.previous["sessions"].get(n))
                       for n in self.sessions)
-        if changed == 0:
-            return "idle"
-        return "all_active" if changed == len(self.sessions) else "partial"
+        if changed == len(self.sessions):
+            return "all_active"
+        other = (digest(snapshot.get("tasks")) != digest(self.previous.get("tasks"))
+                 or digest(snapshot.get("session_list")) != digest(self.previous.get("session_list")))
+        return "partial" if changed or other else "idle"
 
 
 def _projection(task_id: str, task: dict[str, Any] | None) -> dict[str, Any]:
@@ -216,10 +221,23 @@ def summarize(rounds: list[dict[str, Any]]) -> dict[str, Any]:
             "gates": "PASS" if total_failures == 0 else "FAIL"}
 
 
+class IncompleteSnapshot(ValueError):
+    """The live batch did not deliver every op in full; the cycle must not count."""
+
+
 def snapshot_from_batch(answer: dict[str, Any]) -> dict[str, Any]:
     """Build a harness snapshot from ONE live read-only batch answer
-    (ops: sessions=list_sessions, panes=inspect targets, tasks=task_batch_status)."""
-    ops = {op.get("id"): (op.get("result") or {}).get("result") or {} for op in answer.get("ops", [])}
+    (ops: sessions=list_sessions, panes=inspect targets, tasks=task_batch_status).
+    Raises IncompleteSnapshot unless every op arrived OK and in full."""
+    delivered = answer.get("ops") if isinstance(answer, dict) else None
+    if not isinstance(delivered, list) or not delivered:
+        raise IncompleteSnapshot("no ops")
+    for op in delivered:
+        result = op.get("result") if isinstance(op, dict) else None
+        if (not isinstance(result, dict) or op.get("status") != "OK" or op.get("unchanged")
+                or op.get("route") or "error" in op or result.get("status") != "OK"):
+            raise IncompleteSnapshot(str(op.get("id") if isinstance(op, dict) else "?"))
+    ops = {op.get("id"): (op.get("result") or {}).get("result") or {} for op in delivered}
     sessions = {}
     for row in ops.get("panes", {}).get("targets", []) or []:
         if not isinstance(row, dict) or "target" not in row:

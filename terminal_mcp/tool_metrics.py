@@ -92,11 +92,16 @@ class ToolMetricsStore:
         """Them cot `action` vao db da ton tai. ALTER TABLE tren SQLite la
         thao tac metadata, khong viet lai bang, nen an toan voi db dang chay."""
         cols = {r[1] for r in connection.execute("PRAGMA table_info(tool_calls)")}
-        if "action" not in cols:
-            connection.execute("ALTER TABLE tool_calls ADD COLUMN action TEXT")
-        for col in ("req_chars", "resp_chars", "resp_bytes"):
+        # Two servers (full + observer) may migrate the same db at once: a
+        # column the other one just added is fine, anything else is not.
+        for col, kind in (("action", "TEXT"), ("req_chars", "INTEGER"), ("resp_chars", "INTEGER"),
+                          ("resp_bytes", "INTEGER")):
             if col not in cols:
-                connection.execute(f"ALTER TABLE tool_calls ADD COLUMN {col} INTEGER")
+                try:
+                    connection.execute(f"ALTER TABLE tool_calls ADD COLUMN {col} {kind}")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
 
     def record(self, tool: str, session: str | None, ok: bool,
                latency_ms: float, action: str | None = None, *,
