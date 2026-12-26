@@ -98,8 +98,13 @@ class ABC:
         self._tmp = tempfile.TemporaryDirectory()
         h = self.h
         self.tools = CompactTerminalTools(h, h, run_journal=None, handlers={
-            "list_sessions": lambda **_: {"sessions": list(h.snapshot["session_list"])},
-            "task_batch_status": lambda ids: {"tasks": [_projection(t, h.snapshot["tasks"].get(t)) for t in ids]},
+            # Production shapes: the listing keeps unreachable_nodes etc.; an
+            # unknown task is answered with its error.
+            "list_sessions": lambda **_: {**(h.snapshot.get("listing_extra") or {}),
+                                          "sessions": list(h.snapshot["session_list"])},
+            "task_batch_status": lambda ids: {"tasks": [
+                _projection(t, h.snapshot["tasks"][t]) if t in h.snapshot["tasks"]
+                else {"task_id": t, "status": "FAILED", "error": "UNKNOWN_TASK_ID"} for t in ids]},
         })
         self.tools.direct_tasks = h
         self.tools.lifecycle_lookup = h.lifecycle
@@ -222,7 +227,8 @@ class ABC:
         if changed == len(self.sessions):
             return "all_active"
         other = (digest(snapshot.get("tasks")) != digest(self.previous.get("tasks"))
-                 or digest(snapshot.get("session_list")) != digest(self.previous.get("session_list")))
+                 or digest(snapshot.get("session_list")) != digest(self.previous.get("session_list"))
+                 or digest(snapshot.get("listing_extra")) != digest(self.previous.get("listing_extra")))
         return "partial" if changed or other else "idle"
 
 
@@ -345,7 +351,8 @@ def snapshot_from_reads(listing: dict[str, Any], inspect: dict[str, Any],
         else:
             raise IncompleteSnapshot("tasks")       # transient: the cycle must not count
     return {"sessions": sessions, "tasks": tasks, "tasks_unreadable": unreadable,
-            "session_list": list(listing["result"].get("sessions") or [])}
+            "session_list": list(listing["result"].get("sessions") or []),
+            "listing_extra": {k: v for k, v in listing["result"].items() if k != "sessions"}}
 
 
 def run_rounds(snapshots: list[dict[str, Any]], sessions: list[str], task_ids: list[str]) -> dict[str, Any]:

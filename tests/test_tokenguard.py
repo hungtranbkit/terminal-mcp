@@ -496,3 +496,26 @@ def test_delta_cache_bounds_total_digests_and_sweeps_expired():
     now[0] = 100.0
     cache.put({"x": "y"})
     assert cache._held == 1                                         # expired entries swept on put
+
+
+# --- review round 7 -------------------------------------------------------------
+
+def test_replay_keeps_unreachable_nodes_and_unknown_task_errors():
+    """Production sends these ops in full every time; the replay must too."""
+    from terminal_mcp.tokenguard_abc import snapshot_from_reads
+    listing = {"status": "OK", "result": {"sessions": [{"name": n} for n in NAMES],
+                                          "unreachable_nodes": [{"node_id": "n2", "status": "offline"}],
+                                          "listed_in_seconds": 0.4}}
+    inspect = {"status": "OK", "result": {"targets": [{"target": n, "state": "IDLE", "tail": "x"} for n in NAMES]}}
+    gone = {"dt_gone": {"status": "OK", "result": {"status": "FAILED", "error": "UNKNOWN_TASK_ID"}}}
+    snap = snapshot_from_reads(listing, inspect, gone)
+    engine = ABC(NAMES, ["dt_gone"])
+    try:
+        engine.round(snap)
+        idle = engine.round(snap)
+        assert idle["scenario"] == "idle" and all(idle["gates"].values())
+        assert idle["C_code_mode"]["routes"].get("unchanged", 0) == 1      # only the panes op
+        assert "offline" in json.dumps(engine.view["sessions"])
+        assert "UNKNOWN_TASK_ID" in json.dumps(engine.view["tasks"])
+    finally:
+        engine.close()
