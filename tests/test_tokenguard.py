@@ -389,3 +389,12 @@ def test_request_size_counts_only_arguments_the_client_sent(tmp_path):
     with sqlite3.connect(tmp_path / "m.db") as conn:
         req = conn.execute("SELECT req_chars FROM tool_calls").fetchone()[0]
     assert req == len('{"action":"inspect","target":"s"}')
+
+
+def test_the_gate_is_independent_of_the_router_classifier(monkeypatch):
+    """Review round 4: a blocker state the router does not know still fails the gate."""
+    monkeypatch.setattr(cm, "BLOCKER_STATES", frozenset({"WAITING_INPUT"}))
+    snap = _snap(0)
+    snap["tasks"] = {"dt_a": {"state": "STUCK_COMPOSER", "target": "s0"}}
+    out = run_rounds([snap, snap], NAMES, ["dt_a"])
+    assert out["gates"] == "FAIL"

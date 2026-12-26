@@ -2798,7 +2798,8 @@ class CompactTerminalTools:
                 if since is not None and not isinstance(since, dict):
                     return {"status": "FAILED", "error": "INVALID_SINCE", "action": action,
                             "detail": "args.since is the `digests` object of a previous answer"}
-                return code_mode.run_batch(self.turn, ops, since=since, monotonic=self.monotonic)
+                return code_mode.run_batch(self.turn, ops, since=since, monotonic=self.monotonic,
+                                           row_delta=a.get(code_mode.ROW_DELTA_FLAG) is True)
             return code_mode.with_etag(args, self.delta_cache, run)
         if self.workflows is None and self.workflow_factory is not None:
             try:
@@ -2806,6 +2807,7 @@ class CompactTerminalTools:
             except Exception:  # noqa: BLE001 -- additive feature, fail soft
                 logging.getLogger(__name__).exception("code mode workflow store unavailable")
         if action == "workflow_run":
+            # with_etag always strips a client-sent row-delta flag first.
             return code_mode.with_etag(args, self.delta_cache, lambda a: code_mode.workflow_turn(
                 self.workflows, action, a, self.turn, monotonic=self.monotonic))
         return code_mode.workflow_turn(self.workflows, action, args, self.turn, monotonic=self.monotonic)

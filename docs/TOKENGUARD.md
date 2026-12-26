@@ -27,24 +27,35 @@ python -m terminal_mcp.tokenguard report --period month --buckets 12
 Per operation, the server picks the cheapest safe form; it never makes an extra call:
 
 * **unchanged** — the op equals the client's previous digest → `{unchanged: true}`;
-* **rows** — a multi-row `inspect` / `task_batch_status` op where only some rows
-  changed → only those rows (others `{target|task_id, unchanged: true}`);
+* **rows** (compact form only, below) — a multi-row `inspect` / `task_batch_status`
+  op where only some rows changed → only those rows (others
+  `{target|task_id, unchanged: true}`);
 * **full** — first sight, every row changed, or any doubt;
 * **fallback** — any routing error → the full answer.
 
-Blockers (`WAITING_INPUT`, `BLOCKED`, `STUCK_COMPOSER`, `DISPATCH_UNCERTAIN`,
-`FAILED`, `ERROR`, `NEEDS_*`, `input_required`, any `error`) are **always**
-returned in full. `args.since_etag` (null on the first call) replaces the
-digest map in both directions with one short etag; the etag names an immutable,
-content-addressed map in a bounded in-memory cache (1024 entries, 24 h), so a
-lost answer cannot hide a change and an unknown etag simply means full answers.
+Blockers are **always** returned in full. The check scans the whole op answer
+(pane text excluded): a blocker state (`WAITING_INPUT`, `WAITING_APPROVAL`,
+`BLOCKED`, `STUCK_COMPOSER`, `DISPATCH_UNCERTAIN`, `FAILED`, `ERROR`, `NEEDS_*`,
+`RECOVERY_REQUIRED`, `OFFLINE`, `UNREACHABLE`) under `state` / `status` /
+`task_state` / `lifecycle_state`, `input_required: true`, or a non-empty
+`error` / `tail_error` / `last_error` / `dispatch_blocker` anywhere in it. It is
+deliberately broad: a false positive only sends that op in full.
+
+**Compact form** — `args.since_etag` (null on the first call) replaces the digest
+map in both directions with one short etag and enables row-level delta. The
+etag names an immutable, content-addressed map in a bounded in-memory cache
+(1024 entries, 24 h), so a lost answer cannot hide a change and an unknown etag
+simply means full answers. Callers using `args.since` keep the earlier shape
+(whole-op delta) — only the blocker rule is new for them.
 
 ## A/B/C on identical snapshots
 
 `terminal_mcp/tokenguard_abc.py` replays the same check three ways through the
 real `turn()` on one in-memory snapshot per round — A per-item calls, B the best
 existing batched calls, C one `workflow_run` with `since_etag` — and gates each
-round: A rows == B rows, C reconstructed == B, every blocker visible in C.
+round: A rows == B rows, C reconstructed == B, C complete (status OK, every op
+delivered), and every blocker visible in C — judged by the gate's own text scan
+of B's answer, independent of the router's classifier.
 Offline: `python -m scripts.benchmark.tokenguard_abc_bench FIXTURE` (idle /
 partial / all-active plan).
 

@@ -214,35 +214,38 @@ def digest(value: Any) -> str:
 
 #: A row or op in one of these states (or with input_required / an error) is a
 #: blocker: it is ALWAYS returned in full, never as "unchanged".
-BLOCKER_STATES = frozenset({"WAITING_INPUT", "BLOCKED", "STUCK_COMPOSER", "DISPATCH_UNCERTAIN", "FAILED",
-                            "ERROR", "NEEDS_INPUT", "NEEDS_HUMAN", "NEEDS_REWORK"})
+BLOCKER_STATES = frozenset({"WAITING_INPUT", "WAITING_APPROVAL", "BLOCKED", "STUCK_COMPOSER",
+                            "DISPATCH_UNCERTAIN", "FAILED", "ERROR", "NEEDS_INPUT", "NEEDS_HUMAN",
+                            "NEEDS_REWORK", "RECOVERY_REQUIRED", "OFFLINE", "UNREACHABLE"})
+_STATE_KEYS = ("state", "status", "task_state", "lifecycle_state")
+_PROBLEM_KEYS = ("error", "tail_error", "last_error", "dispatch_blocker")
+#: Pane text is untrusted program output: never interpreted as a state.
+_SKIP_KEYS = _TEXT_FIELDS | {"reason", "next_action", "detail"}
 #: Multi-row results that get row-level delta: (action, list key, row id key).
 _ROW_LISTS = {"inspect": ("targets", "target"), "task_batch_status": ("tasks", "task_id")}
 
 
-def is_blocker(value: Any) -> bool:
-    """True if a row/op answer reports something a human or the caller must act on."""
+def is_blocker(value: Any, _depth: int = 0) -> bool:
+    """True if ANYWHERE in a row/op answer (bounded depth) something reports a
+    state a human or the caller must act on: a blocker state under a state
+    key, input_required, or a non-empty error / dispatch_blocker. Deliberately
+    broad -- a false positive only costs sending that op/row in full."""
+    if _depth > 8:
+        return False
+    if isinstance(value, list):
+        return any(is_blocker(v, _depth + 1) for v in value)
     if not isinstance(value, dict):
         return False
-    if value.get("input_required") is True or "error" in value or "tail_error" in value:
+    if value.get("input_required") is True:
         return True
-    for key in ("state", "status", "task_state"):
+    for key in _PROBLEM_KEYS:
+        if value.get(key):
+            return True
+    for key in _STATE_KEYS:
         if str(value.get(key) or "").upper() in BLOCKER_STATES:
             return True
-    # An inspect row can be IDLE while its supervised task waits for a human;
-    # a task_status answer carries the task record under `task`.
-    for key in ("supervised_task", "lifecycle", "task"):
-        if isinstance(value.get(key), dict) and is_blocker(value[key]):
-            return True
-    result = value.get("result")
-    if isinstance(result, dict):
-        if is_blocker(result):
-            return True
-        for rows_key, _ in _ROW_LISTS.values():
-            rows = result.get(rows_key)
-            if isinstance(rows, list) and any(is_blocker(r) for r in rows):
-                return True
-    return False
+    return any(is_blocker(v, _depth + 1) for k, v in value.items()
+               if k not in _SKIP_KEYS and isinstance(v, (dict, list)))
 
 
 def _rows_of(action: str, answer: Any) -> tuple[list[Any], str] | None:
@@ -254,7 +257,7 @@ def _rows_of(action: str, answer: Any) -> tuple[list[Any], str] | None:
 
 
 def _route(op: dict[str, Any], answer: Any, since: dict[str, str],
-           digests: dict[str, str]) -> tuple[str, Any]:
+           digests: dict[str, str], row_delta: bool = False) -> tuple[str, Any]:
     """Adaptive routing for one op answer -> (route, payload).
 
     unchanged : the whole op equals the client's previous digest (and no blocker)
@@ -264,7 +267,7 @@ def _route(op: dict[str, Any], answer: Any, since: dict[str, str],
     Row digests are always recorded so the next call can use them."""
     op_id = op["id"]
     current = digests[op_id]
-    listed = _rows_of(op["action"], answer)
+    listed = _rows_of(op["action"], answer) if row_delta else None
     if listed is not None:              # recorded even when the op is unchanged
         rows, key = listed
         row_digests = [digest(r) for r in rows]
@@ -285,7 +288,7 @@ def _route(op: dict[str, Any], answer: Any, since: dict[str, str],
 
 def run_batch(turn: Callable[..., dict[str, Any]], ops: list[dict[str, Any]], *,
               since: dict[str, str] | None = None, monotonic: Callable[[], float] = time.monotonic,
-              budget_seconds: float = BATCH_BUDGET_SECONDS) -> dict[str, Any]:
+              budget_seconds: float = BATCH_BUDGET_SECONDS, row_delta: bool = False) -> dict[str, Any]:
     """Run validated ops in order through `turn`; never raises."""
     since = since if isinstance(since, dict) else {}
     started = monotonic()
@@ -316,7 +319,7 @@ def run_batch(turn: Callable[..., dict[str, Any]], ops: list[dict[str, Any]], *,
         failed = isinstance(answer, dict) and answer.get("status") == "FAILED"
         row["status"] = "FAILED" if failed else "OK"
         try:
-            route, payload = _route(op, answer, since, digests)
+            route, payload = _route(op, answer, since, digests, row_delta)
         except Exception:  # noqa: BLE001 -- safe fallback: the full answer, never a hidden one
             route, payload = "fallback", answer
         routes[route] += 1
@@ -343,6 +346,11 @@ def run_batch(turn: Callable[..., dict[str, Any]], ops: list[dict[str, Any]], *,
             "untrusted_output": True, "untrusted_fields": ["ops[].result"],
             "limits": {"max_ops": MAX_OPS, "response_chars": MAX_BATCH_RESPONSE_CHARS,
                        "budget_seconds": budget_seconds}}
+
+
+#: Internal: set only by with_etag -- row-level delta is part of the compact
+#: (etag) form, so existing args.since clients see no change in shape.
+ROW_DELTA_FLAG = "_row_delta"
 
 
 class DeltaCache:
@@ -384,13 +392,14 @@ def with_etag(args: dict[str, Any], cache: DeltaCache | None,
     """`args.since_etag` (null on the first call) selects the compact delta
     form: the client echoes one etag instead of the digest map, and the answer
     carries `etag` instead of `digests`. Without it nothing changes."""
+    args = {k: v for k, v in args.items() if k != ROW_DELTA_FLAG}
     if "since_etag" not in args or cache is None:
         return run(args)
     if args.get("since") is not None:
         return _error("INVALID_SINCE", action=args.get("action"),
                       detail="pass args.since or args.since_etag, not both")
     known = cache.get(args.get("since_etag"))
-    result = run({**{k: v for k, v in args.items() if k != "since_etag"}, "since": known})
+    result = run({**{k: v for k, v in args.items() if k != "since_etag"}, "since": known, ROW_DELTA_FLAG: True})
     if isinstance(result, dict) and isinstance(result.get("digests"), dict):
         result = dict(result)
         digests = result.pop("digests")
@@ -420,7 +429,7 @@ DESCRIBE: dict[str, str] = {
              "task_id?, task_ids?, idempotency_key?, tail_lines?, include?[str], exclude?[str], max_chars?}; "
              "args.since: {op id: digest} from a previous answer -> unchanged ops return {unchanged: true}; "
              "or args.since_etag (null first) -> a short `etag` instead of `digests`. "
-             "Multi-row ops return only changed rows; blockers always shown.",
+             "With since_etag multi-row ops return only changed rows; blockers always shown.",
     "describe": "args.name: one action -> its arguments; no name -> the action list.",
     "workflow_save": "args.name, args.ops (as batch). Stores a named read-only batch durably.",
     "workflow_run": "args.name, args.since or args.since_etag (as for batch).",
@@ -541,4 +550,5 @@ def workflow_turn(store: WorkflowStore | None, action: str, args: dict[str, Any]
     ops, err = validate_ops(stored)
     if err:
         return {**err, "action": action, "name": name}
-    return {**run_batch(turn, ops, since=since, monotonic=monotonic), "action": action, "name": name}
+    return {**run_batch(turn, ops, since=since, monotonic=monotonic, row_delta=args.get(ROW_DELTA_FLAG) is True),
+            "action": action, "name": name}

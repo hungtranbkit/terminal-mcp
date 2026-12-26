@@ -20,12 +20,13 @@ Nothing here sends input or touches tmux. Snapshots live in memory only.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from .code_mode import WorkflowStore, digest, is_blocker
+from .code_mode import WorkflowStore, digest
 from .compact_tools import CompactTerminalTools
 from .tool_metrics import client_text
 
@@ -180,15 +181,18 @@ class ABC:
                             for op_id in ("sessions", "panes", "tasks") if b.get(op_id) is not None)
         delivered = {op["id"]: op for op in c_answer.get("ops", [])}
         blockers_visible = True
-        for op_id, key, id_key in (("panes", "targets", "target"), ("tasks", "tasks", "task_id")):
-            if b.get(op_id) is None:
+        for op_id, key in (("sessions", None), ("panes", "targets"), ("tasks", "tasks")):
+            full = b.get(op_id)
+            if full is None:
                 continue
-            for i, row in enumerate((b[op_id].get("result") or {}).get(key, [])):
-                if not is_blocker(row):
-                    continue
-                op = delivered.get(op_id) or {}
-                rows = ((op.get("result") or {}).get("result") or {}).get(key) or []
-                if op.get("unchanged") or i >= len(rows) or rows[i].get("unchanged"):
+            op = delivered.get(op_id) or {}
+            if op.get("unchanged") and looks_blocked(full):
+                blockers_visible = False
+            rows = ((full.get("result") or {}).get(key) or []) if key else []
+            sent = ((op.get("result") or {}).get("result") or {}).get(key) or [] if key else []
+            for i, row in enumerate(rows):
+                if looks_blocked(row) and (op.get("unchanged") or i >= len(sent)
+                                           or (isinstance(sent[i], dict) and sent[i].get("unchanged"))):
                     blockers_visible = False
         expected = {op["id"] for op in self.ops}
         complete = (c_answer.get("status") == "OK" and set(delivered) == expected
@@ -209,6 +213,28 @@ class ABC:
         other = (digest(snapshot.get("tasks")) != digest(self.previous.get("tasks"))
                  or digest(snapshot.get("session_list")) != digest(self.previous.get("session_list")))
         return "partial" if changed or other else "idle"
+
+
+_GATE_TEXT_KEYS = frozenset({"tail", "output", "last_output", "reason", "next_action", "detail"})
+_GATE_PATTERNS = re.compile(
+    r'"(waiting_input|waiting_approval|blocked|stuck_composer|dispatch_uncertain|failed|error|'
+    r'needs_[a-z_]+|recovery_required|offline|unreachable)"'
+    r'|"input_required": true|"(error|tail_error|last_error)": "[^"]|"dispatch_blocker": \{', re.IGNORECASE)
+
+
+def _without_text(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _without_text(v) for k, v in value.items() if k not in _GATE_TEXT_KEYS}
+    if isinstance(value, list):
+        return [_without_text(v) for v in value]
+    return value
+
+
+def looks_blocked(value: Any) -> bool:
+    """The GATE's own blocker check -- deliberately independent of
+    code_mode.is_blocker (a text scan of the full answer, pane text removed),
+    so a state the router misses still fails the gate."""
+    return bool(_GATE_PATTERNS.search(json.dumps(_without_text(value), default=str)))
 
 
 def _projection(task_id: str, task: dict[str, Any] | None) -> dict[str, Any]:
