@@ -208,6 +208,8 @@ def to_markdown(summary: dict[str, Any]) -> str:
     lines = ["# TokenGuard 24h A/B/C measurement", "",
              f"Cycles ok {summary.get('cycles_ok')}, failed {summary.get('cycles_failed')}; "
              f"live read calls per cycle {summary.get('live_calls_per_cycle')}; gates {summary.get('gates')}.",
+             f"Replay mismatches {summary.get('replay_mismatches')}; Code Mode ops cut by the batch budget "
+             f"{summary.get('c_budget_cut_ops')}; vanished task reads {summary.get('task_reads_unknown')}.",
              "Tokens: chars/4 estimate of request args + client-visible response text; actual tokens "
              "unavailable on this path.", "",
              "| scenario | rounds | A chars | B chars | C chars | C vs A | C vs B | cheapest |",
