@@ -80,7 +80,7 @@ _MIN_FANOUT_WORKERS = 1
 _MAX_FANOUT_WORKERS = 16
 
 
-def _fanout(work, *, budget_seconds: float | None, label: str):
+def _fanout(work, *, budget_seconds: float | None, label: str, wait_for_all: bool = False):
     """Run one callable per node concurrently, bounded by ONE wall clock.
 
     `work` is a sequence of (key, callable) pairs. Returns
@@ -95,6 +95,13 @@ def _fanout(work, *, budget_seconds: float | None, label: str):
     faster; it stops the SLOWEST node from being added to every other node's
     time. That is the difference between a bounded routing decision and one
     whose cost is the sum of the fleet.
+
+    `wait_for_all=True` drops the wall clock entirely (budget_seconds is
+    ignored): every callable is waited on until it returns or raises. That is
+    for callers whose serial predecessor had NO budget -- each node call is
+    then bounded only by its own client timeout, exactly as before, and the
+    fan-out changes the cost from sum(node) to max(node) without turning a
+    slow-but-answering node into a timeout it never used to be.
     """
     items = list(work)
     if not items:
@@ -110,7 +117,7 @@ def _fanout(work, *, budget_seconds: float | None, label: str):
         except Exception as exc:  # noqa: BLE001 -- normalised for the caller
             return {key: (False, exc)}
     workers = max(_MIN_FANOUT_WORKERS, min(_MAX_FANOUT_WORKERS, len(items)))
-    deadline = time.monotonic() + float(
+    deadline = None if wait_for_all else time.monotonic() + float(
         budget_seconds if budget_seconds is not None else DEFAULT_FLEET_FANOUT_BUDGET_SECONDS)
     results: dict[Any, tuple[bool, Any]] = {}
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
@@ -118,8 +125,8 @@ def _fanout(work, *, budget_seconds: float | None, label: str):
     try:
         pending = {executor.submit(call): key for key, call in items}
         while pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 break
             done, _not_done = concurrent.futures.wait(
                 list(pending), timeout=remaining,
@@ -612,6 +619,35 @@ class ControllerService:
     def invalidate_session_location(self, session: str) -> None:
         self._session_location_cache.pop(session, None)
 
+    def _cache_listed_locations(self, listings: dict[str, set[str]], *, now: float) -> None:
+        """Cache every bare name found on exactly ONE of these node listings.
+
+        `listings` must hold only COMPLETE listings (node answered with an
+        inventory); error/timeout answers prove nothing and are never passed.
+        Same TTL and posture as resolve_session's own target caching. A name
+        on two or more listed nodes is never cached, and any existing entry
+        for it is evicted, so the next bare-name call re-probes and reports
+        AMBIGUOUS_SESSION instead of being masked by a stale single-node
+        entry. Absence is not evidence (a node may not have been listed), so
+        nothing is evicted for a name that simply is not present.
+
+        Why: production HP (release-9c04498fae4b, 2026-12-27) measured
+        list_sessions ~1s then inspect of 8 bare names cold 14.2s vs 266ms
+        warm -- the cache was per name and only filled by a full fleet
+        probe per name, even right after a listing that had already seen
+        every one of them.
+        """
+        seen_on: dict[str, list[str]] = {}
+        for node_id, names in listings.items():
+            for name in names:
+                if isinstance(name, str) and name:
+                    seen_on.setdefault(name, []).append(node_id)
+        for name, node_ids in seen_on.items():
+            if len(node_ids) == 1:
+                self._session_location_cache[name] = SessionLocation(node_id=node_ids[0], cached_at=now)
+            else:
+                self._session_location_cache.pop(name, None)
+
     def resolve_session(self, session: str, *, now: float | None = None,
                         timeout_seconds: float | None = None) -> dict[str, Any]:
         """Returns {"node_id": ..., "client": ...} or {"error": ...}.
@@ -666,9 +702,29 @@ class ControllerService:
         # from a complete one -- see the SESSION_NOT_FOUND block below for the
         # real failure that produced.
         unprobed: list[dict[str, str]] = []
+        complete_listings: dict[str, set[str]] = {}
+        # Exceptions other than NodeClientError propagated out of the old
+        # serial unbounded loop; the fan-out captures them, so they are
+        # re-raised below to keep that behaviour.
+        reraise_unexpected = deadline is None
         if deadline is None:
-            listings = None
             nodes = self.list_nodes()
+            # Unbounded probe, now fanned out. Measured on production HP
+            # (release-9c04498fae4b, 2026-12-27): this loop listed each online
+            # node one after another (~2s per bare name on a 7-node fleet),
+            # and terminal_batch_inspect resolves every target through here,
+            # so 8 cold bare names cost 14.2s (TokenGuard inspect p50 15.28s,
+            # threshold 10s). wait_for_all keeps the old "no budget" posture:
+            # every node is still bounded only by its own client timeout, so
+            # a slow node that answers is still probed, never newly unprobed.
+            # One online node still runs inline (_fanout), keeping the local
+            # client on the calling thread.
+            work = []
+            for node in nodes:
+                client = self._clients.get(node.id)
+                if node.status == NODE_ONLINE and client is not None:
+                    work.append((node.id, client.list_sessions))
+            listings = _fanout(work, budget_seconds=None, label="resolve", wait_for_all=True)
         else:
             # Caller-owned budget (terminal_status_bounded / supervised
             # observation). Live dt_cd02570022ff4dd0 on HP 591b411: the whole
@@ -704,17 +760,12 @@ class ControllerService:
             if client is None:
                 unprobed.append({"node_id": node.id, "reason": "no client configured for this node"})
                 continue
-            if listings is None:
-                try:
-                    listing = client.list_sessions()
-                except NodeClientError as exc:
-                    unprobed.append({"node_id": node.id, "reason": f"session listing failed: {exc}"})
-                    continue
-            else:
-                ok, listing = listings.get(node.id, (False, TimeoutError("no answer")))
-                if not ok:
-                    unprobed.append({"node_id": node.id, "reason": f"session listing failed: {listing}"})
-                    continue
+            ok, listing = listings.get(node.id, (False, TimeoutError("no answer")))
+            if not ok:
+                if reraise_unexpected and not isinstance(listing, NodeClientError):
+                    raise listing
+                unprobed.append({"node_id": node.id, "reason": f"session listing failed: {listing}"})
+                continue
             if not isinstance(listing, dict) or "error" in listing or "sessions" not in listing:
                 # An error-shaped answer is not a listing: it proves nothing
                 # about absence (e.g. TMUX_ERROR), so the node stays unprobed.
@@ -724,8 +775,13 @@ class ControllerService:
             probed_ok.add(node.id)
             self._reconcile_ownership(node.id, listing)
             names = {row["name"] for row in listing.get("sessions", [])}
+            complete_listings[node.id] = names
             if session in names:
                 found_on.append(node.id)
+        # Every other unambiguous name this probe saw is cached too: the probe
+        # already paid for the whole fleet's inventory, and a batch of N
+        # distinct bare names otherwise re-pays it N times.
+        self._cache_listed_locations(complete_listings, now=now)
 
         if not found_on:
             # Rename Session feature: a bare name that was renamed away
@@ -2058,6 +2114,7 @@ class ControllerService:
         nodes = self.list_nodes(budget_seconds=max(MIN_BOUNDED_NODE_PROBE_SECONDS, budget / 2))
         askable: list[tuple[str, Any]] = []
         by_id: dict[str, Any] = {}
+        complete_listings: dict[str, set[str]] = {}
         for node in nodes:
             by_id[node.id] = node
             if node.status != NODE_ONLINE:
@@ -2088,6 +2145,9 @@ class ControllerService:
             listing = value if isinstance(value, dict) else {}
             if "sessions" in listing and "error" not in listing:
                 self._reconcile_ownership(node.id, listing)
+                complete_listings[node.id] = {
+                    row["name"] for row in listing.get("sessions", [])
+                    if isinstance(row, dict) and isinstance(row.get("name"), str)}
             for row in listing.get("sessions", []):
                 row = dict(row)
                 row.setdefault("node_id", node.id)
@@ -2105,6 +2165,11 @@ class ControllerService:
                 if "effective_read" in row:
                     row["allowed"] = bool(row["effective_read"])
                 sessions.append(row)
+        # list-then-inspect is the TokenGuard / Code Mode pattern: without
+        # this, every bare name inspected after a listing paid its own cold
+        # fleet probe (8 panes: 14.2s cold vs 266ms warm, production HP
+        # 2026-12-27).
+        self._cache_listed_locations(complete_listings, now=time.monotonic())
         unreachable.sort(key=lambda entry: str(entry.get("node_id") or ""))
         return {"sessions": sessions, "unreachable_nodes": unreachable,
                 "listed_in_seconds": round(time.monotonic() - started, 3)}
