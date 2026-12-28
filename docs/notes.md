@@ -251,7 +251,7 @@ them even though it is the historical one for the rest of `/dashboard/*`.
 identities this project already has:
 
 1. a **webauth session cookie** (`webauth.py` — the `/login` path,
-   scrypt-hashed local account, 12h sessions, rate-limited), resolved through
+   scrypt-hashed local account, 30-day sessions, rate-limited), resolved through
    the very same `WebAuthStore` that `/app/*` uses, so `terminal-mcp-webauth`,
    `/logout`, and session expiry already control Notes access with no new
    tooling; or
