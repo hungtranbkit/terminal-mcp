@@ -34,7 +34,7 @@ WEBAUTH_MIGRATIONS: list[Migration] = [
     Migration(1, "baseline: webauth_users + webauth_sessions + webauth_login_attempts", lambda connection: None),
 ]
 
-SESSION_TTL = timedelta(hours=12)
+SESSION_TTL = timedelta(days=30)
 SESSION_COOKIE_NAME = "terminal_mcp_session"
 
 # scrypt cost parameters -- N=2**14 (16384), r=8, p=1 is the OWASP-cited

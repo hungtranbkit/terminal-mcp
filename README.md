@@ -173,7 +173,7 @@ terminal-mcp-webauth create-user <username>   # prompts via getpass
 terminal-mcp-webauth set-password <username>  # prompts via getpass; invalidates that user's other sessions
 ```
 
-Session cookies are `HttpOnly`/`Secure`/`SameSite=Strict`, last 12 hours,
+Session cookies are `HttpOnly`/`Secure`/`SameSite=Strict`, last 30 days,
 and are stored server-side only as a SHA-256 hash. Login and every
 mutation under `/app/api/*` require a same-origin Origin/Referer header
 (the same CSRF posture as the `/dashboard/api/*` path). Repeated failed
