@@ -91,6 +91,9 @@ DASHBOARD_NAV = NavSurface(
         # What is running right now, direct sends included -- the first
         # place to look after asking ChatGPT to start something.
         NavItem("live", "Đang chạy", "/dashboard/live"),
+        # One board over Muse tasks/lanes, live sessions and recent queue
+        # rows: what needs the owner, what runs, what waits, what finished.
+        NavItem("activity", "Tổng hợp", "/dashboard/activity"),
         NavItem("projects", "Projects", "/dashboard/projects"),
         NavItem("agents", "Agents", "/dashboard/agents"),
         NavItem("tasks", "Global Tasks", "/dashboard/tasks"),

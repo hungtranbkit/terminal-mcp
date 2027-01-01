@@ -37,7 +37,7 @@ Design commitments:
 
 from __future__ import annotations
 
-ORCHESTRATION_POLICY_VERSION = "1.7.0"
+ORCHESTRATION_POLICY_VERSION = "1.7.1"
 AUTONOMY_FIRST_VERSION = "1"
 
 #: Where the expanded, human-readable form lives, relative to the repo root.
@@ -106,6 +106,22 @@ AUTONOMY_FIRST_POLICY = (
     "Never fake dispatch/RUNNING/PASS/DONE or auto-approve. Preserve independent review/CI; production deployment/release requires explicit production release authority."
 )
 
+OWNER_REQUIREMENT_FIRST = (
+    "OWNER REQUIREMENT FIRST. Owner decisions and amendments, verbatim, are the requirement. Never re-ask settled points or infer approvals; "
+    "ask for the smallest change; add no unrequested user-visible behavior, restriction/confirmation (report risks with evidence); keep existing security/data protections."
+)
+
+#: The executor form, appended to every supervised task's contract
+#: (direct_task.completion_instruction), so Claude/Codex receive it with the
+#: task itself. Plain words only: it is echoed in the pane.
+EXECUTOR_OWNER_REQUIREMENT_FIRST = (
+    "Owner requirement first: the owner's explicit words and amendments are the requirement. Make the "
+    "smallest change that meets them, keep existing security, safety and data protections, and add no "
+    "user-visible behavior, restriction or confirmation the owner did not ask for (report a real risk "
+    "with evidence instead). In the PR description, name any requirement not met and anything "
+    "user-visible added beyond the request (SpecGuard reads lines starting 'Added behavior:')."
+)
+
 PARALLELISM = (
     "PARALLELISM. Default to one primary Claude executor. Allow limited parallel work only for "
     "tasks that are demonstrably independent and low-coupling. Do not spawn many workers for "
@@ -128,8 +144,8 @@ FAILURE_RECOVERY = (
 
 EFFICIENCY = (
     "EFFICIENCY. Prefer compact/batch inspection when inspection is actually needed, and avoid repeated status/tail polling. A normal coding dispatch is create_session once, then one supervise (or direct send/send_wait) to that session. "
-    "Do not call start/enqueue/route_start as a shortcut. Do not keep completed sessions, worktrees or obsolete branches around. Reuse a still-valid active session for the same task; create a new one for a new task when resources allow. "
-    "Terminal MCP stays the single control plane; auxiliary coding/review tools do not become a second dispatcher. "
+    "Reuse a still-valid active session for the same task; create a new one for a new task when resources allow. "
+    ""
     "TASK LABEL: when assigning or changing a session's task, pass BOTH title=\"<short summary>\" and metadata.task_summary=\"<same summary>\" on send/send_wait/supervise/create_session; this duplicate is intentional cached-client compatibility. Omit both for continuations (y, continue, approvals, small follow-ups)."
 )
 
@@ -142,7 +158,7 @@ _REFERENCE = (
 #: The exact string handed to `MCPServer(instructions=...)`, and therefore the
 #: exact string a ChatGPT client receives in its `initialize` response.
 SERVER_INSTRUCTIONS = "\n\n".join(
-    (TOOL_EFFICIENCY, ROLES, SESSION_PRECREATE_AUDIT, EXECUTION_FLOW, AUTONOMY_FIRST_POLICY, PARALLELISM, FAILURE_RECOVERY, EFFICIENCY, _REFERENCE)
+    (TOOL_EFFICIENCY, ROLES, SESSION_PRECREATE_AUDIT, EXECUTION_FLOW, AUTONOMY_FIRST_POLICY, OWNER_REQUIREMENT_FIRST, PARALLELISM, FAILURE_RECOVERY, EFFICIENCY, _REFERENCE)
 )
 
 

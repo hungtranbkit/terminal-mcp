@@ -527,3 +527,87 @@ def test_cli_progress_stdin_and_flag_conflict(store, capsys, monkeypatch):
                      "--note", "a", "--note-stdin"]) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["error"] == "INVALID_ARGUMENT"
+
+
+# -- lane chat_id ("↗ Mở chat Muse") -----------------------------------------
+
+LANE_UUID = "3f2a9c1e-5b7d-4e8f-9a01-23456789abcd"
+
+
+def test_lane_chat_id_migrates_old_lanes_table(tmp_path):
+    """A production DB whose muse_lanes predates chat_id opens in place:
+    the old row survives with chat_id NULL, and a chat_id upsert works.
+    Re-opening is idempotent."""
+    db = tmp_path / "muse_tasks.db"
+    MuseTaskStore(db)  # full current schema for the other tables
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE muse_lanes")
+    conn.execute("""
+        CREATE TABLE muse_lanes (
+            id TEXT PRIMARY KEY, title TEXT, chat TEXT, stage TEXT,
+            status TEXT NOT NULL, blocker TEXT, next_step TEXT, detail TEXT,
+            heartbeat_at REAL NOT NULL, created_at REAL NOT NULL,
+            updated_at REAL NOT NULL)""")
+    conn.execute(
+        "INSERT INTO muse_lanes (id, title, chat, stage, status, blocker,"
+        " next_step, detail, heartbeat_at, created_at, updated_at)"
+        " VALUES ('old-lane', 'Old', 'c0', 'review', 'running', 'b', 'n',"
+        " 'd', 5, 5, 5)")
+    conn.commit(); conn.close()
+
+    store = MuseTaskStore(db)
+    MuseTaskStore(db)  # second open: migration must be a no-op
+    conn = sqlite3.connect(db)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(muse_lanes)")]
+    conn.close()
+    assert cols.count("chat_id") == 1
+    new = store.upsert_lane("new-lane", title="New", chat_id=LANE_UUID)
+    assert new["chat_id"] == LANE_UUID
+    old = next(l for l in store.list_lanes() if l["id"] == "old-lane")
+    assert (old["title"], old["chat"], old["stage"], old["status"],
+            old["blocker"], old["next_step"], old["detail"]) == (
+        "Old", "c0", "review", "running", "b", "n", "d")
+    assert old["created_at"] == "1970-01-01T00:00:05Z"
+    assert old["chat_id"] is None
+
+
+def test_lane_chat_id_keep_clear_and_canonical(store):
+    lane = store.upsert_lane("l1", chat_id=LANE_UUID.upper())
+    assert lane["chat_id"] == LANE_UUID                 # canonical lowercase
+    lane = store.upsert_lane("l1", stage="deploy")       # None keeps
+    assert lane["chat_id"] == LANE_UUID
+    lane = store.upsert_lane("l1", chat_id="main")
+    assert lane["chat_id"] == "main"
+    lane = store.upsert_lane("l1", chat_id="")           # "" clears
+    assert lane["chat_id"] is None
+    assert store.upsert_lane("l2", chat_id="")["chat_id"] is None
+    assert [l["chat_id"] for l in store.list_lanes()] == [None, None]
+
+
+def test_lane_chat_id_rejects_urls_and_junk(store):
+    store.upsert_lane("l1", title="keep", chat_id=LANE_UUID)
+    for bad in ("https://evil.example/x", "hatch://thread/" + LANE_UUID,
+                "javascript:alert(1)", "not-a-uuid", "MAIN", "main chat",
+                LANE_UUID + "x", 123):
+        with pytest.raises(MuseQueueError) as exc:
+            store.upsert_lane("l1", title="changed", chat_id=bad)
+        assert exc.value.code == "INVALID_ARGUMENT"
+        with pytest.raises(MuseQueueError):
+            store.upsert_lane("fresh", chat_id=bad)
+    lanes = store.list_lanes()
+    assert [(l["id"], l["title"], l["chat_id"]) for l in lanes] == [
+        ("l1", "keep", LANE_UUID)]                       # nothing written
+
+
+def test_cli_lane_upsert_chat_id(store, capsys):
+    assert cli_main(["--db", str(store.path), "lane-upsert", "--id", "l1",
+                     "--chat-id", LANE_UUID.upper()]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["lane"]["chat_id"] == LANE_UUID
+    assert cli_main(["--db", str(store.path), "lane-upsert", "--id", "l1",
+                     "--chat-id", "https://x"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["error"] == "INVALID_ARGUMENT"
+    assert cli_main(["--db", str(store.path), "lane-list"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["lanes"][0]["chat_id"] == LANE_UUID

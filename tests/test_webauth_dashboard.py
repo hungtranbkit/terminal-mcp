@@ -28,7 +28,7 @@ from terminal_mcp.config import AppConfig, InputPolicyConfig, PermissionsConfig
 from terminal_mcp.core import TerminalService
 from terminal_mcp.dashboard import register_dashboard
 from terminal_mcp.mcp_app import build_mcp
-from terminal_mcp.webauth import WebAuthStore
+from terminal_mcp.webauth import SESSION_COOKIE_NAME, SESSION_TTL, WebAuthStore
 from terminal_mcp.webauth_dashboard import (
     LOGIN_CSRF_COOKIE_NAME,
     LOGIN_CSRF_FIELD,
@@ -176,6 +176,18 @@ def test_correct_login_sets_cookie_and_redirects_to_app(tmp_path):
     assert "Secure" in set_cookie
     assert "SameSite=strict" in set_cookie.lower().replace("samesite=strict", "SameSite=strict") or \
         "samesite=strict" in set_cookie.lower()
+
+
+def test_login_session_cookie_lasts_30_days(tmp_path):
+    assert SESSION_TTL == timedelta(days=30)
+    server, _service, _webauth = _build(tmp_path)
+    r = _login(_client(server))
+    # Look at the session cookie's own header: the login response also
+    # clears the login-CSRF cookie, which carries the same flags.
+    [set_cookie] = [h for h in r.headers.get_list("set-cookie")
+                    if h.startswith(f"{SESSION_COOKIE_NAME}=")]
+    attributes = {part.strip().lower() for part in set_cookie.split(";")[1:]}
+    assert {"max-age=2592000", "httponly", "secure", "samesite=strict", "path=/"} <= attributes
 
 
 def test_forged_cf_headers_never_bypass_the_cookie_gate(tmp_path):

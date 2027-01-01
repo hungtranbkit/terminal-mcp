@@ -22,6 +22,10 @@ from terminal_mcp import compact_tools
 from tests.test_codex_direct_dispatch import rig  # noqa: F401 -- fixture
 
 TARGET, TEXT = "codex", "inert"
+# Production status carries the routed node_id; the rig's registry row for it
+# supplies positive disk capacity (disk admission, 9c50a5d). Without it every
+# start here is DISK_CAPACITY_BLOCKED before the fence is ever exercised.
+NODE = {"node_id": "macbook"}
 
 
 def keys(request_key: str) -> tuple[str, str]:
@@ -73,7 +77,7 @@ def interleave(rig, monkeypatch, request_key: str, b_outcome: str, a_probe_reply
             # A transient error is retried inside A's request: keep failing so
             # A really ends on its error-receipt write.
             return a_probe_reply
-        return {"state": "RUNNING", "agent_type": "codex", "exists": True}
+        return {**NODE, "state": "RUNNING", "agent_type": "codex", "exists": True}
     monkeypatch.setattr(controller, "terminal_status_bounded", probe)
     result = tools._codex_direct_start(TARGET, TEXT, timeout=1, request_key=request_key)
     stored = terminal.audit.get_idempotent_result(cache_key)
@@ -95,7 +99,7 @@ def test_stale_a_error_never_overwrites_b(rig, monkeypatch, b_outcome, error):
 def test_stale_a_non_codex_never_delegates_or_overwrites(rig, monkeypatch, b_outcome):
     result, stored, seen, controller = interleave(
         rig, monkeypatch, f"nc-{b_outcome}", b_outcome,
-        {"state": "IDLE", "agent_type": "claude", "exists": True})
+        {**NODE, "state": "IDLE", "agent_type": "claude", "exists": True})
     assert result is not None, "A delegated after losing the key"
     assert result == seen["b"]["result"]
     assert stored == seen["b"]
@@ -105,7 +109,7 @@ def test_stale_a_non_codex_never_delegates_or_overwrites(rig, monkeypatch, b_out
 def test_stale_a_non_codex_after_b_delegated_does_not_delegate_again(rig, monkeypatch):
     result, stored, seen, controller = interleave(
         rig, monkeypatch, "nc-delegated", "delegated",
-        {"state": "IDLE", "agent_type": "claude", "exists": True})
+        {**NODE, "state": "IDLE", "agent_type": "claude", "exists": True})
     assert result is not None and result["error"] == "DIRECT_START_OWNERSHIP_LOST"
     assert result["input_sent"] is False and result["dispatched"] is False
     assert stored == seen["b"]
@@ -116,7 +120,7 @@ def test_stale_a_non_codex_after_b_delegated_does_not_delegate_again(rig, monkey
 def test_stale_a_codex_idle_never_sends(rig, monkeypatch, b_outcome):
     result, stored, seen, controller = interleave(
         rig, monkeypatch, f"cx-{b_outcome}", b_outcome,
-        {"state": "IDLE", "agent_type": "codex", "exists": True})
+        {**NODE, "state": "IDLE", "agent_type": "codex", "exists": True})
     assert controller.send_calls == []
     assert stored == seen["b"]
     assert result.get("status") != "TASK_STARTED" or result == seen["b"]["result"]
@@ -140,7 +144,7 @@ def test_owner_that_kept_the_key_still_writes_its_receipts(rig, monkeypatch):
     assert first["error"] == "SESSION_NOT_FOUND" and first["retryable"] is True
     assert terminal.audit.get_idempotent_result(cache_key)["result"] == first
     monkeypatch.setattr(controller, "terminal_status_bounded",
-                        lambda s, t: {"state": "IDLE", "agent_type": "claude", "exists": True})
+                        lambda s, t: {**NODE, "state": "IDLE", "agent_type": "claude", "exists": True})
     assert tools._codex_direct_start(TARGET, TEXT, timeout=1, request_key="own") is None
     assert terminal.audit.get_idempotent_result(cache_key)["result"]["status"] == \
         compact_tools.DIRECT_START_DELEGATED
@@ -181,12 +185,12 @@ def test_concurrent_same_key_starts_with_stale_reclaim_send_once(rig, monkeypatc
             sent = bool(controller.send_calls)
         time.sleep(0.25 if n <= 4 else 0.03)   # early owners stall past the threshold
         if sent:
-            return {"state": "RUNNING", "agent_type": "codex", "exists": True}
+            return {**NODE, "state": "RUNNING", "agent_type": "codex", "exists": True}
         if flavour == "mixed" and n % 3 == 1:
             return {"error": "SESSION_NOT_FOUND"}
         if flavour == "mixed" and n % 3 == 2:
-            return {"state": "IDLE", "agent_type": "claude", "exists": True}
-        return {"state": "IDLE", "agent_type": "codex", "exists": True}
+            return {**NODE, "state": "IDLE", "agent_type": "claude", "exists": True}
+        return {**NODE, "state": "IDLE", "agent_type": "codex", "exists": True}
     monkeypatch.setattr(controller, "terminal_status_bounded", probe)
     real_send = controller.terminal_send_text
 
@@ -267,7 +271,7 @@ from terminal_mcp.audit import AuditStore
 
 T0 = 1_900_000_000.0
 STALE = compact_tools.DIRECT_START_PREFLIGHT_STALE_SECONDS
-CODEX_IDLE = {"state": "IDLE", "agent_type": "codex", "exists": True}
+CODEX_IDLE = {**NODE, "state": "IDLE", "agent_type": "codex", "exists": True}
 
 
 @pytest.fixture
@@ -323,7 +327,7 @@ def counting_probe(controller, monkeypatch, reply=None):
         probes.append(session)
         if reply is not None:
             return reply
-        return {"state": "RUNNING" if controller.send_calls else "IDLE",
+        return {**NODE, "state": "RUNNING" if controller.send_calls else "IDLE",
                 "agent_type": "codex", "exists": True}
     monkeypatch.setattr(controller, "terminal_status_bounded", probe)
     return probes
@@ -429,7 +433,7 @@ def test_no_database_lock_is_held_during_probe_or_send(rig, monkeypatch):
 
     def probe(session, timeout_seconds):
         free.append(("probe", write_lock_is_free()))
-        return {"state": "RUNNING" if controller.send_calls else "IDLE",
+        return {**NODE, "state": "RUNNING" if controller.send_calls else "IDLE",
                 "agent_type": "codex", "exists": True}
     monkeypatch.setattr(controller, "terminal_status_bounded", probe)
     real_send = controller.terminal_send_text

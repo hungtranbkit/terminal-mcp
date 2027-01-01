@@ -2950,6 +2950,24 @@ DASHBOARD_HTML = """<!doctype html>
     function recalledSession() {
       try { return localStorage.getItem(LAST_SESSION_KEY); } catch (error) { return null; }
     }
+    // Deep link `/dashboard#<qualified>` -- the target of /dashboard/live's
+    // "↗ Mở session" and /dashboard/activity's "↗ Mở màn hình session":
+    // encodeURIComponent(qualified || session), where qualified is the bare
+    // name for a local session and `node_id/name` for a remote one. Returns
+    // the matching row's own name (what selectSession() keys on), or null.
+    function sessionFromHash(hash, rows) {
+      let wanted = String(hash || '').replace(/^#/, '');
+      if (!wanted) return null;
+      try { wanted = decodeURIComponent(wanted); } catch (error) { return null; }
+      const hit = (rows || []).find(row => row.name === wanted
+        || (row.node_id && `${row.node_id}/${row.name}` === wanted));
+      return hit ? hit.name : null;
+    }
+    // Same link followed while /dashboard is already open (no reload).
+    window.addEventListener('hashchange', () => {
+      const linked = sessionFromHash(location.hash, lastKnownRows);
+      if (linked) selectSession(linked);
+    });
     let autoSelectAttempted = false;
 
     // ---- per-session read/input grants (dashboard-only; see grants.py) ----
@@ -3666,7 +3684,11 @@ DASHBOARD_HTML = """<!doctype html>
       const readableRows = rows.filter(row => row.effective_read);
       if (!autoSelectAttempted) {
         autoSelectAttempted = true;
-        if (!selected && readableRows.length) {
+        // An explicit `/dashboard#<qualified>` link beats the remembered
+        // session: the operator clicked "Mở session" for THIS one.
+        const linked = sessionFromHash(location.hash, rows);
+        if (linked) { selectSession(linked); }
+        else if (!selected && readableRows.length) {
           const remembered = recalledSession();
           const target = (remembered && readableRows.some(row => row.name === remembered)) ? remembered : readableRows[0].name;
           selectSession(target);
@@ -15052,6 +15074,62 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
         return JSONResponse(result, status_code=200 if "error" not in result else 400,
                             headers={"Cache-Control": "no-store"})
 
+    # -- owner delegation (VNext): issue/revoke ONLY with a verified identity --
+
+    def _delegation_store():
+        from .delegation import DelegationStore
+        return DelegationStore()
+
+    def _delegation_issuer(identity):
+        from .delegation import VerifiedIssuer
+        allowed = [part for part in os.environ.get("TERMINAL_MCP_DELEGATION_ISSUERS", "").split(",")]
+        return VerifiedIssuer.from_access(identity, allowed)
+
+    @server.custom_route("/dashboard/api/delegations", methods=["POST"], include_in_schema=False)
+    async def dashboard_delegation_issue(request: Request) -> JSONResponse:
+        """Issue an owner delegation. Requires the mutation guard AND a verified
+        Cloudflare Access identity: with Access unconfigured (identity None)
+        nothing is issued -- an unauthenticated approval is not an approval."""
+        from .delegation import DelegationError
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        body = await _json_body(request)
+        try:
+            issuer = _delegation_issuer(identity)
+            result = await anyio.to_thread.run_sync(lambda: _delegation_store().issue(
+                issuer, audiences=body.get("audiences") or [], actions=body.get("actions") or [],
+                resources=body.get("resources") or [], ttl_seconds=body.get("ttl_seconds") or 0,
+                max_uses=body.get("max_uses") or 0, note=str(body.get("note") or "")))
+        except DelegationError as exc:
+            return JSONResponse({"error": exc.code}, status_code=403 if exc.code.startswith("ISSUER") else 400,
+                                headers={"Cache-Control": "no-store"})
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/delegations/revoke", methods=["POST"], include_in_schema=False)
+    async def dashboard_delegation_revoke(request: Request) -> JSONResponse:
+        from .delegation import DelegationError
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        body = await _json_body(request)
+        try:
+            issuer = _delegation_issuer(identity)
+            done = await anyio.to_thread.run_sync(lambda: _delegation_store().revoke(
+                issuer, str(body.get("id") or ""), str(body.get("reason") or "")))
+        except DelegationError as exc:
+            return JSONResponse({"error": exc.code}, status_code=403 if exc.code.startswith("ISSUER") else 400,
+                                headers={"Cache-Control": "no-store"})
+        return JSONResponse({"revoked": done}, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/delegations", methods=["GET"], include_in_schema=False)
+    async def dashboard_delegation_list(request: Request) -> JSONResponse:
+        blocked, _identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        items = await anyio.to_thread.run_sync(lambda: _delegation_store().list())
+        return JSONResponse({"delegations": items}, headers={"Cache-Control": "no-store"})
+
     @server.custom_route("/dashboard/work", methods=["GET"], include_in_schema=False)
     async def dashboard_work_page(request: Request) -> HTMLResponse | JSONResponse:
         blocked, _identity = _read_guard(request)
@@ -15237,6 +15315,180 @@ def register_dashboard(server: MCPServer, terminal: TerminalService,
                        "counts": {}}
         payload["expanded_tail_lines"] = EXPANDED_TAIL_LINES
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    # Activity board (activity_board.py): one read-only screen over Muse
+    # tasks, Muse lanes, the SAME live monitor as /dashboard/live, and the
+    # retired queue's recent rows. The muse store is opened lazily and kept;
+    # a failure to open it is a source_errors line, never a 5xx.
+    _activity_muse_box: list = [None]
+
+    def _activity_muse_store():
+        if _activity_muse_box[0] is None:
+            from .muse_queue import MuseTaskStore
+            _activity_muse_box[0] = MuseTaskStore()
+        return _activity_muse_box[0]
+
+    def _activity_payload(previews: bool) -> dict:
+        from .activity_board import build_activity_payload
+        now = time.time()
+        muse_store = None
+        muse_error = None
+        try:
+            muse_store = _activity_muse_store()
+        except Exception as exc:  # noqa: BLE001
+            muse_error = f"{type(exc).__name__}: {exc}"
+        try:
+            snapshot = live_monitor.snapshot(include_previews=previews)
+        except Exception as exc:  # noqa: BLE001
+            snapshot = {"error": "LIVE_SESSIONS_FAILED", "detail": f"{type(exc).__name__}: {exc}",
+                        "sessions": []}
+        queue_rows = None
+        queue_error = None
+        try:
+            since = datetime.fromtimestamp(now - 48 * 3600, tz=timezone.utc).isoformat()
+            queue_rows = _queue_store_for_worktrees().live_task_rows(since=since)
+        except Exception as exc:  # noqa: BLE001 -- queue is retired on HP; may be absent
+            queue_error = f"{type(exc).__name__}: {exc}"
+        payload = build_activity_payload(
+            muse_store=muse_store, live_snapshot=snapshot, queue_rows=queue_rows,
+            queue_error=queue_error, now=now, include_previews=previews)
+        if muse_error:
+            payload["source_errors"] = [
+                e for e in payload["source_errors"] if not e.startswith("muse_tasks:")
+            ] + [f"muse_tasks: không đọc được ({muse_error})"]
+        return payload
+
+    @server.custom_route("/dashboard/activity", methods=["GET"], include_in_schema=False)
+    async def dashboard_activity_page(request: Request) -> HTMLResponse | JSONResponse:
+        blocked, _identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        from .activity_board import ACTIVITY_HTML
+        return HTMLResponse(
+            _nav_page(ACTIVITY_HTML, "activity"),
+            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
+        )
+
+    @server.custom_route("/dashboard/api/activity", methods=["GET"], include_in_schema=False)
+    async def dashboard_activity(request: Request) -> JSONResponse:
+        """Board payload. _read_guard only; prompt previews only for
+        operator/owner, exactly like /dashboard/api/live-sessions. Its one
+        write is the idempotent auto-chốt sweep (owner delegation
+        2026-12-25, switchable via /dashboard/api/activity/auto-decision);
+        it never depends on who is reading."""
+        blocked, identity = _read_guard(request)
+        if blocked is not None:
+            return blocked
+        previews = _role(identity) in ("operator", "owner")
+        try:
+            payload = await anyio.to_thread.run_sync(lambda: _activity_payload(previews))
+        except Exception as exc:  # noqa: BLE001 -- the board never 5xxs the screen
+            from .activity_board import empty_payload
+            payload = empty_payload("ACTIVITY_FAILED", f"{type(exc).__name__}: {exc}")
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @server.custom_route("/dashboard/api/activity/decision", methods=["POST"],
+                         include_in_schema=False)
+    async def dashboard_activity_decision(request: Request) -> JSONResponse:
+        """Owner's "Chốt làm" / "Chốt không làm" on a needs-owner card.
+
+        Same guard stack as /dashboard/api/session-cleanup-safe:
+        _mutation_guard (mutations_enabled + Origin/Referer CSRF check +
+        Cloudflare Access verification), then operator/owner role. The
+        decider is the VERIFIED Access identity, never a caller-supplied
+        value (work/approve pattern). Writes one row to owner_decisions in
+        the muse queue DB; Muse reads it with ``decisions-list``.
+        Idempotent: a card with a pending decision answers that decision
+        (``created: false``) and nothing is overwritten."""
+        from .muse_queue import (DECISION_KINDS, DECISIONS, MAX_DECISION_NOTE_CHARS,
+                                 MuseQueueError)
+        no_store = {"Cache-Control": "no-store"}
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        if _role(identity) not in ("operator", "owner"):
+            return JSONResponse({"error": "OPERATOR_REQUIRED"}, status_code=403, headers=no_store)
+        body = await _json_body(request)
+        kind = body.get("kind")
+        ref_id = body.get("id")
+        decision = body.get("decision")
+        note = body.get("note")
+        if kind not in DECISION_KINDS or decision not in DECISIONS \
+                or not isinstance(ref_id, str) or not ref_id.strip():
+            return JSONResponse({"error": "INVALID_REQUEST",
+                                 "detail": "kind=task|lane, id, decision=approve|reject"},
+                                status_code=400, headers=no_store)
+        if note is not None and not isinstance(note, str):
+            return JSONResponse({"error": "INVALID_REQUEST", "detail": "note must be a string"},
+                                status_code=400, headers=no_store)
+        if isinstance(note, str) and len(note.strip()) > MAX_DECISION_NOTE_CHARS:
+            return JSONResponse({"error": "NOTE_TOO_LONG",
+                                 "detail": f"note limit is {MAX_DECISION_NOTE_CHARS} chars"},
+                                status_code=400, headers=no_store)
+        decided_by = (identity.email if identity else None) or "dashboard:unverified"
+        try:
+            store = _activity_muse_store()
+            recorded, created = await anyio.to_thread.run_sync(
+                lambda: store.record_decision(kind, ref_id, decision, note=note,
+                                              decided_by=decided_by))
+        except MuseQueueError as exc:
+            status = {"CARD_NOT_FOUND": 404, "NOT_AWAITING_DECISION": 409}.get(exc.code, 400)
+            terminal.audit.record(action="activity_decision", session=None, result="BLOCKED",
+                                  actor=decided_by, reason=exc.code,
+                                  source_transport="dashboard", policy_source="owner_decision")
+            return JSONResponse({"error": exc.code, "detail": exc.detail}, status_code=status,
+                                headers=no_store)
+        except Exception as exc:  # noqa: BLE001 -- the store is a separate file; say so
+            return JSONResponse({"error": "MUSE_QUEUE_UNAVAILABLE",
+                                 "detail": type(exc).__name__}, status_code=503, headers=no_store)
+        terminal.audit.record(
+            action="activity_decision", session=None,
+            result=("RECORDED" if created else "DUPLICATE"), actor=decided_by,
+            reason=f"{kind}:{ref_id}:{recorded.get('decision')}",
+            source_transport="dashboard", policy_source="owner_decision")
+        from .activity_board import public_decision
+        return JSONResponse({"created": created, "kind": kind, "id": ref_id,
+                             "decision": public_decision(recorded, True)},
+                            headers=no_store)
+
+    @server.custom_route("/dashboard/api/activity/auto-decision", methods=["POST"],
+                         include_in_schema=False)
+    async def dashboard_activity_auto_decision(request: Request) -> JSONResponse:
+        """"Auto chốt" Bật/Tắt switch on /dashboard/activity (owner
+        delegation 2026-12-25). Same guard stack, role check and audit as
+        the decision POST above. Body: {"enabled": true|false}. OFF
+        withdraws pending auto decisions (history kept); ON sweeps now."""
+        no_store = {"Cache-Control": "no-store"}
+        blocked, identity = _mutation_guard(request)
+        if blocked is not None:
+            return blocked
+        if _role(identity) not in ("operator", "owner"):
+            return JSONResponse({"error": "OPERATOR_REQUIRED"}, status_code=403, headers=no_store)
+        body = await _json_body(request)
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return JSONResponse({"error": "INVALID_REQUEST", "detail": "enabled=true|false"},
+                                status_code=400, headers=no_store)
+        actor = (identity.email if identity else None) or "dashboard:unverified"
+        try:
+            store = _activity_muse_store()
+            result = await anyio.to_thread.run_sync(
+                lambda: store.set_auto_decision(enabled, updated_by=actor))
+        except Exception as exc:  # noqa: BLE001 -- the store is a separate file; say so
+            return JSONResponse({"error": "MUSE_QUEUE_UNAVAILABLE",
+                                 "detail": type(exc).__name__}, status_code=503, headers=no_store)
+        withdrawn = [d["id"] for d in result["withdrawn"]]
+        created = [d["id"] for d in result["created"]]
+        terminal.audit.record(
+            action="activity_auto_decision", session=None,
+            result=("ON" if enabled else "OFF"), actor=actor,
+            reason=(f"auto_decision={'on' if enabled else 'off'};"
+                    f" withdrawn={len(withdrawn)}; auto_created={len(created)}"),
+            source_transport="dashboard", policy_source="owner_decision")
+        from .activity_board import public_auto_state
+        return JSONResponse({"auto_decision": public_auto_state(result["auto_decision"], True),
+                             "withdrawn": withdrawn, "created": created},
+                            headers=no_store)
 
     @server.custom_route("/dashboard/api/session-cleanup-preview", methods=["GET"], include_in_schema=False)
     async def dashboard_session_cleanup_preview(request: Request) -> JSONResponse:

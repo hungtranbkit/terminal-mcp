@@ -1,6 +1,7 @@
 """Compact, high-level terminal operations built from existing guarded APIs."""
 from __future__ import annotations
 
+import logging
 import math
 import hashlib
 import json
@@ -389,7 +390,10 @@ TURN_ACTION_ALIASES: dict[str, str] = {
     "run": "start",
 }
 HEADLESS_ACTIONS = ("headless_start", "headless_status", "headless_checkpoint", "headless_cleanup", "headless_cancel", "headless_list")
-TURN_ACTIONS = (*TURN_PANE_ACTIONS, *TURN_HANDLER_ACTIONS, *HEADLESS_ACTIONS)
+# Code Mode (code_mode.py): typed read batches, delta, filtering, discovery and
+# durable named workflows -- all executed back through `turn` itself.
+from .code_mode import CODE_MODE_ACTIONS  # noqa: E402 -- grouped with the action tables
+TURN_ACTIONS = (*TURN_PANE_ACTIONS, *TURN_HANDLER_ACTIONS, *HEADLESS_ACTIONS, *CODE_MODE_ACTIONS)
 
 BROWSER_ARGS: dict[str, frozenset[str]] = {
     "browser_verify": frozenset({"url", "assertions", "viewport_width", "viewport_height",
@@ -515,6 +519,17 @@ class CompactTerminalTools:
         # task_labels.TaskLabeler, injected by mcp_app. Records the session's
         # "current task" label for the Live Session Monitor; None = off.
         self.task_labels: Any = None
+        # code_mode.WorkflowStore, or a factory for one injected by mcp_app
+        # (built on first workflow_* call, so a bad DB never stops startup).
+        # Both None disables workflow_* (batch/describe need no store).
+        self.workflows: Any = None
+        self.workflow_factory: Callable[[], Any] | None = None
+        # TokenGuard compact delta (args.since_etag): bounded, in memory.
+        from .code_mode import DeltaCache
+        self.delta_cache: Any = DeltaCache()
+        # spec_steward.SpecSteward, injected by mcp_app when enabled. Records
+        # each delegated intent (advisory only, never refuses); None = off.
+        self.spec_steward: Any = None
         # Late-bound implementations for the discovery/lifecycle/queue actions
         # `turn` routes but does not own (see TURN_HANDLER_ACTIONS). They are
         # the very same functions the individual MCP tools are registered
@@ -1372,6 +1387,9 @@ class CompactTerminalTools:
             return {"status": "FAILED", "error": "INVALID_ACTION",
                     "allowed": allowed, "aliases": aliases}
 
+        if normalized in CODE_MODE_ACTIONS:
+            return self._code_mode_turn(normalized, args)
+
         # Issue #118: with the legacy queue retired (production), `start`
         # persists a supervised direct task FIRST and returns its durable
         # task_id; the send is the atomic node-side idle guard only. Before
@@ -1386,7 +1404,7 @@ class CompactTerminalTools:
             return self._supervised_start(
                 target, text, timeout=timeout,
                 request_key=idempotency_key if idempotency_key is not None else request_key,
-                title=title, metadata=metadata)
+                title=title, metadata=metadata, autonomy=(args or {}).get("autonomy"))
 
         # Codex start is an immediate guarded dispatch, regardless of the
         # historical queue opt-in. Never enqueue an idle Codex as a fallback.
@@ -1491,7 +1509,7 @@ class CompactTerminalTools:
             return self._supervise_turn(normalized, target=target, text=text,
                                         task_id=task_id, args=args,
                                         idempotency_key=idempotency_key,
-                                        title=title)
+                                        title=title, metadata=metadata)
 
         if normalized == "resume":
             if not resume_token:
@@ -1667,10 +1685,34 @@ class CompactTerminalTools:
             response["business_complete"] = False
         return response
 
+    def _steward_intake(self, result: dict[str, Any], *, source: str, request_key: str | None,
+                        task_ref: str | None, target: str, text: str | None, title: str | None,
+                        metadata: Any, trace: Any) -> None:
+        """SpecGuard V1 intake (docs/SPECGUARD.md): advisory only.
+
+        Runs after the task exists, never changes the answer's status and
+        never raises -- a steward fault must not cost a delegation."""
+        if self.spec_steward is None or not task_ref:
+            return
+        merged = {**(metadata if isinstance(metadata, dict) else {})}
+        if isinstance(trace, dict):
+            base = merged.get("trace") if isinstance(merged.get("trace"), dict) else {}
+            merged["trace"] = {**base, **trace}
+            if "acceptance" in base or "acceptance" in trace:
+                # Both sides' criteria are kept (never one list replacing the other).
+                merged["trace"]["acceptance"] = [base.get("acceptance") or [], trace.get("acceptance") or []]
+        caller = merged.get("trace", {}).get("source") if isinstance(merged.get("trace"), dict) else None
+        try:
+            result["steward"] = self.spec_steward.on_intake(
+                source=str(caller or source), request_key=request_key, task_ref=task_ref,
+                target=target, text=text, title=title, metadata=merged)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _supervise_turn(self, action: str, *, target: str | None, text: str | None,
                         task_id: str | None, args: dict | None,
                         idempotency_key: str | None,
-                        title: str | None = None) -> dict[str, Any]:
+                        title: str | None = None, metadata: Any = None) -> dict[str, Any]:
         """Supervised direct task: keep a long task going across turn ends.
 
         - supervise: `target` + `text` (and/or args.steps list). Optional
@@ -1689,12 +1731,17 @@ class CompactTerminalTools:
             steps = args.get("steps")
             if steps is not None and not isinstance(steps, list):
                 return {"status": "FAILED", "error": "INVALID_STEPS", "action": action}
+            autonomy = args.get("autonomy")
+            if autonomy is not None and not _valid_autonomy_arg(autonomy):
+                return {"status": "FAILED", "error": "INVALID_AUTONOMY", "action": action,
+                        "accepted": "true, or a list of recovery actions"}
             result = self.direct_tasks.start(
                 target.strip(), text=text, steps=steps,
                 max_continuations=args.get("max_continuations"),
                 continue_text=args.get("continue_text"),
                 mode=str(args.get("mode") or "auto"),
-                idempotency_key=idempotency_key)
+                idempotency_key=idempotency_key,
+                **({"autonomy": autonomy, "autonomy_by": "mcp:supervise"} if autonomy else {}))
             if (self.task_labels is not None and isinstance(result, dict)
                     and not result.get("error") and result.get("status") != "FAILED"):
                 node_id, name = self.task_labels.split_target(target)
@@ -1708,6 +1755,14 @@ class CompactTerminalTools:
                 except Exception:  # noqa: BLE001
                     label = None
                 self._with_label(result, label)
+            if isinstance(result, dict) and not result.get("error") and result.get("status") != "FAILED" \
+                    and not result.get("deduplicated"):
+                self._steward_intake(
+                    result, source="mcp:supervise", request_key=idempotency_key,
+                    task_ref=result.get("task_id") or (result.get("task") or {}).get("task_id"),
+                    target=target.strip(),
+                    text="\n".join(str(part) for part in [text, *(steps or [])] if part) or None, title=title,
+                    metadata=metadata, trace=args.get("trace"))
         elif action == "supervise_status":
             # Reads the durable task store: any client (a new ChatGPT chat, a
             # reconnected connector) gets the same answer for the same id.
@@ -1720,6 +1775,11 @@ class CompactTerminalTools:
             else:
                 return {"status": "FAILED", "error": "TASK_ID_REQUIRED", "action": action,
                         "accepted": ["task_id", "idempotency_key", "target"]}
+            if self.spec_steward is not None and isinstance(result, dict) and result.get("task_id"):
+                try:
+                    result["specguard"] = self.spec_steward.task_view(str(result["task_id"]))
+                except Exception:  # noqa: BLE001 -- a SpecGuard fault never costs the status read
+                    pass
         elif action == "supervise_complete":
             result = self.direct_tasks.complete(task_id or "", outcome=str(args.get("outcome") or "DONE"),
                                                 reason=args.get("reason"))
@@ -1730,7 +1790,8 @@ class CompactTerminalTools:
 
     def _supervised_start(self, target: str, text: str, *, timeout: float,
                           request_key: str | None, title: str | None = None,
-                          metadata: dict | None = None) -> dict[str, Any]:
+                          metadata: dict | None = None,
+                          autonomy: Any = None) -> dict[str, Any]:
         """`action=start` as a durable, deduplicated, idle-guarded task.
 
         Order matters: (1) replay of a known key returns the SAME task and
@@ -1744,6 +1805,9 @@ class CompactTerminalTools:
         if request_key is not None and (not isinstance(request_key, str) or
                 not request_key or len(request_key) > 200 or "\x00" in request_key):
             return {"status": "FAILED", "error": "INVALID_IDEMPOTENCY_KEY"}
+        if autonomy is not None and not _valid_autonomy_arg(autonomy):
+            return {"status": "FAILED", "error": "INVALID_AUTONOMY", "dispatched": False,
+                    "accepted": "true, or a list of recovery actions"}
         key = request_key or str(uuid.uuid4())
         base = {"action": "start", "mode": "supervised", "session": target,
                 "request_key": key, "client_polling": False}
@@ -1783,7 +1847,9 @@ class CompactTerminalTools:
         if before.get("state") != "IDLE" or before.get("input_required"):
             return {**base, "status": "FAILED", "error": "DIRECT_TARGET_NOT_IDLE", "dispatched": False,
                     "task_state": before.get("state", "UNKNOWN")}
-        result = supervisor.start(target, text=text, idempotency_key=task_key, require_idle=True)
+        result = supervisor.start(target, text=text, idempotency_key=task_key, require_idle=True,
+                                  **({"autonomy": autonomy, "autonomy_by": "mcp:start"}
+                                     if autonomy else {}))
         if result.get("deduplicated"):
             # Lost a race with a concurrent start under the same key: the
             # store dedups on the key alone, so re-check the content here or
@@ -1812,6 +1878,10 @@ class CompactTerminalTools:
                 self._with_label(receipt, label)
             except Exception:
                 pass
+        if receipt.get("task_id") and not receipt.get("deduplicated") and not result.get("error"):
+            self._steward_intake(receipt, source="mcp:start", request_key=key, task_ref=receipt["task_id"],
+                                 target=target, text=text, title=title, metadata=metadata,
+                                 trace=(metadata or {}).get("trace") if isinstance(metadata, dict) else None)
         return receipt
 
     @staticmethod
@@ -2709,6 +2779,39 @@ class CompactTerminalTools:
             return {"following": False, "reason": "FOLLOWER_ERROR"}
         return result if isinstance(result, dict) else {"following": bool(result)}
 
+    def _code_mode_turn(self, action: str, args: dict | None) -> dict[str, Any]:
+        """batch / describe / workflow_*: every operation re-enters `turn`,
+        so this layer adds no authorization, send or redaction path."""
+        from . import code_mode
+        args = args if isinstance(args, dict) else {}
+        if action == "describe":
+            # Same public vocabulary as INVALID_ACTION: never queue-first guidance.
+            public = tuple(a for a in TURN_ACTIONS if a not in QUEUE_SUBMISSION_ACTIONS)
+            aliases = {k: v for k, v in TURN_ACTION_ALIASES.items() if v not in QUEUE_SUBMISSION_ACTIONS}
+            return code_mode.describe(args.get("name"), public, aliases)
+        if action == "batch":
+            def run(a: dict) -> dict[str, Any]:
+                ops, err = code_mode.validate_ops(a.get("ops"))
+                if err:
+                    return {**err, "action": action}
+                since = a.get("since")
+                if since is not None and not isinstance(since, dict):
+                    return {"status": "FAILED", "error": "INVALID_SINCE", "action": action,
+                            "detail": "args.since is the `digests` object of a previous answer"}
+                return code_mode.run_batch(self.turn, ops, since=since, monotonic=self.monotonic,
+                                           row_delta=a.get(code_mode.ROW_DELTA_FLAG) is True)
+            return code_mode.with_etag(args, self.delta_cache, run)
+        if self.workflows is None and self.workflow_factory is not None:
+            try:
+                self.workflows = self.workflow_factory()
+            except Exception:  # noqa: BLE001 -- additive feature, fail soft
+                logging.getLogger(__name__).exception("code mode workflow store unavailable")
+        if action == "workflow_run":
+            # with_etag always strips a client-sent row-delta flag first.
+            return code_mode.with_etag(args, self.delta_cache, lambda a: code_mode.workflow_turn(
+                self.workflows, action, a, self.turn, monotonic=self.monotonic))
+        return code_mode.workflow_turn(self.workflows, action, args, self.turn, monotonic=self.monotonic)
+
     def _handler_turn(self, action: str, *, target: str | None, text: str | None,
                       agent_type: str, required_tools: tuple[str, ...], working_directory: str | None,
                       initial_prompt: str | None, grant_mode: str,
@@ -2929,10 +3032,40 @@ class CompactTerminalTools:
         return response
 
 
+def _valid_autonomy_arg(value: Any) -> bool:
+    """Opt-in shape only; the scope itself is validated by the supervisor."""
+    if isinstance(value, bool):
+        return True
+    return (isinstance(value, list) and 0 < len(value) <= 12
+            and all(isinstance(item, str) and 0 < len(item) <= 40 for item in value))
+
+
+def make_autonomy_engine(direct_store: Any, *, env: dict | None = None) -> Any:
+    """Autonomy VNext engine, or None. OFF unless TERMINAL_MCP_AUTONOMY=1.
+
+    Rollout gate: this code ships dark. With the switch off no task can enroll
+    (start(autonomy=...) answers AUTONOMY_NOT_ENABLED) and every task takes the
+    pre-VNext path. CI waits (ci:owner/repo@sha) are answered read-only by
+    the host's `gh` for repositories in TERMINAL_MCP_CI_REPOS only; without
+    that allowlist a TMCP-WAITING on ci:... is rejected (NO_CI_RESOLVER).
+    """
+    env = os.environ if env is None else env
+    if str(env.get("TERMINAL_MCP_AUTONOMY", "")).strip() != "1":
+        return None
+    from .autonomy import AutonomyStore
+    from .autonomy_engine import AutonomyEngine
+    from .muse_queue import MuseTaskStore
+    from .ci_resolver import make_ci_resolver
+    muse = MuseTaskStore()
+    return AutonomyEngine(AutonomyStore(), task_lookup=direct_store.get,
+                          muse_submit=muse.submit, muse_get=muse.get,
+                          ci_resolver=make_ci_resolver(env))
+
+
 def make_direct_task_supervisor(tools: "CompactTerminalTools", store: Any, *,
                                 accept_wait_seconds: float = 6.0, clock: Any = None,
                                 sleep: Any = None, admit: Any = None,
-                                repo_probe: Any = None) -> Any:
+                                repo_probe: Any = None, autonomy: Any = None) -> Any:
     """Production wiring for DirectTaskSupervisor (one place, also used by tests).
 
     Every dispatch and observation goes through `tools`' own guarded, bounded
@@ -2950,6 +3083,8 @@ def make_direct_task_supervisor(tools: "CompactTerminalTools", store: Any, *,
         extra["admit"] = admit
     if repo_probe is not None:
         extra["repo_probe"] = repo_probe
+    if autonomy is not None:
+        extra["autonomy"] = autonomy
     return DirectTaskSupervisor(
         store,
         send=lambda target, text, key: tools.send_task(target, text, idempotency_key=key),

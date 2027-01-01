@@ -423,6 +423,38 @@ def test_dashboard_auto_selects_remembered_or_first_session_once():
     assert "selectSession(target);" in DASHBOARD_HTML
 
 
+def test_dashboard_hash_deep_link_selects_that_session():
+    # `/dashboard#<qualified>` (the "↗ Mở session" link of /dashboard/live
+    # and /dashboard/activity) opens THAT session, through the same
+    # selectSession() every other entry point uses, ahead of the remembered
+    # one -- on first load and on a later hashchange.
+    assert "const linked = sessionFromHash(location.hash, rows);" in DASHBOARD_HTML
+    assert "if (linked) { selectSession(linked); }" in DASHBOARD_HTML
+    assert "sessionFromHash(location.hash, lastKnownRows);" in DASHBOARD_HTML
+    assert DASHBOARD_HTML.index("const linked = sessionFromHash(location.hash, rows);") \
+        < DASHBOARD_HTML.index("const remembered = recalledSession();")
+    node = find_node()
+    if not node:
+        pytest.skip("node not available -- source-level assertions above still ran")
+    start = DASHBOARD_HTML.index("function sessionFromHash(hash, rows) {")
+    end = DASHBOARD_HTML.index("// Same link followed while /dashboard is already open")
+    rows = [{"name": "dev", "node_id": "local"}, {"name": "build", "node_id": "m910"},
+            {"name": "a b", "node_id": "local"}]
+    cases = ["#dev", "#m910%2Fbuild", "#a%20b", "#build", "#ghost", "", "#%E0%A4%A", "#dell%2Fbuild"]
+    probe = (DASHBOARD_HTML[start:end]
+             + f"\nconst rows = {json.dumps(rows)};"
+             + f"\nconsole.log(JSON.stringify({json.dumps(cases)}.map(h => sessionFromHash(h, rows))));")
+    fd, probe_path = tempfile.mkstemp(suffix=".js")
+    try:
+        with open(fd, "w") as handle:
+            handle.write(probe)
+        result = subprocess.run([node, probe_path], capture_output=True, text=True, timeout=10)
+    finally:
+        Path(probe_path).unlink(missing_ok=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["dev", "build", "a b", "build", None, None, None, None]
+
+
 def test_dashboard_renders_ansi_via_dom_only():
     # The terminal-style renderer must build styled runs with real DOM APIs
     # (never string concatenation into markup) and must handle SGR colour
@@ -1653,6 +1685,12 @@ def test_dashboard_mobile_batch_no_unexpected_route_changes(read_config):
         # only way the dashboard can create or steer work, deliberately
         # separate routes so a read can never be mistaken for an action.
         "/dashboard/work": {"GET", "HEAD"},
+        # Owner delegation (VNext): issue/revoke need the mutation guard AND a
+        # verified Cloudflare Access identity; the list is a guarded read.
+        # (POST and GET are two Route objects on one path; this dict keeps the
+        # last registered -- both are exercised in tests/test_delegation.py.)
+        "/dashboard/api/delegations": {"GET", "HEAD"},
+        "/dashboard/api/delegations/revoke": {"POST"},
         "/dashboard/api/work": {"GET", "HEAD"},
         "/dashboard/api/work/workers": {"GET", "HEAD"},
         "/dashboard/api/work/create": {"POST"},
@@ -1705,6 +1743,14 @@ def test_dashboard_mobile_batch_no_unexpected_route_changes(read_config):
         # Live Session Monitor (live_sessions.py), a later separate feature.
         "/dashboard/live": {"GET", "HEAD"},
         "/dashboard/api/live-sessions": {"GET", "HEAD"},
+        # Activity board (activity_board.py): read-only board + the owner's
+        # "Chốt làm/không làm" decision POST (mutation-guarded, operator only;
+        # writes owner_decisions in the muse queue DB, never touches a session).
+        "/dashboard/activity": {"GET", "HEAD"},
+        "/dashboard/api/activity": {"GET", "HEAD"},
+        "/dashboard/api/activity/decision": {"POST"},
+        # "Auto chốt" Bật/Tắt switch: same guard stack as the decision POST.
+        "/dashboard/api/activity/auto-decision": {"POST"},
         # Fleet-aware lifecycle preview and explicitly confirmed safe cleanup.
         "/dashboard/api/session-cleanup-preview": {"GET", "HEAD"},
         "/dashboard/api/session-cleanup-safe": {"POST"},

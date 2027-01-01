@@ -16,6 +16,8 @@ Nguyen tac: KHONG BAO GIO lam hong mot loi goi tool. Moi loi ghi deu nuot.
 from __future__ import annotations
 
 import functools
+import inspect
+import json
 import os
 import sqlite3
 import threading
@@ -36,7 +38,10 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     session     TEXT,
     ok          INTEGER NOT NULL,
     latency_ms  REAL,
-    action      TEXT
+    action      TEXT,
+    req_chars   INTEGER,
+    resp_chars  INTEGER,
+    resp_bytes  INTEGER
 );
 CREATE INDEX IF NOT EXISTS tool_calls_ts   ON tool_calls(timestamp);
 CREATE INDEX IF NOT EXISTS tool_calls_tool ON tool_calls(tool);
@@ -50,6 +55,12 @@ CREATE INDEX IF NOT EXISTS tool_calls_tool ON tool_calls(tool);
 # nhung lan 60 giay do la send_wait dung nghia hay mot duong khac dang bo
 # qua sync_wait_budget_ms (20s theo chinh phan hoi cua no).
 _ACTION_KEYS = ("action", "desired_states", "mode")
+
+# TokenGuard V1: kich thuoc payload (chi so, KHONG luu noi dung) de do token
+# ma client model phai doc. Giu toi da N ngay (mac dinh 400), xoa toi da moi
+# gio mot lan ngay trong record() -- re, khong can timer rieng.
+DEFAULT_RETENTION_DAYS = 400
+_PRUNE_EVERY_SECONDS = 3600.0
 
 # Doi so nao dang ra ten session, theo thu tu uu tien.
 _SESSION_KEYS = ("session", "target", "name", "binding", "session_name")
@@ -82,21 +93,54 @@ class ToolMetricsStore:
         """Them cot `action` vao db da ton tai. ALTER TABLE tren SQLite la
         thao tac metadata, khong viet lai bang, nen an toan voi db dang chay."""
         cols = {r[1] for r in connection.execute("PRAGMA table_info(tool_calls)")}
-        if "action" not in cols:
-            connection.execute("ALTER TABLE tool_calls ADD COLUMN action TEXT")
+        # Two servers (full + observer) may migrate the same db at once: a
+        # column the other one just added is fine, anything else is not.
+        for col, kind in (("action", "TEXT"), ("req_chars", "INTEGER"), ("resp_chars", "INTEGER"),
+                          ("resp_bytes", "INTEGER")):
+            if col not in cols:
+                try:
+                    connection.execute(f"ALTER TABLE tool_calls ADD COLUMN {col} {kind}")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
 
     def record(self, tool: str, session: str | None, ok: bool,
-               latency_ms: float, action: str | None = None) -> None:
+               latency_ms: float, action: str | None = None, *,
+               req_chars: int | None = None, resp_chars: int | None = None,
+               resp_bytes: int | None = None) -> None:
         try:
             with closing(self._connect()) as connection:
                 connection.execute(
-                    "INSERT INTO tool_calls (timestamp, tool, session, ok, latency_ms, action)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO tool_calls (timestamp, tool, session, ok, latency_ms, action,"
+                    " req_chars, resp_chars, resp_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (datetime.now(timezone.utc).isoformat(), tool, session,
-                     int(ok), round(latency_ms, 2), action))
+                     int(ok), round(latency_ms, 2), action, req_chars, resp_chars, resp_bytes))
                 connection.commit()
+                self._maybe_prune(connection)
         except Exception:
             pass          # do luong khong bao gio duoc lam hong viec that
+
+    def _maybe_prune(self, connection: sqlite3.Connection) -> None:
+        now = time.monotonic()
+        last = getattr(self, "_last_prune", None)
+        if last is not None and now - last < _PRUNE_EVERY_SECONDS:
+            return
+        self._last_prune = now
+        self.prune_older_than(retention_days(), connection=connection)
+
+    def prune_older_than(self, days: float, *, connection: sqlite3.Connection | None = None) -> int:
+        cutoff = datetime.fromtimestamp(time.time() - days * 86400, timezone.utc).isoformat()
+        try:
+            if connection is not None:
+                cur = connection.execute("DELETE FROM tool_calls WHERE timestamp < ?", (cutoff,))
+                connection.commit()
+                return cur.rowcount
+            with closing(self._connect()) as conn:
+                cur = conn.execute("DELETE FROM tool_calls WHERE timestamp < ?", (cutoff,))
+                conn.commit()
+                return cur.rowcount
+        except Exception:
+            return 0
 
     def prune(self, keep_rows: int = 200_000) -> int:
         try:
@@ -122,6 +166,53 @@ class ToolMetricsStore:
                     for r in rows]
         except Exception:
             return []
+
+
+def retention_days() -> float:
+    try:
+        days = float(os.environ.get("TERMINAL_MCP_TOOL_METRICS_RETENTION_DAYS", DEFAULT_RETENTION_DAYS))
+    except ValueError:
+        days = DEFAULT_RETENTION_DAYS
+    return min(max(days, 1.0), 3650.0)
+
+
+def client_text(value: Any) -> str:
+    """The text a client model actually receives for a tool result: the MCP
+    SDK sends non-string results as pydantic_core.to_json(result,
+    fallback=str, indent=2) (mcp/server/mcpserver/utilities/func_metadata.py)."""
+    if isinstance(value, str):
+        return value
+    try:
+        import pydantic_core
+        return pydantic_core.to_json(value, fallback=str, indent=2).decode()
+    except Exception:
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+
+
+def payload_size(value: Any, *, response: bool = False) -> tuple[int, int] | None:
+    """(chars, utf-8 bytes); None if not measurable. A response is sized as
+    the client-visible text (client_text); a request as the compact JSON
+    arguments a client sends. Only numbers are kept, never the payload."""
+    try:
+        text = client_text(value) if response else (value if isinstance(value, str) else json.dumps(
+            value, ensure_ascii=False, separators=(",", ":"), default=str))
+        return len(text), len(text.encode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def sent_arguments(kwargs: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+    """The arguments a client actually sent: the MCP SDK calls a tool with
+    every parameter filled in, so drop the ones still at their default."""
+    sent = {}
+    for name, value in kwargs.items():
+        try:
+            if name in defaults and value == defaults[name]:
+                continue
+        except Exception:  # noqa: BLE001 -- uncomparable: count it
+            pass
+        sent[name] = value
+    return sent
 
 
 def _action_of(kwargs: dict[str, Any]) -> str | None:
@@ -156,12 +247,20 @@ def instrument(server: Any, store: ToolMetricsStore) -> None:
         decorate = original(*t_args, **t_kwargs)
 
         def wrap(fn: Callable) -> Callable:
+            try:
+                defaults = {name: p.default for name, p in inspect.signature(fn).parameters.items()
+                            if p.default is not inspect.Parameter.empty}
+            except (TypeError, ValueError):
+                defaults = {}
+
             @functools.wraps(fn)
             def inner(*args: Any, **kwargs: Any) -> Any:
                 started = time.perf_counter()
                 ok = True
+                result: Any = None
                 try:
-                    return fn(*args, **kwargs)
+                    result = fn(*args, **kwargs)
+                    return result
                 except Exception:
                     ok = False
                     raise
@@ -170,9 +269,14 @@ def instrument(server: Any, store: ToolMetricsStore) -> None:
                     # hong (dia day, quyen sai, bi thay the) khong duoc phep
                     # lam hong mot loi goi tool that.
                     try:
-                        store.record(fn.__name__, _session_of(kwargs), ok,
-                                     (time.perf_counter() - started) * 1000,
-                                     _action_of(kwargs))
+                        latency = (time.perf_counter() - started) * 1000
+                        req = payload_size(sent_arguments(kwargs, defaults))
+                        resp = payload_size(result, response=True) if ok else None
+                        store.record(fn.__name__, _session_of(kwargs), ok, latency,
+                                     _action_of(kwargs),
+                                     req_chars=req[0] if req else None,
+                                     resp_chars=resp[0] if resp else None,
+                                     resp_bytes=resp[1] if resp else None)
                     except Exception:
                         pass
             return decorate(inner)

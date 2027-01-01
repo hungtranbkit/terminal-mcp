@@ -96,6 +96,8 @@ _DIRECT_ACTION_SCHEMA_HELP = (
     "list_sessions, list_nodes, node_ssh(node_id + args.operation=status|setup|verify|connect|revoke|exec), "
     "create_session, delete_session, task_status, task_batch_status, "
     "browser_verify, browser_screenshot, browser_status, browser_stop. "
+    "Code Mode: batch (args.ops: typed read ops, args.since: previous digests), describe (args.name), "
+    "workflow_save/workflow_run/workflow_list/workflow_delete (args.name). "
     "Tracked work: create_session (no initial_prompt) -> supervise(text, title, idempotency_key) "
     "-> supervise_status(task_id or idempotency_key). Retired queue actions return "
     "QUEUE_DISABLED_USE_DIRECT_SESSION and create no task, EXCEPT enqueue_task "
@@ -356,6 +358,8 @@ def build_mcp(service: TerminalService | None = None,
         except Exception:  # noqa: BLE001 -- other tools remain available
             _LOGGER.exception("durable run journal unavailable")
     compact_tools = CompactTerminalTools(terminal, controller, run_journal=run_journal)
+    from .code_mode import WorkflowStore
+    compact_tools.workflow_factory = WorkflowStore   # durable Code Mode workflows, built lazily
     # ChatGPT -> Muse bridge queue (docs/MUSE_BRIDGE.md). Same state dir
     # as audit.db & friends; honours TERMINAL_MCP_MUSE_DB / XDG_STATE_HOME.
     # Constructed LAZILY on first muse call: a corrupt/unwritable muse DB
@@ -378,9 +382,14 @@ def build_mcp(service: TerminalService | None = None,
     from .direct_task import DirectTaskStore
     from .direct_task_admission import make_recovery_admitter
     try:
-        from .compact_tools import make_direct_task_supervisor
+        from .compact_tools import make_autonomy_engine, make_direct_task_supervisor
+        direct_store = DirectTaskStore()
+        try:  # Autonomy VNext: dark unless TERMINAL_MCP_AUTONOMY=1 (rollout gate)
+            autonomy_engine = make_autonomy_engine(direct_store)
+        except Exception:  # noqa: BLE001 -- never block startup; tasks run pre-VNext
+            autonomy_engine = None
         direct_tasks = make_direct_task_supervisor(
-            compact_tools, DirectTaskStore(),
+            compact_tools, direct_store, autonomy=autonomy_engine,
             # Policy 1.6.0 re-admission of a FAILED never-sent task: only the
             # controller's own guarded create-session admission, grant_mode
             # none, identity from the controller's ownership registry, and the
@@ -421,6 +430,42 @@ def build_mcp(service: TerminalService | None = None,
                               local_node_id=lambda: getattr(controller, "local_node_id", None),
                               node_sync=controller)
     compact_tools.task_labels = task_labels
+    # SpecGuard V1, formerly Spec & Task Steward (docs/SPECGUARD.md): off unless configured; then
+    # dry_run unless mode=propose. Advisory at intake, never a gate.
+    spec_steward = None
+
+    def _steward_muse_submit(**kw):
+        store = _muse_store()
+        if store is None:
+            raise RuntimeError("MUSE_QUEUE_UNAVAILABLE")
+        return store.submit(**kw)
+
+    if terminal.config.spec_steward.enabled:
+        try:
+            from .ci_resolver import make_ci_resolver, parse_allowlist
+            from .muse_queue import default_muse_db_path
+            from .spec_steward import (GhPrResolver, SpecSteward, StewardConfig, StewardStore,
+                                       default_steward_path)
+            cfg = terminal.config.spec_steward
+            allowed = parse_allowlist(os.environ.get("TERMINAL_MCP_CI_REPOS"))
+            spec_steward = SpecSteward(
+                StewardStore(os.environ.get("TERMINAL_MCP_STEWARD_DB") or default_steward_path()),
+                StewardConfig(**{name: getattr(cfg, name) for name in cfg.__dataclass_fields__}),
+                direct_db=getattr(getattr(direct_tasks, "store", None), "path", None),
+                muse_db=default_muse_db_path(),
+                pr_resolver=GhPrResolver(allowed) if allowed else None,
+                ci_resolver=make_ci_resolver(os.environ),
+                muse_submit=_steward_muse_submit)
+            if direct_tasks is not None:
+                # O(1) enqueue on the supervisor tick; evidence is fetched on
+                # SpecGuard's own worker thread, never inside the tick.
+                direct_tasks.on_settled = lambda task: spec_steward.settle_async(
+                    task["task_id"], outcome=str(task.get("state")), completed_at=task.get("completed_at"),
+                    reason=task.get("reason"))
+        except Exception:  # noqa: BLE001 -- traceability must never block startup
+            _LOGGER.exception("SpecGuard V1 unavailable")
+            spec_steward = None
+    compact_tools.spec_steward = spec_steward
     recovery = recovery or RecoveryEngine(terminal.session_registry, controller, terminal.leases,
                                           terminal.config.auto_recovery)
     recovery.loop = recovery.loop or RecoveryLoop(
@@ -944,6 +989,16 @@ Direct actions:
   session_lifecycle (read-only classification), session_reconcile (dry run by default)
   task_status/task, task_batch_status/tasks (read-only historical task state)
   browser_verify/browser_screenshot/browser_status/browser_stop
+  batch         CODE MODE: args.ops = up to 20 typed READ ops ({id?, action, target?,
+                targets?, task_id?, ...}) in one call, each run through this same tool's
+                checks; per op include/exclude (plain substrings) and max_chars filter
+                pane text; pass the answer's `digests` back as args.since (or use
+                args.since_etag, null first, for one short etag) and unchanged ops return
+                {unchanged: true}; with since_etag multi-target ops return only changed rows; blockers are
+                always shown in full. describe (args.name) explains any action.
+  workflow_save/workflow_run/workflow_list/workflow_delete  a named batch stored
+                durably for any client; workflow_run (args.name, args.since_etag) runs
+                it like batch -- the cheapest form for a repeated check.
 
 TASK LABEL (shown as "Task hiện tại" on /dashboard/live and /app/live):
   When you ASSIGN or CHANGE a session's task, pass BOTH title="<short summary>"
@@ -3809,7 +3864,15 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
                 idempotency_key=request_key)
         except MuseQueueError as exc:
             return {"error": exc.code, "detail": exc.detail, "target": MUSE_TARGET}
+        steward = None
+        if spec_steward is not None and not task.get("deduplicated"):
+            # ChatGPT -> Muse delegation: record intent + provenance now
+            # (event-driven); the steward's scan is the fallback.
+            steward = spec_steward.on_intake(
+                source=f"{source}->muse", request_key=f"muse:{task['id']}", task_ref=task["id"],
+                target=f"muse/{task['id']}", text=prompt, title=title, metadata=meta)
         return {"status": "TASK_ACCEPTED", "task_id": task["id"],
+                **({"steward": steward} if steward else {}),
                 "target": MUSE_TARGET, "session": MUSE_TARGET,
                 "task_status": task["status"],
                 "deduplicated": bool(task.get("deduplicated")),
@@ -6753,6 +6816,7 @@ For direct work, prefer one useful session per task and avoid stale duplicates.
     server.headless_manager = compact_tools.headless
     server.direct_task_supervisor = direct_tasks
     server.task_labels = task_labels
+    server.spec_steward = spec_steward
     server.compact_tools = compact_tools
     server.session_reconciler = session_reconciler
     compact_tools.lifecycle_lookup = session_reconciler.lifecycle_for
